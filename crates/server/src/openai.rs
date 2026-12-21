@@ -14,6 +14,8 @@
 
 use std::io::Write;
 
+use tokenizer::chat::{Family, System};
+
 use crate::tools::{self, ParsedCall};
 use crate::{jstr, respond_json, sse_begin, sse_chunk, sse_end, Json, Loaded, Stop, Usage, Wire};
 
@@ -38,7 +40,14 @@ fn s(v: &str) -> Json {
 /// * `tools`' `function.parameters` becomes `input_schema`, `tool_choice`
 ///   `required` becomes `any`, and `stop` / `max_completion_tokens` /
 ///   `repeat_penalty` map onto their Messages names.
-pub fn to_messages_request(req: &Json) -> Result<Json, String> {
+///
+/// A family whose system messages stay in place ([`System::InPlace`]: Qwen4)
+/// gets them as messages of their own. Qwen4's `tools` stay as they are
+/// ([`tools::specs_from_request`]). `thinking_set`: the server has a thinking
+/// default of its own ([`crate::ServerConfig::thinking`]); without one a
+/// request that does not say thinks, as llama-server renders it.
+pub fn to_messages_request(req: &Json, family: Family, thinking_set: bool) -> Result<Json, String> {
+	let in_place = family.format().system == System::InPlace;
 	let mut out: Vec<(&str, Json)> = Vec::new();
 	let mut system: Vec<String> = Vec::new();
 	let mut messages: Vec<Json> = Vec::new();
@@ -51,6 +60,10 @@ pub fn to_messages_request(req: &Json) -> Result<Json, String> {
 		let role = m.get("role").and_then(|v| v.as_str()).unwrap_or("user");
 		let content = m.get("content");
 		match role {
+			"system" | "developer" if in_place => messages.push(obj(vec![
+				("role", s("system")),
+				("content", Json::Arr(parts(content)?)),
+			])),
 			"system" | "developer" => {
 				if let Some(t) = crate::text_of(content) {
 					system.push(t);
@@ -61,7 +74,11 @@ pub fn to_messages_request(req: &Json) -> Result<Json, String> {
 					("type", s("tool_result")),
 					("content", tool_content(content)?),
 				];
-				if let Some(id) = m.get("tool_call_id").and_then(|v| v.as_str()) {
+				if let Some(id) = m
+					.get("tool_call_id")
+					.or_else(|| m.get("id"))
+					.and_then(|v| v.as_str())
+				{
 					r.push(("tool_use_id", s(id)));
 				}
 				messages.push(obj(vec![
@@ -124,7 +141,9 @@ pub fn to_messages_request(req: &Json) -> Result<Json, String> {
 	}
 	out.push(("messages", Json::Arr(messages)));
 
-	if let Some(tools) = req.get("tools").and_then(|v| v.as_array()) {
+	if let (Family::Qwen4, Some(tools)) = (family, req.get("tools")) {
+		out.push(("tools", tools.clone()));
+	} else if let Some(tools) = req.get("tools").and_then(|v| v.as_array()) {
 		let mut ts = Vec::new();
 		for t in tools {
 			// `{"type":"function","function":{...}}`; anything else is not a
@@ -193,7 +212,7 @@ pub fn to_messages_request(req: &Json) -> Result<Json, String> {
 		("repetition_penalty", "repetition_penalty"),
 		("repeat_penalty", "repetition_penalty"),
 	] {
-		if let Some(v @ Json::Num(_)) = req.get(from) {
+		if let Some(v @ (Json::Num(_) | Json::Lit(..))) = req.get(from) {
 			out.push((to, v.clone()));
 		}
 	}
@@ -203,8 +222,8 @@ pub fn to_messages_request(req: &Json) -> Result<Json, String> {
 	// `preserve_thinking`. Unset, thinking is on at the template's default
 	// effort, as llama-server renders it (Zed's llama.cpp provider sends no
 	// switch at all and relies on that default) unless the server was
-	// started with `--think` / `--no-preserve-thinking`, whose default then
-	// applies (`thinking_from_request`).
+	// started with `--think` / `--no-preserve-thinking` (`thinking_set`), whose
+	// default then applies (`thinking_from_request`).
 	let kw = req.get("chat_template_kwargs");
 	let enable = kw
 		.and_then(|k| k.get("enable_thinking"))
@@ -217,7 +236,7 @@ pub fn to_messages_request(req: &Json) -> Result<Json, String> {
 	let on = match (enable, effort) {
 		(Some(false), _) | (_, Some("none")) => Some(false),
 		(Some(true), _) | (_, Some(_)) => Some(true),
-		(None, None) => (!crate::default_thinking_set()).then_some(true),
+		(None, None) => (!thinking_set).then_some(true),
 	};
 	if let Some(on) = on {
 		let ty = if on { "enabled" } else { "disabled" };
@@ -467,7 +486,7 @@ impl Wire for OpenAiWire {
 
 /// `POST /v1/chat/completions`.
 pub fn handle_chat(w: &mut dyn Write, loaded: &Loaded, req: &Json) -> std::io::Result<()> {
-	let mreq = match to_messages_request(req) {
+	let mreq = match to_messages_request(req, loaded.chat_family(), loaded.cfg.thinking.is_some()) {
 		Ok(r) => r,
 		Err(e) => return crate::write_error(w, 400, &e),
 	};
@@ -489,7 +508,7 @@ pub fn props_json(loaded: &Loaded) -> String {
 		"{{\"default_generation_settings\":{{\"id\":0,\"n_ctx\":{ctx},\"params\":{{}}}},\"total_slots\":1,\"model_alias\":{name},\"model_path\":{name},\"modalities\":{{\"vision\":{vision},\"audio\":false}},\"chat_template_caps\":{{\"supports_tools\":true,\"supports_tool_calls\":true,\"supports_system_role\":true,\"supports_parallel_tool_calls\":true,\"supports_preserve_reasoning\":true}},\"build_info\":\"qwen.rs\"}}",
 		ctx = loaded.ctx(),
 		name = jstr(loaded.model_id()),
-		vision = loaded.vision.is_some() || matches!(&loaded.backend, crate::Backend::Engine { info, .. } if info.image.is_some()),
+		vision = loaded.info.image.is_some(),
 	)
 }
 
@@ -508,7 +527,7 @@ mod tests {
 	use super::*;
 
 	fn tr(j: &str) -> Json {
-		to_messages_request(&Json::parse(j.as_bytes()).unwrap()).unwrap()
+		to_messages_request(&Json::parse(j.as_bytes()).unwrap(), Family::Qwen38, false).unwrap()
 	}
 
 	#[test]
@@ -540,7 +559,7 @@ mod tests {
 		assert_eq!(res.get("type").unwrap().as_str(), Some("tool_result"));
 		assert_eq!(msgs[2].get("role").unwrap().as_str(), Some("user"));
 
-		let specs = tools::specs_from_request(&r);
+		let specs = tools::specs_from_request(&r, Family::Qwen38);
 		assert_eq!(specs.len(), 1);
 		assert_eq!(
 			specs[0].params,
@@ -612,7 +631,7 @@ mod tests {
 			r.get("thinking").unwrap().to_string(),
 			r#"{"type":"enabled"}"#
 		);
-		let t = crate::thinking_from_request(&r).unwrap();
+		let t = crate::thinking_from_request(&r, tokenizer::Thinking::OFF).unwrap();
 		assert!(t.think.enabled());
 		// An explicit off still wins.
 		let r = tr(r#"{"messages":[{"role":"user","content":"x"}],"reasoning_effort":"none"}"#);

@@ -1,9 +1,9 @@
 # HTTP server
 
-`cli MODEL --serve [PORT] [--host H]` loads the model once and serves it over
+`qcli MODEL --serve [PORT] [--host H]` loads the model once and serves it over
 HTTP/1.1, one thread per connection. The server crate has no third-party
 dependencies. Routing, JSON and SSE are hand-written
-(`crates/server/src/lib.rs`).
+(`crates/server/src`: `http.rs`, `json.rs`, `wire.rs`).
 
 There is no authentication, rate limiting or request-size policy, so bind
 the server to localhost.
@@ -15,9 +15,10 @@ the server to localhost.
 | `POST /v1/messages` | Anthropic Messages API with `model`, `messages`, `system`, `max_tokens`, `temperature`, `top_p`, `top_k`, `stream`, `stop_sequences`, `tools`, `tool_choice`, `thinking`. Streamed as `message_start`, `content_block_start`, `content_block_delta` (`text_delta` / `input_json_delta`), `content_block_stop`, `message_delta`, `message_stop`. |
 | `POST /v1/messages/count_tokens` | `{"input_tokens": N}` for the prompt the request would render, tools included. Image blocks are not encoded for the count, so images undercount. |
 | `POST /v1/chat/completions` (also `/chat/completions`) | OpenAI Chat Completions as llama-server serves it, streamed or whole, with `tools` / `tool_calls` / `tool` messages, `image_url` parts (`data:` URLs), `stream_options.include_usage` (with `cached_tokens`), `stop`. Without `max_tokens` it generates until the context is full. |
-| `GET /v1/models` (also `/models`) | The model id plus llama-server's `meta` (`n_ctx`, `n_ctx_train`, …). The id is `Qwen3.8-27B`, or `Qwen3.8-Flash-Next` on an `arch = flash` engine. `/props` and a response to a request that names no model carry the same id. |
+| `GET /v1/models` (also `/models`) | The model id plus llama-server's `meta` (`n_ctx`, `n_ctx_train`, …). The id is the model's name: `Qwen4-35B-A3B` or `Qwen3.8-Flash-Next` (`arch = qwen4`, by the checkpoint's `model_type`), `Qwen3.8-27B` (`arch = qwen35`). `/props` and a response to a request that names no model carry the same id. A server of an image model alone lists that model's id (`qwen-image-2.1-turbo`, `minimax-h3-image`). |
 | `GET /props` | `default_generation_settings.n_ctx`, `modalities.vision`, `chat_template_caps`. |
 | `GET /health` | `{"status":"ok"}` |
+| `GET /.well-known/opencode` | OpenCode's configuration for the loaded model (`opencode auth login URL`), see "Clients". |
 | `POST /mcp` | MCP (Streamable HTTP) with the image tools `generate_image` / `edit_image`, with `--image-model` or an image model as the first argument. See [image.md](image.md). |
 | `POST /v1/images/generations`, `POST /v1/images/edits` | OpenAI Images API, under the same conditions as `/mcp`. |
 
@@ -25,16 +26,18 @@ Both APIs translate into one internal request and share the prompt
 rendering, the tool format and the prefix cache, so a request through one
 API can reuse the cached state of the other.
 
-A prompt that leaves no room for one token in the context is refused (400).
-Generation stops at the end of the context.
+A prompt that leaves no room for one token in the context is refused (400)
+with Anthropic's message (`prompt is too long: N tokens > M maximum`) and
+OpenAI's `error.code` `context_length_exceeded`, which clients recognize as a
+context overflow. Generation stops at the end of the context.
 
 **Images.** A `content` array may carry Anthropic `image` blocks (base64) or
 `data:image/...;base64,...` URLs, in a message or inside a tool result. That covers a
 `tool_result`'s content, or an OpenAI `tool` message's `image_url` part (an
 agent's `read_file` on a picture). An image inside a tool result goes inside
-the `<tool_response>`, as the chat template renders it. On a GGUF the server
-needs `--mmproj`, and an NPU engine needs `vision` in its `.npu` file.
-Without them an image is a 400, not silently dropped. Remote `http(s)` URLs
+the `<tool_response>`, as the chat template renders it. The engine needs
+`vision` in its `model.card`; without it an image is a 400, not silently
+dropped. Remote `http(s)` URLs
 are refused, because the server does not fetch.
 
 ## Tool use
@@ -55,10 +58,11 @@ ls /tmp
 Tool definitions go into the system turn as OpenAI-shaped
 `{"type":"function","function":{…}}` JSON. Tool results come back as user
 turns wrapped in `<tool_response>`, and past assistant turns carry an empty
-`<think>` block. The renderer reproduces the model's own Jinja template byte
-for byte. `crates/tokenizer/tests/data/chat_template.jinja` is
-`tokenizer.chat_template` copied verbatim from the GGUF, and a test compares
-the output against Jinja2's.
+`<think>` block. Each chat family's renderer reproduces its checkpoint's own
+format byte for byte: Qwen3.8's against its Jinja template
+(`crates/tokenizer/tests/data/chat_template.jinja`, copied verbatim, rendered
+by Jinja2), Qwen4's segments and token ids against the checkpoint's own
+encoder (`qwen4_chat.json`).
 
 - **Argument types come from the schema.** The text format carries no types,
   so `<parameter=n>123</parameter>` is a string for a parameter declared
@@ -67,10 +71,10 @@ the output against Jinja2's.
 - **`tool_choice` is enforced structurally.** `any` seeds the assistant turn
   with `<tool_call>`, and `tool` also seeds `<function=NAME>`, so the call is
   the only continuation the format allows. `none` drops the tool preamble.
-- **Special tokens follow the GGUF's token types.** `<tool_call>`, `<think>`
+- **Special tokens follow the tokenizer's token types.** `<tool_call>`, `<think>`
   and similar are USER_DEFINED tokens. BPE must not split them, and they are
   not hidden from the output. Only CONTROL tokens are hidden.
-  `cli MODEL --tokenize TEXT` shows the ids.
+  `qcli MODEL --tokenize TEXT` shows the ids.
 - **No repetition penalty on the server**, because the call format repeats
   tokens by construction.
 - Tools declared by `type` without an `input_schema` (server-side tools such
@@ -88,6 +92,8 @@ request. Look at it first when a tool call does not come back.
 - **On by default on `/v1/chat/completions`**, as in llama-server, unless the
   request says otherwise (`chat_template_kwargs.enable_thinking`,
   `reasoning_effort`). Zed's llama.cpp provider sends no switch.
+- The request's effort is announced in the prompt's first turn, so another
+  effort misses the prefix cache.
 - `--serve --think LEVEL` sets the default of both APIs, and `--think off` turns
   it off everywhere.
 
@@ -112,9 +118,14 @@ off), so every client's temperature is replaced by the profile's for the
 request's mode, and a request cannot ask for greedy decoding. Giving the
 flag replaces the default, and `--client-ignore off` disables it.
 
-**Coupled sampling.** On a drafting NPU engine the profile can turn on
-coupled sampling (`QWEN_FLASH_COUPLED`, on for Flash-Next's thinking
-requests). It has the same distribution, drawn with noise fixed by seed and
+**Streaming in chunks.** A streamed reply's text and reasoning go out at
+most once per `--stream-ms N` milliseconds (default 500), each delta
+carrying everything generated since the last one. The first delta goes out
+at once, and a switch from reasoning to text and the end of the reply
+flush what is pending. `--stream-ms 0` sends one delta per token.
+
+**Coupled sampling.** On a drafting engine the profile can turn on
+coupled sampling (`QWEN_FLASH_COUPLED`). It has the same distribution, drawn with noise fixed by seed and
 position, which the MTP head's drafts share.
 
 ## Prefix cache
@@ -128,12 +139,12 @@ prompt tokens`.
 - **Checkpoints** are taken at the prompt's last turn, at shared prefixes
   (the tool preamble, a system turn of 1024 or more tokens), where a prompt
   branches off a cached one, and every `QWEN_CACHE_INTERVAL` tokens (default
-  4096), so an edit inside a long prompt replays at most to the next
-  checkpoint.
+  about 2.5 s of prefill as a power of two: 16384 on Qwen4), so an edit inside a long
+  prompt replays at most to the next checkpoint.
 - **Pages.** The KV is kept in pages of 256 positions, and a page equal to
   the corresponding page of another state is stored once. A conversation's
-  checkpoints therefore cost one recurrent state each (GGUF ~150 MB, NPU 27B
-  ~75 MB, Flash-Next ~113 MB) plus the KV once. A state is charged for the
+  checkpoints therefore cost one recurrent state each (Flash-Next ~113 MB,
+  Qwen4 ~66 MB, the 27B ~160 MB) plus the KV once. A state is charged for the
   positions it holds, not for `--ctx`.
 - **Budget and eviction.** `--prompt-cache-mb` sets the budget (default 32768, `0`
   disables it). Eviction is by cost, not LRU. The state whose loss costs the
@@ -144,18 +155,18 @@ prompt tokens`.
   skips them. With `--prompt-cache-spill` every state evicted from RAM goes
   to disk too and is read back when that is faster than the prefill. Writes
   are limited for flash wear. A write must save enough prefill per GB,
-  within a daily budget. A restored state is bit-exact.
+  within a daily budget. On Qwen4 no state reaches the default of 30 s per GB
+  (`QWEN_CACHE_WEAR_S_PER_GB`), so nothing is written. A restored state is
+  bit-exact.
 - **Images** are part of the key (a hash of their pixels replaces the
   placeholder ids), so an image inside a reused prefix is not encoded again.
 - **Concurrent requests** on one prefix both restore it. A request that would
   extend a state while another request is still storing it waits for that
   request.
 
-Both NPU engines (the 27B and Flash-Next) use the same cache (`snapshot` /
-`restore` of their state), together with speculative decoding from their MTP
-block and context drafts, also from earlier responses. The OpenVINO export
-backend has none of this. It resets and prefills every request. Two more
-mechanisms apply to the NPU engines:
+The card engines use the same cache (`snapshot` / `restore` of their state),
+together with speculative decoding from their drafters and context drafts,
+also from earlier responses. Two more mechanisms apply to them:
 
 - **Live continuation** (`QWEN_ENGINE_LIVE`, default on). The engine keeps
   its state after a request, and the server remembers which tokens it holds
@@ -198,12 +209,29 @@ it knows (the server ignores the field). See the README for the full set of
 variables. Its first turn is a ~30k-token prompt, and with `--prompt-cache-dir`
 that prefill is paid once per machine.
 
+**OpenCode** reads `GET /.well-known/opencode` at `opencode auth login URL`
+and on every start: `auth` (the command whose output it keeps as the
+credential, here `opencode --version`, and the variable it puts it in) and
+`config`, merged into its global configuration. That has the provider
+`qwen-rs` for the Anthropic API at the address in the request's `Host`
+header (without one, the address the connection reached), the loaded model with `--ctx` as its context limit, vision when the
+engine has it, the template's efforts as variants (Anthropic's `effort`,
+`max` for `xhigh`, with a thinking budget), and the MCP server `qwen-image`
+when image generation is served. OpenCode compacts a conversation on the
+overflow 400 and goes on.
+
+OpenCode works with either API. Its `@ai-sdk/anthropic` package (with
+`baseURL` `http://127.0.0.1:8080/v1`) posts to `/v1/messages`. It sends no
+`thinking` unless a model variant sets one, so thinking stays off, and a
+variant's `thinking` and `effort` arrive as `thinking.budget_tokens` and
+`output_config.effort`. Its `@ai-sdk/openai-compatible` package posts to
+`/v1/chat/completions` with no thinking switch, so thinking is on there. Both
+packages send `max_tokens` (32000 with an output limit of 32768) and no
+`temperature`. See the README for the configuration.
+
 ## Concurrency
 
-On a GGUF, requests run concurrently and each has its own run state. The
-NPU engines and the OpenVINO backend run one request at a time, and a second
-request waits. An NPU-engine server holds the machine-wide NPU lock for its
-whole life, so exit it when done.
+The engines run one request at a time, and a second request waits.
 
 An image job holds every device. Chat requests wait while it runs, and it
 waits for running chat requests.
@@ -215,7 +243,7 @@ never reuses a streamed connection for another request.
 
 - `--progress` (or `QWEN_PROGRESS=1`) draws a progress bar on stderr for each
   request's prefill.
-- `QWEN_NPU_TIMING=1` (NPU engines) prints per request a timeline (body,
+- `QWEN_NPU_TIMING=1` (card engines) prints per request a timeline (body,
   parse and render, lock wait, prefill, first token, and decode split into
   host, drafts, accept and verify), a drafts line (verified and accepted per
   source) and the `[eff]` / `[pool]` lines (CPU time, energy, time per call

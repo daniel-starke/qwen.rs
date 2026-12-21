@@ -1,11 +1,9 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/gguf",
     "crates/imgio",
     "crates/vision",
     "crates/quant",
-    "crates/model",
     "crates/offload",
     "crates/tokenizer",
     "crates/sampler",
@@ -13,18 +11,19 @@ members = [
     "crates/server",
     "crates/ov",
     "crates/npu",
-    "crates/npubuild",
+    "crates/cardbuild",
+    "crates/chat",
     "crates/imagegen",
-    "crates/cli",
+    "crates/qcli",
 ]
 
 [workspace.package]
-version = "1.1.0"
+version = "2.0.0"
 edition = "2021"
 license = "MIT"
 authors = ["Daniel Starke"]
 readme = "README.md"
-keywords = ["llm", "inference", "qwen", "gguf", "vulkan"]
+keywords = ["llm", "inference", "qwen", "vulkan"]
 categories = ["science"]
 publish = false
 

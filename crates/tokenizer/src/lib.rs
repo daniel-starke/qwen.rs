@@ -1,16 +1,17 @@
-//! GGUF tokenizer for the qwen.rs project: byte-level BPE (GPT-2 style) with
-//! the `qwen35` pre-tokenizer, plus special-token handling and a minimal chat
-//! prompt builder for Qwen3.8.
+//! The tokenizer of the qwen.rs project, read from a checkpoint's
+//! `tokenizer.json`: byte-level BPE (GPT-2 style) with the `qwen35`
+//! pre-tokenizer, plus special-token handling and Qwen3.8's chat template.
+//! Qwen4's chat format: [`qwen4`]; what each family is as data: [`chat`].
 //!
 //! Reference: llama.cpp `src/llama-vocab.cpp`
 //! (`LLAMA_VOCAB_PRE_TYPE_QWEN35` regex + `LLAMA_VOCAB_TYPE_BPE` byte-level
-//! encoding) and `convert_hf_to_gguf.py` for the GGUF `tokenizer.ggml.*` keys.
+//! encoding).
 
 use std::collections::HashMap;
 
-use gguf::{GgufFile, MetadataValue};
-
+pub mod chat;
 mod hfjson;
+pub mod qwen4;
 
 /// GPT-2 byte-level translation: maps each of the 256 byte values to a unique
 /// printable Unicode code point so that BPE can operate on single "characters"
@@ -40,70 +41,13 @@ fn bytes_to_unicode() -> (Vec<char>, HashMap<char, u8>) {
 	(encoder, decoder)
 }
 
-fn meta_u32(g: &GgufFile, key: &str) -> Option<u32> {
-	g.metadata
-		.iter()
-		.find(|e| e.key == key)
-		.and_then(|e| match &e.value {
-			MetadataValue::U32(v) => Some(*v),
-			MetadataValue::I32(v) => Some(*v as u32),
-			_ => None,
-		})
-}
-
-fn meta_bool(g: &GgufFile, key: &str) -> Option<bool> {
-	g.metadata
-		.iter()
-		.find(|e| e.key == key)
-		.and_then(|e| match &e.value {
-			MetadataValue::Bool(b) => Some(*b),
-			_ => None,
-		})
-}
-
-fn array_i32(g: &GgufFile, key: &str) -> Option<Vec<i32>> {
-	g.metadata
-		.iter()
-		.find(|e| e.key == key)
-		.and_then(|e| match &e.value {
-			MetadataValue::Array { values, .. } => {
-				let mut out = Vec::with_capacity(values.len());
-				for v in values {
-					match v {
-						MetadataValue::I32(n) => out.push(*n),
-						MetadataValue::U32(n) => out.push(*n as i32),
-						_ => return None,
-					}
-				}
-				Some(out)
-			}
-			_ => None,
-		})
-}
-
-fn array_strings(g: &GgufFile, key: &str) -> Option<Vec<String>> {
-	g.metadata
-		.iter()
-		.find(|e| e.key == key)
-		.and_then(|e| match &e.value {
-			MetadataValue::Array { values, .. } => {
-				let mut out = Vec::with_capacity(values.len());
-				for v in values {
-					match v {
-						MetadataValue::String(s) => out.push(s.clone()),
-						_ => return None,
-					}
-				}
-				Some(out)
-			}
-			_ => None,
-		})
-}
-
 pub struct Tokenizer {
 	vocab: Vec<String>,
 	token_to_id: HashMap<String, u32>,
 	merges: HashMap<(String, String), usize>,
+	/// take a pre-token that is in the vocabulary as it is
+	/// ([`hfjson::Hf::ignore_merges`])
+	whole: bool,
 	byte_encoder: Vec<char>,
 	byte_decoder: HashMap<char, u8>,
 	special: Vec<String>, // exact special-token strings, longest first
@@ -121,23 +65,9 @@ enum Segment {
 }
 
 impl Tokenizer {
-	pub fn from_gguf(g: &GgufFile) -> Result<Tokenizer, String> {
-		let vocab = array_strings(g, "tokenizer.ggml.tokens")
-			.ok_or_else(|| "missing tokenizer.ggml.tokens".to_string())?;
-		let merges = array_strings(g, "tokenizer.ggml.merges").unwrap_or_default();
-		let eos = meta_u32(g, "tokenizer.ggml.eos_token_id")
-			.ok_or_else(|| "missing eos_token_id".to_string())?;
-		let bos = meta_u32(g, "tokenizer.ggml.bos_token_id").unwrap_or(eos);
-		let add_bos = meta_bool(g, "tokenizer.ggml.add_bos_token").unwrap_or(false);
-		let unk = meta_u32(g, "tokenizer.ggml.unknown_token_id");
-		let types = array_i32(g, "tokenizer.ggml.token_type");
-		Self::from_parts(vocab, merges, types, eos, bos, add_bos, unk)
-	}
-
 	/// The tokenizer of a Hugging Face `tokenizer.json` (and the
 	/// `tokenizer_config.json` beside it, for the EOS token), as shipped with
-	/// an OpenVINO export. Same byte-level BPE and pre-tokenizer as the GGUF
-	/// one; the token types come from `added_tokens`: `special: true` is
+	/// a checkpoint. The token types come from `added_tokens`: `special: true` is
 	/// CONTROL (hidden on decode), `special: false` (`<tool_call>`,
 	/// `<think>`, …) USER_DEFINED.
 	pub fn from_hf_json(path: &std::path::Path) -> Result<Tokenizer, String> {
@@ -150,7 +80,11 @@ impl Tokenizer {
 		let id_of = |s: &str| hf.vocab.iter().position(|v| v == s).map(|i| i as u32);
 		let eos = id_of(&eos_name).ok_or_else(|| format!("eos token {eos_name} not in vocab"))?;
 		debug_assert_eq!(hf.types.len(), n);
-		Self::from_parts(hf.vocab, hf.merges, Some(hf.types), eos, eos, false, None)
+		let t = Self::from_parts(hf.vocab, hf.merges, Some(hf.types), eos, eos, false, None)?;
+		Ok(Tokenizer {
+			whole: hf.ignore_merges,
+			..t
+		})
 	}
 
 	#[allow(clippy::too_many_arguments)]
@@ -239,6 +173,7 @@ impl Tokenizer {
 			vocab,
 			token_to_id,
 			merges: merge_map,
+			whole: false,
 			byte_encoder,
 			byte_decoder,
 			special,
@@ -361,13 +296,18 @@ impl Tokenizer {
 		if self.add_bos {
 			ids.push(self.bos);
 		}
+		self.encode_control_into(text, &mut ids);
+		ids
+	}
+
+	/// `text` with its special tokens matched, and no BOS.
+	fn encode_control_into(&self, text: &str, ids: &mut Vec<u32>) {
 		for seg in self.split_specials(text) {
 			match seg {
 				Segment::Special(id) => ids.push(id),
-				Segment::Text(s) => self.encode_plain_into(&s, &mut ids),
+				Segment::Text(s) => self.encode_plain_into(&s, ids),
 			}
 		}
-		ids
 	}
 
 	/// Encode `text` as ordinary text: no special token is matched (a literal
@@ -385,6 +325,10 @@ impl Tokenizer {
 			let mut bl = String::new();
 			for &b in piece.as_bytes() {
 				bl.push(self.byte_encoder[b as usize]);
+			}
+			if let (true, Some(&id)) = (self.whole, self.token_to_id.get(&bl)) {
+				ids.push(id);
+				continue;
 			}
 			for sym in self.bpe(&bl) {
 				match self.token_to_id.get(&sym) {
@@ -622,39 +566,34 @@ impl Tokenizer {
 	}
 }
 
-/// The template's `reasoning_effort` levels (Qwen3.8; the 27B GGUF and
-/// Flash-Next ship the same template). The template's default is `Xhigh`.
+/// A reasoning effort, lowest first. Each family knows some of them
+/// ([`chat::Format::levels`]): Qwen3.8 low, medium, xhigh; Qwen4 low, high,
+/// xhigh. Thinking off is no effort (`Option<Effort>`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Effort {
 	Low,
 	Medium,
+	High,
 	Xhigh,
 }
 
 impl Effort {
-	/// `low`, `medium`, `xhigh`: the template's own names, nothing else.
-	pub fn parse(s: &str) -> Option<Effort> {
-		match s {
-			"low" => Some(Effort::Low),
-			"medium" => Some(Effort::Medium),
-			"xhigh" => Some(Effort::Xhigh),
-			_ => None,
-		}
-	}
-
+	/// The level's name, as the models' prompts write it.
 	pub fn name(self) -> &'static str {
 		match self {
 			Effort::Low => "low",
 			Effort::Medium => "medium",
+			Effort::High => "high",
 			Effort::Xhigh => "xhigh",
 		}
 	}
 
-	/// What the template puts at the top of the system turn, verbatim. Medium
-	/// has none: it is the model's unprompted thinking.
+	/// What Qwen3.8's template puts at the top of the system turn, verbatim.
+	/// Medium has none: it is the model's unprompted thinking. The template
+	/// knows no high; [`chat::QWEN38`] fits it to xhigh.
 	pub fn instruction(self) -> &'static str {
 		match self {
-			Effort::Xhigh => "Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.",
+			Effort::Xhigh | Effort::High => "Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.",
 			Effort::Medium => "",
 			Effort::Low => "Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration.",
 		}
@@ -684,25 +623,17 @@ impl Thinking {
 		}
 	}
 
-	/// `off`, or an [`Effort`] name.
-	pub fn parse(s: &str) -> Option<Thinking> {
-		match s {
-			"off" | "none" => Some(Thinking::OFF),
-			_ => Effort::parse(s).map(Thinking::on),
-		}
-	}
-
 	pub fn enabled(self) -> bool {
 		self.effort.is_some()
 	}
 
-	/// The system turn's instruction (empty when off, or at medium).
+	/// Qwen3.8's system-turn instruction (empty when off, or at medium).
 	pub fn instruction(self) -> &'static str {
 		self.effort.map_or("", Effort::instruction)
 	}
 
-	/// The generation prompt: the assistant header with `<think>\n` left open
-	/// for the model, or with an empty block already closed when off.
+	/// Qwen3.8's generation prompt: the assistant header with `<think>\n` left
+	/// open for the model, or with an empty block already closed when off.
 	pub fn open(self) -> &'static str {
 		if self.enabled() {
 			"<|im_start|>assistant\n<think>\n"
@@ -741,8 +672,12 @@ impl ToolCall {
 	/// The `<tool_call>` / `<function=>` / `<parameter=>` nest the template
 	/// specifies, with a newline around every value.
 	pub fn render(&self) -> String {
-		let mut s = String::new();
-		s.push_str("<tool_call>\n<function=");
+		format!("<tool_call>\n{}</tool_call>", self.body())
+	}
+
+	/// What stands between `<tool_call>\n` and `</tool_call>`.
+	fn body(&self) -> String {
+		let mut s = String::from("<function=");
 		s.push_str(&self.name);
 		s.push_str(">\n");
 		for (k, v) in &self.args {
@@ -752,7 +687,7 @@ impl ToolCall {
 			s.push_str(v);
 			s.push_str("\n</parameter>\n");
 		}
-		s.push_str("</function>\n</tool_call>");
+		s.push_str("</function>\n");
 		s
 	}
 }
@@ -855,6 +790,7 @@ mod tests {
 			vocab,
 			token_to_id,
 			merges,
+			whole: false,
 			byte_encoder: enc,
 			byte_decoder: dec,
 			special: vec![],
@@ -894,6 +830,7 @@ mod tests {
 			vocab,
 			token_to_id,
 			merges: HashMap::new(),
+			whole: false,
 			byte_encoder: enc,
 			byte_decoder: dec,
 			special: vec![],
@@ -927,6 +864,7 @@ mod tests {
 			vocab,
 			token_to_id,
 			merges: HashMap::new(),
+			whole: false,
 			byte_encoder: enc,
 			byte_decoder: dec,
 			special: vec![],
@@ -954,6 +892,17 @@ mod tests {
 		assert_eq!(back, text);
 	}
 
+	/// " hello" is in the vocabulary, but no merges lead to it.
+	#[test]
+	fn whole_words_go_before_merges() {
+		let mut t = tiny_tok();
+		let id = t.token_id("\u{0120}hello").unwrap();
+		assert_eq!(t.encode(" hello").len(), 6);
+		t.whole = true;
+		assert_eq!(t.encode(" hello"), [id]);
+		assert_eq!(t.encode(" hello hell").len(), 6);
+	}
+
 	#[test]
 	fn bpe_merges_chars_into_token() {
 		// vocab: 'a', 'b', and the merged token "ab"; merge ('a','b')
@@ -969,6 +918,7 @@ mod tests {
 			vocab,
 			token_to_id,
 			merges,
+			whole: false,
 			byte_encoder: enc,
 			byte_decoder: dec,
 			special: vec![],
@@ -1011,6 +961,7 @@ mod tests {
 			vocab,
 			token_to_id,
 			merges: HashMap::new(),
+			whole: false,
 			byte_encoder: enc,
 			byte_decoder: dec,
 			special,
@@ -1146,15 +1097,15 @@ mod chat_tests {
 	/// looks for and every call comes back as prose. Only CONTROL tokens are
 	/// hidden.
 	///
-	/// Needs the real GGUF (`QWEN_TEST_GGUF`), so it is skipped without it.
+	/// Needs a checkpoint's `tokenizer.json` (`QWEN_TEST_HF_TOKENIZER`), so
+	/// it is skipped without it.
 	#[test]
 	fn user_defined_tokens_are_whole_on_encode_and_visible_on_decode() {
-		let model = std::env::var("QWEN_TEST_GGUF").unwrap_or_default();
-		let Ok(g) = gguf::parse_file(&model) else {
-			eprintln!("user_defined_tokens…: skipped (QWEN_TEST_GGUF = {model:?} not a model)");
+		let hf = std::env::var("QWEN_TEST_HF_TOKENIZER").unwrap_or_default();
+		let Ok(tk) = Tokenizer::from_hf_json(std::path::Path::new(&hf)) else {
+			eprintln!("user_defined_tokens…: skipped (QWEN_TEST_HF_TOKENIZER = {hf:?} not a tokenizer.json)");
 			return;
 		};
-		let tk = Tokenizer::from_gguf(&g).unwrap();
 		for t in [
 			"<think>",
 			"</think>",
@@ -1172,37 +1123,6 @@ mod chat_tests {
 		assert_eq!(im.len(), 1);
 		assert_eq!(tk.decode(&im, true), "");
 		assert_eq!(tk.decode(&im, false), "<|im_start|>");
-	}
-
-	/// A Hugging Face `tokenizer.json` must tokenize exactly as the GGUF's
-	/// vocab does: same ids, same special-token handling, same decode.
-	/// `QWEN_TEST_HF_TOKENIZER`: the BF16 checkpoint's `tokenizer.json` (what
-	/// the NPU engine's build copies) or an OpenVINO export's. Needs it and
-	/// `QWEN_TEST_GGUF`, so it is skipped when either is absent.
-	#[test]
-	fn hf_json_tokenizer_matches_gguf() {
-		let model = std::env::var("QWEN_TEST_GGUF").unwrap_or_default();
-		let hf = std::env::var("QWEN_TEST_HF_TOKENIZER").unwrap_or_default();
-		let (Ok(g), true) = (
-			gguf::parse_file(&model),
-			std::path::Path::new(&hf).is_file(),
-		) else {
-			eprintln!(
-				"hf_json_tokenizer_matches_gguf: skipped (needs QWEN_TEST_GGUF and QWEN_TEST_HF_TOKENIZER)"
-			);
-			return;
-		};
-		let a = Tokenizer::from_gguf(&g).unwrap();
-		let b = Tokenizer::from_hf_json(std::path::Path::new(&hf)).unwrap();
-		assert_eq!(a.eos(), b.eos());
-		let text = "<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nHow's the café?  \u{1F600} \
-                    fn main() { println!(\"{}\", 12345); }\n\tÜber naïve 東京 <tool_call>\n<function=Bash>\n\
-                    </function>\n</tool_call><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
-		let (ia, ib) = (a.encode(text), b.encode(text));
-		assert_eq!(ia, ib);
-		assert_eq!(a.decode(&ia, true), b.decode(&ib, true));
-		assert_eq!(a.decode(&ia, false), text);
-		assert_eq!(b.decode(&ib, false), text);
 	}
 
 	/// Without tools the system turn is a plain one and nothing tool-shaped

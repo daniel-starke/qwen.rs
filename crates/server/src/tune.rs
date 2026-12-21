@@ -1,4 +1,4 @@
-//! `cli MODEL --tune-profile OUT`: measure this machine's best decode knobs
+//! `qcli MODEL --tune-profile OUT`: measure this machine's best decode knobs
 //! for agentic coding, per thinking mode and context depth, and write them
 //! as a profile (`profile.rs`).
 //!
@@ -16,10 +16,6 @@
 //!   Edit call (non-thinking) or reasoning (thinking). Each depth's prompt
 //!   extends the previous one, so the prefix cache prefills only what a
 //!   depth adds, and every trial at a depth restores the same state.
-//! - **Step costs.** On Flash-Next the MTP keeps the drafts that maximize
-//!   expected tokens per ms by a table of step costs
-//!   (`QWEN_FLASH_MTP_COST`): measured here at each depth by timing verify
-//!   steps of 1-8 positions of real tokens plus their draft chains.
 //! - **Knobs.** Coordinate descent from the code defaults (then from the
 //!   previous depth's result): for each knob, every candidate value is run
 //!   in `--tune-rounds` interleaved rounds (a round runs all values with
@@ -53,18 +49,6 @@ pub struct TuneOpts {
 	pub corpus: Option<PathBuf>,
 	/// Fewer candidate values.
 	pub quick: bool,
-}
-
-static TUNE: Mutex<Option<TuneOpts>> = Mutex::new(None);
-
-/// Make the next `serve` / `serve_engine` run the tuner instead of
-/// listening.
-pub fn set_tune(o: TuneOpts) {
-	*TUNE.lock().unwrap_or_else(|e| e.into_inner()) = Some(o);
-}
-
-pub(crate) fn take() -> Option<TuneOpts> {
-	TUNE.lock().unwrap_or_else(|e| e.into_inner()).take()
 }
 
 /// A candidate's mean rate must beat the current value's by this much.
@@ -145,138 +129,72 @@ fn param(name: &'static str, values: &[&str]) -> Param {
 /// What the loaded backend drafts with, which decides the knobs.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Kind {
-	GgufMtp(usize),
-	GgufDflash(usize),
-	GgufPlain,
-	/// Flash-Next's engine with its MTP head; the verify step's width.
-	Flash(usize),
+	/// The discrete GPU's engine with an MTP layer; the verify call's width. The engine
+	/// measures its own call costs, so only the knobs are tuned.
+	Card(usize),
+	/// The same with the DFlash2 drafter.
+	CardDflash(usize),
 	/// Another engine that verifies drafts.
 	EngineSpec,
 	EnginePlain,
 }
 
 fn kind(l: &Loaded) -> Kind {
-	match &l.backend {
-		Backend::Gguf(m) if m.dflash_enabled() => Kind::GgufDflash(m.draft_cap()),
-		Backend::Gguf(m) if m.mtp_enabled() => Kind::GgufMtp(m.draft_cap()),
-		Backend::Gguf(_) => Kind::GgufPlain,
-		Backend::Engine { eng, info } => {
-			let k = eng.lock().unwrap_or_else(|e| e.into_inner()).spec_k();
-			if k <= 1 {
-				Kind::EnginePlain
-			} else if info.model.contains("Flash") {
-				Kind::Flash(k)
-			} else {
-				Kind::EngineSpec
-			}
+	let info = &l.info;
+	let k = l.eng.lock().unwrap_or_else(|e| e.into_inner()).spec_k();
+	if k <= 1 {
+		Kind::EnginePlain
+	} else {
+		match (info.kind.family, info.kind.drafter) {
+			(crate::Family::Other, _) => Kind::EngineSpec,
+			(_, crate::Drafter::Dflash) => Kind::CardDflash(k),
+			_ => Kind::Card(k),
 		}
 	}
 }
 
-/// The code defaults (where descent starts) and the knobs to tune.
-fn knobs(k: Kind, quick: bool) -> (Vec<(String, String)>, Vec<Param>) {
-	let upto = |cap: usize, all: &[&'static str]| -> Vec<&'static str> {
-		all.iter()
-			.copied()
-			.filter(|v| v.parse::<usize>().is_ok_and(|n| n <= cap))
-			.collect()
-	};
-	let d = |v: &[(&str, &str)]| -> Vec<(String, String)> {
-		v.iter()
-			.map(|(a, b)| (a.to_string(), b.to_string()))
-			.collect()
-	};
-	let q = |full: &[&'static str], fast: &[&'static str]| -> Vec<&'static str> {
-		if quick { fast } else { full }.to_vec()
-	};
+/// The knobs to tune on backend `k`, by name: their candidates and starts
+/// come from `quant::knob::KNOBS`.
+fn tuned(k: Kind) -> &'static [&'static str] {
+	// (context drafts are chosen by expected tokens per call cost; with
+	// `QWEN_SUFFIX_EV=0` by match length, `QWEN_SUFFIX_ENGINE_MIN`)
 	match k {
-		Kind::GgufMtp(cap) => (
-			d(&[
-				("QWEN_MTP_N", &cap.to_string()),
-				("QWEN_MTP_PMIN", "0.8"),
-				("QWEN_SUFFIX_MIN", "12"),
-			]),
-			vec![
-				param(
-					"QWEN_MTP_N",
-					&upto(
-						cap,
-						&q(&["1", "2", "3", "4", "5", "7"], &["1", "2", "3", "5"]),
-					),
-				),
-				param(
-					"QWEN_MTP_PMIN",
-					&q(&["0.5", "0.65", "0.8", "0.9"], &["0.6", "0.8", "0.9"]),
-				),
-				param(
-					"QWEN_SUFFIX_MIN",
-					&q(&["6", "9", "12", "16"], &["8", "12", "16"]),
-				),
-			],
-		),
-		Kind::GgufDflash(cap) => (
-			d(&[
-				("QWEN_DFLASH_N", &cap.to_string()),
-				("QWEN_DFLASH_PMIN", "0"),
-				("QWEN_SUFFIX_MIN", "12"),
-			]),
-			vec![
-				param(
-					"QWEN_DFLASH_N",
-					&upto(cap, &q(&["2", "3", "4", "5", "7"], &["3", "4", "5"])),
-				),
-				param(
-					"QWEN_DFLASH_PMIN",
-					&q(&["0", "0.2", "0.35", "0.5"], &["0", "0.3"]),
-				),
-				param(
-					"QWEN_SUFFIX_MIN",
-					&q(&["6", "9", "12", "16"], &["8", "12", "16"]),
-				),
-			],
-		),
-		Kind::GgufPlain => (
-			d(&[("QWEN_SUFFIX_PLAIN_MIN", "3")]),
-			vec![param(
-				"QWEN_SUFFIX_PLAIN_MIN",
-				&q(&["3", "4", "6", "8"], &["3", "5", "8"]),
-			)],
-		),
-		Kind::Flash(width) => (
-			d(&[
-				("QWEN_FLASH_MTP_N", "3"),
-				("QWEN_FLASH_MTP_PSCALE", "0.8"),
-				("QWEN_FLASH_MTP_PMIN", "0.2"),
-				("QWEN_SUFFIX_ENGINE_MIN", "6"),
-			]),
-			vec![
-				param(
-					"QWEN_FLASH_MTP_N",
-					&upto(width - 1, &q(&["2", "3", "4", "5", "7"], &["2", "3", "5"])),
-				),
-				param(
-					"QWEN_FLASH_MTP_PSCALE",
-					&q(&["0.6", "0.7", "0.8", "0.9"], &["0.7", "0.8", "0.9"]),
-				),
-				param(
-					"QWEN_FLASH_MTP_PMIN",
-					&q(&["0.1", "0.2", "0.3"], &["0.1", "0.2", "0.3"]),
-				),
-				param(
-					"QWEN_SUFFIX_ENGINE_MIN",
-					&q(&["4", "6", "9", "12"], &["4", "6", "12"]),
-				),
-			],
-		),
-		Kind::EngineSpec => (
-			d(&[("QWEN_SUFFIX_ENGINE_MIN", "6")]),
-			vec![param(
-				"QWEN_SUFFIX_ENGINE_MIN",
-				&q(&["4", "6", "9", "12"], &["4", "6", "12"]),
-			)],
-		),
-		Kind::EnginePlain => (Vec::new(), Vec::new()),
+		Kind::Card(_) => &["QWEN_MTP_N", "QWEN_MTP_PMIN", "QWEN_SUFFIX_EV"],
+		Kind::CardDflash(_) => &["QWEN_DFLASH_N", "QWEN_DFLASH_PMIN", "QWEN_SUFFIX_EV"],
+		Kind::EngineSpec => &["QWEN_SUFFIX_ENGINE_MIN"],
+		Kind::EnginePlain => &[],
 	}
+}
+
+/// The code defaults (where descent starts) and the knobs to tune. A
+/// draft count's candidates stop at the engine's draft width less one,
+/// which is also its start.
+fn knobs(k: Kind, quick: bool) -> (Vec<(String, String)>, Vec<Param>) {
+	let width = match k {
+		Kind::Card(w) | Kind::CardDflash(w) => w,
+		Kind::EngineSpec | Kind::EnginePlain => 1,
+	};
+	let mut defaults = Vec::new();
+	let mut params = Vec::new();
+	for &name in tuned(k) {
+		let t = quant::knob::knob(name)
+			.and_then(|k| k.tune)
+			.unwrap_or_else(|| panic!("{name} has no tuner candidates"));
+		let all = if quick { t.quick } else { t.full };
+		let (start, values): (String, Vec<&str>) = match t.start {
+			Some(s) => (s.into(), all.to_vec()),
+			None => (
+				(width - 1).to_string(),
+				all.iter()
+					.copied()
+					.filter(|v| v.parse::<usize>().is_ok_and(|n| n < width))
+					.collect(),
+			),
+		};
+		defaults.push((name.to_string(), start));
+		params.push(param(name, &values));
+	}
+	(defaults, params)
 }
 
 /// The growing conversation: JSON message objects.
@@ -367,12 +285,7 @@ impl Conv {
 	/// The exact prompt length of the request (as `count_tokens`).
 	fn count(&mut self, l: &Loaded, think: bool) -> Result<usize, String> {
 		let req = Json::parse(self.request(think, 1, 0).as_bytes())?;
-		let tools = tools::specs_from_request(&req);
-		let tool_json: Vec<String> = tools.iter().map(|t| t.json.clone()).collect();
-		let turns = turns_from_request(&req, &mut |_| Ok(String::new()))?;
-		let th = thinking_from_request(&req)?.think;
-		let prompt = Tokenizer::build_prompt_with(&turns, &tool_json, th, th.open());
-		let n = encode_prompt(&l.tok, &prompt).len();
+		let n = count_tokens(l, &req)?;
 		self.est = n;
 		Ok(n)
 	}
@@ -453,53 +366,6 @@ fn trial(l: &Loaded, req: &str) -> Result<GenStats, String> {
 
 fn rate(s: &GenStats) -> f64 {
 	s.output_tokens as f64 / s.decode_s.max(1e-9)
-}
-
-/// Flash-Next's step costs at the engine's current depth: per width k, a
-/// verify step of k real tokens plus a chain of k - 1 drafts (one head
-/// pass that drafts nothing for k = 1), median of `reps`, in ms.
-fn step_costs(l: &Loaded, width: usize, ids: &[u32], reps: usize) -> Result<Vec<f64>, String> {
-	let Backend::Engine { eng, .. } = &l.backend else {
-		return Err("step costs need an engine".into());
-	};
-	let mut e = eng.lock().unwrap_or_else(|e| e.into_inner());
-	// a trial leaves its last verify step open
-	e.accept(0, None)?;
-	let mut t: Vec<Vec<f64>> = vec![Vec::new(); width];
-	let mut off = 0usize;
-	for _ in 0..reps {
-		for k in 1..=width {
-			let n = (k - 1).max(1).to_string();
-			let pmin = if k == 1 { "2" } else { "0" };
-			let _s = quant::knob::Scope::new(&[
-				("QWEN_FLASH_MTP_N", n.as_str()),
-				("QWEN_FLASH_MTP_PMIN", pmin),
-				("QWEN_FLASH_MTP_EARLY", "0"),
-				("QWEN_FLASH_MTP_COST", "0"),
-				("QWEN_FLASH_MTP_CAL", "0"),
-			]);
-			off = (off + 37) % (ids.len() - width - 1);
-			let t0 = Instant::now();
-			e.verify(&ids[off..off + k])?;
-			let d = e.accept(1, Some(ids[off + 1]))?;
-			t[k - 1].push(t0.elapsed().as_secs_f64() * 1e3);
-			if k > 1 && d.len() != k - 1 {
-				eprintln!(
-					"tune: warning: a chain of {} drafts asked, {} made",
-					k - 1,
-					d.len()
-				);
-			}
-		}
-	}
-	// the drafts of the last accept were never verified: drop them
-	e.accept(0, None)?;
-	Ok(t.into_iter()
-		.map(|mut v| {
-			v.sort_by(|a, b| a.total_cmp(b));
-			v[v.len() / 2]
-		})
-		.collect())
 }
 
 /// `cur` with `name` set to `v`.
@@ -648,13 +514,11 @@ fn today() -> String {
 	format!("{y:04}-{m:02}-{d:02}")
 }
 
-/// Run the tuner on `l` (see the module docs).
+/// Run the tuner on `l` (see the module docs), whose profile holds only
+/// sampling ([`crate::serve_engine`]): the trials' knobs are the only ones.
 pub(crate) fn run(l: &Loaded, o: TuneOpts) -> Result<(), String> {
 	let t_all = Instant::now();
-	// the trials' knobs must be the only ones: the profile keeps its
-	// sampling, loses its knobs
-	let base = current_profile();
-	set_profile(base.sampling_only());
+	let base = &l.cfg.profile;
 	let k = kind(l);
 	let (defaults, params) = knobs(k, o.quick);
 	eprintln!("tune: backend {k:?}, {} knobs", params.len());
@@ -687,13 +551,11 @@ pub(crate) fn run(l: &Loaded, o: TuneOpts) -> Result<(), String> {
 		"tune: depths {depths:?}, {} tokens per trial, {} rounds, context {ctx}",
 		o.tokens, o.rounds
 	);
-	let ids_for_costs: Vec<u32> = l.tok.encode(&conv.files[0].1);
 
 	let mut prof = profile::Profile::default();
 	prof.load = base.load.clone();
 	let mut summary: Vec<String> = Vec::new();
 	let mut prev: Vec<Option<Vec<(String, String)>>> = vec![None; 2];
-	let mut prev_cost: Option<String> = None;
 	let mut written: Vec<Vec<(String, String)>> = vec![Vec::new(); 2];
 	for (j, &d) in depths.iter().enumerate() {
 		if j > 0 || d > conv.est {
@@ -726,25 +588,7 @@ pub(crate) fn run(l: &Loaded, o: TuneOpts) -> Result<(), String> {
 		if conv.wraps > 0 {
 			eprintln!("tune: warning: the corpus wrapped around {} times (pass a larger --tune-corpus): context drafts will find repeated files", conv.wraps);
 		}
-		let mut fixed = Vec::new();
-		let mut band_common = Vec::new();
-		if let Kind::Flash(width) = k {
-			let c = step_costs(l, width, &ids_for_costs, 3)?;
-			let cs = c
-				.iter()
-				.map(|x| format!("{}", x.round().max(1.0) as u64))
-				.collect::<Vec<_>>()
-				.join(",");
-			eprintln!("tune: depth {n}: step costs (ms, 1..{width} positions + drafts) {cs}");
-			fixed.push(("QWEN_FLASH_MTP_COST".to_string(), cs.clone()));
-			if prev_cost.as_deref() != Some(cs.as_str()) {
-				band_common.push(("QWEN_FLASH_MTP_COST".to_string(), cs.clone()));
-				prev_cost = Some(cs);
-			}
-		}
-		if !band_common.is_empty() {
-			prof.push(None, from, band_common);
-		}
+		let fixed = Vec::new();
 		for &think in &o.modes {
 			let mi = think as usize;
 			let label = format!("depth {n} {}", if think { "think" } else { "nothink" });
@@ -844,34 +688,65 @@ fn write(
 mod tests {
 	use super::*;
 
+	/// The knobs, candidates and starts per backend.
+	#[test]
+	fn knob_lists() {
+		let names = |p: &[Param]| -> Vec<(String, Vec<String>)> {
+			p.iter()
+				.map(|p| (p.name.to_string(), p.values.clone()))
+				.collect()
+		};
+		let v = |s: &[&str]| s.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+		let (d, p) = knobs(Kind::Card(8), false);
+		assert_eq!(
+			d,
+			[
+				("QWEN_MTP_N", "7"),
+				("QWEN_MTP_PMIN", "0"),
+				("QWEN_SUFFIX_EV", "1")
+			]
+			.map(|(a, b)| (a.to_string(), b.to_string()))
+		);
+		assert_eq!(
+			names(&p),
+			vec![
+				("QWEN_MTP_N".into(), v(&["2", "3", "4", "5", "7"])),
+				("QWEN_MTP_PMIN".into(), v(&["0", "0.02", "0.05", "0.1"])),
+				("QWEN_SUFFIX_EV".into(), v(&["1", "0"])),
+			]
+		);
+		let (d, p) = knobs(Kind::CardDflash(5), true);
+		assert_eq!(d[0], ("QWEN_DFLASH_N".to_string(), "4".to_string()));
+		assert_eq!(names(&p)[0].1, v(&["3"]));
+		assert_eq!(names(&p)[1].1, v(&["0", "0.05"]));
+		let (d, p) = knobs(Kind::EngineSpec, false);
+		assert_eq!(
+			d,
+			vec![("QWEN_SUFFIX_ENGINE_MIN".to_string(), "6".to_string())]
+		);
+		assert_eq!(names(&p)[0].1, v(&["4", "6", "9", "12"]));
+		assert!(knobs(Kind::EnginePlain, false).1.is_empty());
+	}
+
 	#[test]
 	fn embedded_corpus_unpacks_to_the_sources() {
 		let c = embedded_corpus();
 		assert_eq!(c.len(), 21);
 		assert_eq!(c[0].0, "crates/server/src/lib.rs");
 		assert_eq!(c[0].1, include_str!("lib.rs"));
-		assert_eq!(c[20].0, "crates/ov/src/stateless.rs");
-		assert_eq!(c[20].1, include_str!("../../ov/src/stateless.rs"));
+		assert_eq!(c[20].0, "crates/chat/src/engine.rs");
+		assert_eq!(c[20].1, include_str!("../../chat/src/engine.rs"));
 	}
 
 	#[test]
 	fn knob_grids_hold_the_defaults_range() {
-		for k in [
-			Kind::GgufMtp(3),
-			Kind::GgufMtp(7),
-			Kind::GgufDflash(4),
-			Kind::GgufPlain,
-			Kind::Flash(8),
-			Kind::EngineSpec,
-		] {
+		for k in [Kind::Card(8), Kind::CardDflash(8), Kind::EngineSpec] {
 			let (d, p) = knobs(k, false);
 			for x in &p {
 				assert!(!x.values.is_empty(), "{k:?} {}", x.name);
 				assert!(get(&d, x.name).is_some(), "{k:?} {} has no default", x.name);
 			}
 		}
-		let (_, p) = knobs(Kind::GgufMtp(3), false);
-		assert_eq!(p[0].values, ["1", "2", "3"]);
 	}
 
 	#[test]

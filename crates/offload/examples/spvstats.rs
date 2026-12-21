@@ -1,9 +1,9 @@
 //! Compile SPIR-V compute shaders on the real device and print the driver's
 //! statistics for them (`VK_KHR_pipeline_executable_properties`): register
 //! count, shared memory, spills; whatever the driver reports. Timings alone
-//! cannot tell "this variant spilled" from "this variant is slower"; on the
-//! GTX 1060 a kernel above 128 registers per thread also halves the
-//! workgroups an SM holds for a 256-thread workgroup.
+//! cannot tell "this variant spilled" from "this variant is slower". An SM
+//! has 65536 registers: a 256-thread workgroup above 128 registers per
+//! thread holds it alone.
 //!
 //! ```text
 //! cargo run --release -p offload --features vulkan --example spvstats -- \

@@ -66,3 +66,13 @@ pub fn fp16_to_f32(h: u16) -> f32 {
 		f32::from_bits((sign << 31) | ((exp + 112) << 23) | (mant << 13))
 	}
 }
+
+/// `f32_to_fp16`, but rounding values below the smallest normal half to the
+/// nearest subnormal instead of to zero (as ggml's `GGML_FP32_TO_FP16`).
+pub(crate) fn f32_to_fp16_subnormal(v: f32) -> u16 {
+	let m = (v.abs() * (1u32 << 24) as f32).round();
+	if m >= 1024.0 {
+		return f32_to_fp16(v);
+	}
+	(m as u16) | if v < 0.0 { 0x8000 } else { 0 }
+}

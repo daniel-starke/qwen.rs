@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Break a GNU ld linker map of `cli` down by section, crate and symbol.
+"""Break a GNU ld linker map of `qcli` down by section, crate and symbol.
 
-`crates/cli/build.rs` makes the linker write `cli.map` beside the binary
-(`target/<profile>/cli.map`) on every link. This script reads it and prints
+`crates/qcli/build.rs` makes the linker write `qcli.map` beside the binary
+(`target/<profile>/qcli.map`) on every link. This script reads it and prints
 
 - the output sections' sizes (what the image is made of),
 - per section, the bytes by crate: by the object a piece came from
@@ -24,7 +24,7 @@ symbol sizes run up to the next named symbol: read `.rdata` from a
 `CARGO_PROFILE_DEPLOY_STRIP=false cargo build --profile deploy ...`, in a
 separate `CARGO_TARGET_DIR` so `target/deploy` stays the stripped one).
 
-    python scripts/mapsize.py target/release/cli.map [--exe target/release/cli.exe]
+    python scripts/mapsize.py target/release/qcli.map [--exe target/release/qcli.exe]
         [--nm NM] [--top N] [--section .text]... [--crate NAME] [--grep REGEX]
 
 `--crate` limits the symbol list to one crate (as attributed by name),

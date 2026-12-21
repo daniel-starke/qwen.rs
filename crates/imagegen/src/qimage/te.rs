@@ -94,12 +94,23 @@ impl TextEncoder {
 		vis: Option<&VisionRows>,
 		mut tap: impl FnMut(usize, &[f32]),
 	) -> Result<Encoded, String> {
+		self.encode_by(prompt, vis, |ids| self.encode_ids(ids, vis, &mut tap))
+	}
+
+	/// [`Self::encode_images`] with the layers computed by `run`: token ids to
+	/// every row's output of the last layer.
+	pub fn encode_by(
+		&self,
+		prompt: &str,
+		vis: Option<&VisionRows>,
+		run: impl FnOnce(&[u32]) -> Result<Vec<f32>, String>,
+	) -> Result<Encoded, String> {
 		let grids: &[(usize, usize)] = vis.map_or(&[], |v| &v.grids);
 		let tokens: Vec<usize> = grids.iter().map(|&(r, c)| r * c).collect();
 		let (ids, drop) = self.tokenize_images(prompt, &tokens)?;
 		let d = self.cfg.dim;
 		let pad = self.image_pad_id()?;
-		let x = self.encode_ids(&ids, vis, &mut tap)?;
+		let x = run(&ids)?;
 		let hidden = x[drop * d..].to_vec();
 		let image_pad = ids[drop..].iter().map(|&t| t == pad).collect();
 		Ok(Encoded {

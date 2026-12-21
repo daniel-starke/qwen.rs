@@ -1,6 +1,6 @@
 [package]
 name = "tokenizer"
-description = "Byte-level BPE tokenizer and chat template, read from the GGUF."
+description = "Byte-level BPE tokenizer and chat templates, read from a checkpoint's tokenizer.json."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -11,7 +11,7 @@ categories.workspace = true
 publish.workspace = true
 
 [dependencies]
-gguf = { path = "../gguf" }
+sampler = { path = "../sampler" }
 fancy-regex = { version = "0.13", default-features = false, features = ["std", "perf"] }
 # Only the Unicode tables the pre-tokenizer pattern uses (\p{L}, \p{M},
 # \p{N}, \s): general categories and Perl classes, not all of them.

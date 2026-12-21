@@ -8,11 +8,11 @@
 //!   driver or privilege needed). The NPU has no domain of its own: it is in
 //!   `pkg - cores - igpu`. `RAPL_Package0_DRAM` reads 0 on this platform, so
 //!   DRAM energy is not reported. Linux: `/sys/class/powercap/intel-rapl`.
-//! - **GTX 1060** (`gpu`): NVML, loaded at run time. Pascal has no energy
-//!   counter (`nvmlDeviceGetTotalEnergyConsumption` is Volta+), so a
-//!   background thread integrates `nvmlDeviceGetPowerUsage` every 100 ms
-//!   (the board reports a ~1 s average anyway): good for phases of a second
-//!   or more, noise below that.
+//! - **Discrete GPU** (`gpu`): NVML, loaded at run time; the board's own
+//!   energy counter (`nvmlDeviceGetTotalEnergyConsumption`). A card without
+//!   one (before Volta) has a background thread integrate
+//!   `nvmlDeviceGetPowerUsage` every 100 ms: good for phases of a second or
+//!   more, noise below that.
 //!
 //! RAPL counters update every ~1 ms but PDH may refresh them more slowly;
 //! like the GPU figure, a phase under ~100 ms is not meaningful.
@@ -199,7 +199,7 @@ mod gpu {
 	enum Src {
 		/// Volta+: the board's own millijoule counter.
 		Counter(Energy, usize),
-		/// Pascal: microjoules integrated by the sampler thread.
+		/// No counter: microjoules integrated by the sampler thread.
 		Sampled(&'static AtomicU64),
 	}
 

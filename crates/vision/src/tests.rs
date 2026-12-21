@@ -1,8 +1,7 @@
 //! Vision tower tests.
 //!
-//! The load path needs a real 0.9 GB mmproj, so it is exercised by the CLI
-//! (`--image-probe`) rather than here. What *is* testable in-process is the
-//! part that silently produces plausible nonsense when it is wrong: the grid
+//! What is tested here is the part that silently produces plausible
+//! nonsense when it is wrong: the grid
 //! geometry, the merge-block patch order, and the tower arithmetic itself.
 //!
 //! `tower_matches_numpy_reference` is the real gate. `tests/data/tiny.ref` is

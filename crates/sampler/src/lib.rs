@@ -136,34 +136,96 @@ impl Rng {
 	}
 }
 
-/// The penalties of `p` applied to a copy of `logits`, each once per distinct
-/// token of `prev` (the frequency penalty once per occurrence).
+/// The penalized logit of each distinct token of `prev`, by id: the penalties
+/// of `p` once per token (the frequency penalty once per occurrence). Only
+/// these differ from `logits`, so a row of the vocabulary's size is neither
+/// copied nor counted for them.
+fn edits(logits: &[f32], prev: &[u32], p: &SampleParams) -> Vec<(u32, f32)> {
+	let mut ids: Vec<u32> = prev
+		.iter()
+		.copied()
+		.filter(|&i| (i as usize) < logits.len())
+		.collect();
+	ids.sort_unstable();
+	ids.chunk_by(|a, b| a == b)
+		.map(|g| {
+			let mut v = logits[g[0] as usize];
+			if p.repeat_penalty != 1.0 {
+				v = if v > 0.0 {
+					v / p.repeat_penalty
+				} else {
+					v * p.repeat_penalty
+				};
+			}
+			v -= p.presence_penalty + p.frequency_penalty * g.len() as f32;
+			(g[0], v)
+		})
+		.collect()
+}
+
+/// The penalties of `p` applied to a copy of `logits`.
+#[cfg(test)]
 fn apply_penalties(logits: &[f32], prev: &[u32], p: &SampleParams) -> Vec<f32> {
 	let mut work = logits.to_vec();
-	let mut count = vec![0u32; work.len()];
-	for &id in prev {
-		if let Some(c) = count.get_mut(id as usize) {
-			*c += 1;
-		}
-	}
-	for &id in prev {
-		let i = id as usize;
-		let Some(c) = count.get_mut(i) else { continue };
-		if *c == 0 {
-			continue;
-		}
-		let v = &mut work[i];
-		if p.repeat_penalty != 1.0 {
-			*v = if *v > 0.0 {
-				*v / p.repeat_penalty
-			} else {
-				*v * p.repeat_penalty
-			};
-		}
-		*v -= p.presence_penalty + p.frequency_penalty * *c as f32;
-		*c = 0;
-	}
+	edits(logits, prev, p)
+		.into_iter()
+		.for_each(|(i, v)| work[i as usize] = v);
 	work
+}
+
+/// What the truncations leave of `logits` with the penalties of `params` for
+/// `prev`. The argmax needs no copy of the row; the rest a buffer per thread
+/// that is kept, since a fresh one of a few MB faults in page by page.
+fn kept_penalized(logits: &[f32], prev: &[u32], params: &SampleParams) -> Kept {
+	if !params.penalized() || prev.is_empty() {
+		return kept(logits, params);
+	}
+	let e = edits(logits, prev, params);
+	if params.temperature <= 0.0 {
+		return Kept::Argmax(argmax_edited(logits, &e));
+	}
+	thread_local! {
+		static WORK: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+	}
+	WORK.with(|w| {
+		let mut w = w.borrow_mut();
+		w.clear();
+		w.extend_from_slice(logits);
+		e.iter().for_each(|&(i, v)| w[i as usize] = v);
+		kept(&w, params)
+	})
+}
+
+/// [`argmax`] of `l` with the values of `e` (ascending ids) in place of its own.
+fn argmax_edited(l: &[f32], e: &[(u32, f32)]) -> u32 {
+	let edited = |i: usize| e.binary_search_by_key(&(i as u32), |x| x.0).is_ok();
+	let (mut best, mut bestv) = (0usize, f32::NEG_INFINITY);
+	// the first unedited index of the largest value, where it has one
+	let blocks = maxima(l);
+	let m = most(&blocks);
+	let hit = (m > f32::NEG_INFINITY)
+		.then(|| first_of(l, &blocks, m, |i| !edited(i)))
+		.flatten();
+	match hit {
+		Some(i) => (best, bestv) = (i, m),
+		None => {
+			for (i, &x) in l.iter().enumerate() {
+				if x > bestv && !edited(i) {
+					bestv = x;
+					best = i;
+				}
+			}
+		}
+	}
+	// the first index of the largest value, as one pass over the edited row
+	for &(i, v) in e {
+		let i = i as usize;
+		if v > bestv || (v == bestv && v > f32::NEG_INFINITY && i < best) {
+			bestv = v;
+			best = i;
+		}
+	}
+	best as u32
 }
 
 /// The `k` largest logits (all within `spread` of the maximum when `k` is
@@ -219,14 +281,7 @@ fn candidates(l: &[f32], k: usize, spread: f32) -> Vec<(f32, u32)> {
 /// Order as in Hugging Face / vLLM: penalties, temperature, top-k, top-p,
 /// min-p, then one uniform draw over what is left.
 pub fn sample(logits: &[f32], prev: &[u32], params: &SampleParams, rng: &mut Rng) -> u32 {
-	let pen;
-	let l: &[f32] = if params.penalized() && !prev.is_empty() {
-		pen = apply_penalties(logits, prev, params);
-		&pen
-	} else {
-		logits
-	};
-	let (cand, w) = match kept(l, params) {
+	let (cand, w) = match kept_penalized(logits, prev, params) {
 		Kept::Argmax(id) => return id,
 		Kept::Set(c, w) => (c, w),
 	};
@@ -318,6 +373,16 @@ impl Coupling {
 		(-(-u.ln()).ln()) as f32
 	}
 
+	/// [`Coupling::pick`] among the candidates `c`, logits with their tokens.
+	pub fn pick_of(&self, c: &[(f32, u32)], pos: u64) -> u32 {
+		let q: Vec<f32> = c.iter().map(|c| c.0).collect();
+		let id = |i: u32| c[i as usize].1;
+		match kept(&q, &self.params) {
+			Kept::Argmax(i) => id(i),
+			Kept::Set(s, w) => id(s[gumbel_max(&s, &w, |i| self.gumbel(pos, id(i)))].1),
+		}
+	}
+
 	/// The token the drafter proposes at `pos` from its logits `q`:
 	/// the coupled draw from `q` under this coupling's truncations (no
 	/// penalties: the drafter does not see the reply), and its weight's share
@@ -356,29 +421,59 @@ pub fn sample_coupled(
 	c: &Coupling,
 	pos: u64,
 ) -> u32 {
-	let pen;
-	let l: &[f32] = if params.penalized() && !prev.is_empty() {
-		pen = apply_penalties(logits, prev, params);
-		&pen
-	} else {
-		logits
-	};
-	match kept(l, params) {
+	match kept_penalized(logits, prev, params) {
 		Kept::Argmax(id) => id,
 		Kept::Set(cand, w) => cand[gumbel_max(&cand, &w, |id| c.gumbel(pos, id))].1,
 	}
 }
 
+/// The first index of the largest value; NaN counts as minus infinity, and 0
+/// when nothing is larger than that.
 fn argmax(v: &[f32]) -> u32 {
-	let mut best = 0usize;
-	let mut bestv = f32::NEG_INFINITY;
-	for (i, &x) in v.iter().enumerate() {
-		if x > bestv {
-			bestv = x;
-			best = i;
-		}
+	let blocks = maxima(v);
+	let m = most(&blocks);
+	if m == f32::NEG_INFINITY {
+		return 0;
 	}
-	best as u32
+	first_of(v, &blocks, m, |_| true).unwrap_or(0) as u32
+}
+
+/// Values a block of [`maxima`] holds.
+const BLOCK: usize = 1024;
+
+/// The largest value of `v`, NaN left out, in a form the compiler vectorizes.
+fn most(v: &[f32]) -> f32 {
+	let mut m = [f32::NEG_INFINITY; 16];
+	for c in v.chunks(16) {
+		m.iter_mut()
+			.zip(c)
+			.for_each(|(m, &v)| *m = if v > *m { v } else { *m });
+	}
+	m.into_iter()
+		.fold(f32::NEG_INFINITY, |a, b| if b > a { b } else { a })
+}
+
+/// [`most`] of each block of [`BLOCK`] values: a row of the vocabulary's size
+/// is read once, and only the blocks that hold the largest are read again.
+fn maxima(v: &[f32]) -> Vec<f32> {
+	v.chunks(BLOCK).map(most).collect()
+}
+
+/// The first index whose value is `m` and that `ok` takes, of the blocks whose
+/// largest is `m`.
+fn first_of(v: &[f32], blocks: &[f32], m: f32, ok: impl Fn(usize) -> bool) -> Option<usize> {
+	blocks
+		.iter()
+		.enumerate()
+		.filter(|(_, &b)| b == m)
+		.find_map(|(b, _)| {
+			let at = b * BLOCK;
+			v[at..(at + BLOCK).min(v.len())]
+				.iter()
+				.enumerate()
+				.find(|&(i, &x)| x == m && ok(at + i))
+				.map(|(i, _)| at + i)
+		})
 }
 
 #[cfg(test)]
@@ -411,6 +506,60 @@ mod tests {
 		let l = apply_penalties(&[5.0, 1.0], &[0, 0], &p);
 		assert!((l[0] - 5.0 / 1.5).abs() < 1e-6);
 		assert!((l[1] - 1.0).abs() < 1e-6);
+	}
+
+	#[test]
+	fn argmax_is_the_first_largest() {
+		let plain = |v: &[f32]| {
+			let (mut best, mut bestv) = (0usize, f32::NEG_INFINITY);
+			for (i, &x) in v.iter().enumerate() {
+				if x > bestv {
+					(best, bestv) = (i, x);
+				}
+			}
+			best as u32
+		};
+		let mut rng = Rng::new(5);
+		for case in 0..300 {
+			let n = 1 + case * 37 % 5000;
+			let mut l: Vec<f32> = (0..n).map(|_| (rng.next_f32() * 6.0).floor()).collect();
+			if case % 5 == 0 {
+				l[case % n] = f32::NAN;
+			}
+			if case % 13 == 0 {
+				l.iter_mut().for_each(|v| *v = f32::NEG_INFINITY);
+			}
+			assert_eq!(argmax(&l), plain(&l), "{case}");
+		}
+	}
+
+	#[test]
+	fn argmax_with_edits_is_that_of_the_edited_row() {
+		let mut rng = Rng::new(3);
+		for case in 0..2000 {
+			let n = 1 + case * 7 % 3000;
+			let mut l: Vec<f32> = (0..n).map(|_| (rng.next_f32() * 8.0).floor()).collect();
+			if case % 7 == 0 {
+				l[case % n] = f32::NAN;
+			}
+			if case % 11 == 0 {
+				l.iter_mut().for_each(|v| *v = f32::NEG_INFINITY);
+			}
+			let prev: Vec<u32> = (0..case % 6)
+				.map(|_| (rng.next_u64() % n as u64) as u32)
+				.collect();
+			let p = SampleParams {
+				presence_penalty: (case % 4) as f32,
+				repeat_penalty: 1.0 + (case % 3) as f32 * 0.5,
+				..SampleParams::greedy()
+			};
+			let e = edits(&l, &prev, &p);
+			assert_eq!(
+				argmax_edited(&l, &e),
+				argmax(&apply_penalties(&l, &prev, &p)),
+				"{l:?} {prev:?}"
+			);
+		}
 	}
 
 	#[test]
@@ -575,6 +724,15 @@ mod tests {
 			seed: 5,
 			params: sp,
 		};
+		for pos in 0..1000 {
+			let c_l: Vec<(f32, u32)> = q_l
+				.iter()
+				.copied()
+				.zip(0u32..q_l.len() as u32)
+				.rev()
+				.collect();
+			assert_eq!(c.pick_of(&c_l, pos), c.pick(&q_l, pos).0);
+		}
 		let (mut same, mut close, mut argmax_hit) = (0, 0, 0);
 		let n = 20_000;
 		for pos in 0..n {

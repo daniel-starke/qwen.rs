@@ -16,7 +16,9 @@
 //! text back into typed JSON without a schema-aware parser: the wire format
 //! carries no types at all. [`ToolSpec::params`] is what supplies them.
 
-use crate::{jstr, Json};
+use tokenizer::chat::Family;
+
+use crate::{family, jstr, Json};
 
 /// One tool the caller declared, ready for both directions.
 pub struct ToolSpec {
@@ -24,7 +26,8 @@ pub struct ToolSpec {
 	/// The tool rendered as the template's `tool | tojson`, cached because it
 	/// goes into the prompt on every request of the conversation.
 	pub json: String,
-	/// `(parameter, JSON Schema "type")` for each declared property. This is
+	/// `(parameter, JSON Schema "type")` for each declared property (Qwen4:
+	/// its [`chatfmt::schema_type`]). This is
 	/// the *only* thing that can tell `"123"` (a string parameter) from `123`
 	/// (a number one) when parsing a call back out of the model's text.
 	pub params: Vec<(String, String)>,
@@ -49,12 +52,33 @@ pub enum Choice {
 /// wrapper is what the model was trained to read. A tool without a name is
 /// dropped rather than rendered as `"name": null`, which the model would
 /// cheerfully try to call.
-pub fn specs_from_request(req: &Json) -> Vec<ToolSpec> {
+///
+/// Qwen4 reads an OpenAI tool as the client wrote it, with all its fields:
+/// `openai::to_messages_request` passes it on and it is taken as it is.
+pub fn specs_from_request(req: &Json, family: Family) -> Vec<ToolSpec> {
 	let Some(arr) = req.get("tools").and_then(|v| v.as_array()) else {
 		return Vec::new();
 	};
 	let mut out = Vec::new();
 	for t in arr {
+		if let (Family::Qwen4, Some(f)) = (family, t.get("function")) {
+			let Some(name) = f.get("name").and_then(|v| v.as_str()) else {
+				continue;
+			};
+			let wrapped = match t.get("type").and_then(|v| v.as_str()) {
+				Some("function") => t.clone(),
+				_ => Json::Obj(vec![
+					("type".to_string(), Json::Str("function".to_string())),
+					("function".to_string(), f.clone()),
+				]),
+			};
+			out.push(ToolSpec {
+				name: name.to_string(),
+				json: wrapped.to_string_spaced(),
+				params: param_types(f.get("parameters"), family),
+			});
+			continue;
+		}
 		let Some(name) = t.get("name").and_then(|v| v.as_str()) else {
 			continue;
 		};
@@ -70,21 +94,8 @@ pub fn specs_from_request(req: &Json) -> Vec<ToolSpec> {
 		if let Some(d) = t.get("description").and_then(|v| v.as_str()) {
 			func.push(("description".to_string(), Json::Str(d.to_string())));
 		}
-		let mut params = Vec::new();
+		let params = param_types(schema, family);
 		if let Some(schema) = schema {
-			if let Some(Json::Obj(props)) = schema.get("properties") {
-				for (k, v) in props {
-					let ty = v
-						.get("type")
-						.and_then(|t| t.as_str())
-						.map(|s| s.to_string())
-						// A property with no `type` is legal JSON Schema
-						// (`enum`, `anyOf`, `$ref`). "" means "guess from the
-						// text" in `coerce`.
-						.unwrap_or_default();
-					params.push((k.clone(), ty));
-				}
-			}
 			func.push(("parameters".to_string(), schema.clone()));
 		}
 		let wrapped = Json::Obj(vec![
@@ -98,6 +109,18 @@ pub fn specs_from_request(req: &Json) -> Vec<ToolSpec> {
 		});
 	}
 	out
+}
+
+/// [`ToolSpec::params`] of a tool's schema.
+fn param_types(schema: Option<&Json>, family: Family) -> Vec<(String, String)> {
+	let Some(Json::Obj(props)) = schema.and_then(|s| s.get("properties")) else {
+		return Vec::new();
+	};
+	let codec = family::codec(family);
+	props
+		.iter()
+		.map(|(k, v)| (k.clone(), codec.param_type(v)))
+		.collect()
 }
 
 /// Read `tool_choice`. Anything unrecognized is `Auto`, which is the API default
@@ -215,21 +238,39 @@ pub fn parse_call(raw: &str, tools: &[ToolSpec]) -> Option<ParsedCall> {
 /// tried as JSON and kept as a string if that fails, which is the same rule the
 /// template used when it wrote the value out.
 fn coerce(text: &str, ty: &str) -> Json {
-	match ty {
-		"string" => Json::Str(text.to_string()),
-		"" => Json::parse(text.trim().as_bytes()).unwrap_or_else(|_| Json::Str(text.to_string())),
-		_ => match Json::parse(text.trim().as_bytes()) {
-			// A malformed number or object is still better delivered as the
-			// text the model wrote than dropped: the tool can say so.
-			Ok(v) => v,
-			Err(_) => Json::Str(text.to_string()),
-		},
+	let raw = || Json::Str(text.to_string());
+	if ty == "string" {
+		return raw();
 	}
+	// The whole text has to be the value: `5 apples` is not 5. A malformed
+	// number or object is still better delivered as the text the model wrote
+	// than dropped: the tool can say so.
+	Json::parse_all(text.as_bytes()).unwrap_or_else(|_| raw())
 }
 
 // ===========================================================================
 // Splitting the output stream
 // ===========================================================================
+
+/// A structuring token of a reply, where the tokenizer tells it from text.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Mark {
+	ThinkOpen,
+	ThinkClose,
+	CallOpen,
+	CallClose,
+}
+
+impl Mark {
+	fn text(self) -> &'static str {
+		match self {
+			Mark::ThinkOpen => "<think>",
+			Mark::ThinkClose => "</think>",
+			Mark::CallOpen => "<tool_call>",
+			Mark::CallClose => "</tool_call>",
+		}
+	}
+}
 
 #[derive(PartialEq)]
 enum Mode {
@@ -369,6 +410,46 @@ impl OutputSplitter {
 		out
 	}
 
+	/// Feed text whose markers the caller has told apart ([`Self::mark`]): one
+	/// spelled out in it is text. Returns what is safe to send.
+	pub fn push_plain(&mut self, piece: &str) -> String {
+		match self.mode {
+			Mode::Text => return piece.to_string(),
+			Mode::Call => self.buf.push_str(piece),
+			Mode::Think => {
+				self.buf.push_str(piece);
+				// Trailing whitespace may be the block's last.
+				let n = self.buf.trim_end().len();
+				let body: String = self.buf.drain(..n).collect();
+				self.think_text(&body, false);
+			}
+		}
+		String::new()
+	}
+
+	/// Feed a marker, for callers of [`Self::push_plain`]. Inside a think block
+	/// or a call only the one that ends it counts, the others are its text. A
+	/// closing one outside is dropped.
+	pub fn mark(&mut self, m: Mark) {
+		match (&self.mode, m) {
+			(Mode::Text, Mark::ThinkOpen) => self.mode = Mode::Think,
+			(Mode::Text, Mark::CallOpen) => self.mode = Mode::Call,
+			(Mode::Text, _) => {}
+			(Mode::Think, Mark::ThinkClose) => {
+				self.buf.clear();
+				self.think_started = false;
+				self.mode = Mode::Text;
+			}
+			(Mode::Call, Mark::CallClose) => {
+				self.calls.push(std::mem::take(&mut self.buf));
+				self.mode = Mode::Text;
+			}
+			(_, m) => {
+				self.push_plain(m.text());
+			}
+		}
+	}
+
 	/// End of generation: flush what is left.
 	///
 	/// A held-back partial marker was never a marker after all, so it is text. A
@@ -501,6 +582,20 @@ mod tests {
 		assert_eq!(c.input_json(), r#"{"n":7,"s":"hello"}"#);
 	}
 
+	/// Text that only starts like a JSON value is text, whatever the type.
+	#[test]
+	fn a_value_with_text_behind_it_stays_text() {
+		for ty in ["", "integer", "object"] {
+			for text in ["5 apples", "{} and more", "true story", "[1] [2]"] {
+				assert_eq!(coerce(text, ty).as_str(), Some(text), "{ty:?}");
+			}
+		}
+		assert_eq!(
+			coerce(" {\"a\": [1]}\n", "object").to_string(),
+			r#"{"a":[1]}"#
+		);
+	}
+
 	/// `max_tokens` in the middle of a call: keep the name and whatever
 	/// parameters completed, rather than returning nothing.
 	#[test]
@@ -612,7 +707,7 @@ mod tests {
 			br#"{"tools":[{"name":"Read","description":"d","input_schema":{"type":"object","properties":{"p":{"type":"string"}}}}]}"#,
 		)
 		.unwrap();
-		let s = specs_from_request(&req);
+		let s = specs_from_request(&req, Family::Qwen38);
 		assert_eq!(s.len(), 1);
 		assert_eq!(s[0].name, "Read");
 		assert_eq!(s[0].params, vec![("p".to_string(), "string".to_string())]);
@@ -629,7 +724,7 @@ mod tests {
 	fn specs_skip_server_side_tools() {
 		let req = Json::parse(br#"{"tools":[{"type":"web_search_20250305","name":"web_search"}]}"#)
 			.unwrap();
-		assert!(specs_from_request(&req).is_empty());
+		assert!(specs_from_request(&req, Family::Qwen38).is_empty());
 	}
 
 	#[test]

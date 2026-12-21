@@ -21,158 +21,16 @@
 //! The timestep embedding is `[cos, sin]` of the **unscaled** `t` in [0, 1]
 //! (`t = 1 - sigma`, 1 = clean) through `linear_1 -> SiLU -> linear_2`, with
 //! biases.
-//!
-//! Resident ([`Dit::load`]): the matmuls quantized once, and the
-//! modulation as tables: it depends only on the timestep, and a job uses
-//! only the schedule's timesteps and the references' [`REF_T`], so the 13B
-//! parameters of the AdaLN projections become 7 x 50 x 3 x 6 x 5376 f32
-//! (~135 MB), `norm_out`'s likewise. A timestep outside the tables falls
-//! back to the projections, read from the checkpoint.
 
 use super::config::{DitCfg, MODALITIES, REF_T};
 use super::layout::Layout;
-use crate::ops::{self, Lin, WFmt};
-use crate::wcache;
-use npubuild::st::Checkpoint;
+use crate::ops::{self, Lin};
+use cardbuild::st::Checkpoint;
 use std::path::Path;
-
-/// The NPU build's calibration (`npubuild::h3img::Cal`): while set, the
-/// blocks record the largest magnitude of their input (block 0), of their
-/// rotated QKV, out and gate / up inputs, of their output, and of the MLP's
-/// gate and hidden state.
-pub static CAL: std::sync::Mutex<Option<npubuild::h3img::Cal>> = std::sync::Mutex::new(None);
-
-/// The NPU build's GPTQ calibration: while set, every block adds its
-/// QKV, out, gate / up and down inputs to its Hessians
-/// (`npubuild::h3img::HNAMES`).
-pub static HESS: std::sync::Mutex<Option<Vec<[npubuild::gptq::Gram; 4]>>> =
-	std::sync::Mutex::new(None);
-
-/// Add the rows `x` to block `l`'s Hessian `i`.
-fn hess_add(l: usize, i: usize, x: &[f32]) {
-	if let Some(h) = HESS.lock().unwrap().as_mut() {
-		h[l][i].add(x);
-	}
-}
-
-fn cal_on() -> bool {
-	CAL.lock().unwrap().is_some()
-}
-
-/// Record `v` as block `l`'s statistic `i` (`l` = `None`: the input).
-fn cal_max(l: Option<usize>, i: usize, v: f32) {
-	if let Some(c) = CAL.lock().unwrap().as_mut() {
-		match l {
-			None => c.xin = c.xin.max(v),
-			Some(l) => {
-				if c.blocks.len() <= l {
-					c.blocks.resize(l + 1, [0.0; 6]);
-				}
-				c.blocks[l][i] = c.blocks[l][i].max(v);
-			}
-		}
-	}
-}
-
-fn max_abs(x: &[f32]) -> f32 {
-	let m = std::sync::Mutex::new(0f32);
-	const C: usize = 1 << 16;
-	quant::par_for(x.len().div_ceil(C), |i| {
-		let v = x[i * C..((i + 1) * C).min(x.len())]
-			.iter()
-			.fold(0f32, |a, &b| a.max(b.abs()));
-		let mut g = m.lock().unwrap();
-		*g = g.max(v);
-	});
-	m.into_inner().unwrap()
-}
-
-/// The largest magnitude of the rows of `x` (`k` wide) after the NPU
-/// graphs' rotation.
-fn rot_max(x: &[f32], k: usize) -> f32 {
-	let mut r = x.to_vec();
-	npubuild::gptq::rotate_rows_b(&mut r, k, &npubuild::gptq::signs(k), npubuild::qimage::ROT);
-	max_abs(&r)
-}
-
-/// The attention on the cores in int8 (`quant::K8`: Q.K and P V on
-/// AVX-VNNI) when `QWEN_H3_ATTN_I8=1`; f32 by default: on the s512
-/// reference int8 doubled step 2's velocity error on the NPU backend
-/// (6.6e-2 -> 1.1e-1) and moved the CPU backend's free-running image from
-/// 23.4 to 18.7 dB, for 5 % of a 4 MP job on the NPU backend.
-pub fn attn_i8() -> bool {
-	std::env::var("QWEN_H3_ATTN_I8").is_ok_and(|v| v == "1")
-}
-
-/// Full (bidirectional) attention of `n` rows of q / k / v (`[n][heads *
-/// hd]`) into `out`, in int8 when `int8` (and [`attn_i8`]).
-pub fn attention_rows(
-	q: &[f32],
-	k: &[f32],
-	v: &[f32],
-	n: usize,
-	heads: usize,
-	hd: usize,
-	int8: bool,
-	out: &mut [f32],
-) {
-	let scale = 1.0 / (hd as f32).sqrt();
-	if int8 && attn_i8() && quant::K8::supported(hd) {
-		let mut kh = vec![0u16; k.len()];
-		let mut vh = vec![0u16; v.len()];
-		quant::f32_to_f16_slice(k, &mut kh);
-		quant::f32_to_f16_slice(v, &mut vh);
-		let mut k8 = quant::K8::default();
-		k8.pack(&kh, n, heads, hd);
-		k8.pack_v(&vh);
-		quant::attn_block_rows_k8(q, &kh, &k8, &vh, n, 0, heads, hd, scale, n, out);
-	} else {
-		quant::attn_block(q, k, v, n, 0, heads, heads, hd, scale, out);
-	}
-}
 
 pub struct Dit {
 	pub cfg: DitCfg,
 	pub ck: Checkpoint,
-	/// The quantized weights and tables ([`Self::load`]); `None` = the
-	/// reference, which converts each block from BF16 per use.
-	res: Option<Resident>,
-}
-
-/// What [`Dit::load`] keeps.
-struct Resident {
-	blocks: Vec<BlockW>,
-	refiner: Vec<BlockW>,
-	ctx: Lin,
-	ctx_b: Vec<f32>,
-	proj_in: Lin,
-	proj_in_b: Vec<f32>,
-	refiner_norm: Vec<f32>,
-	out_norm: Vec<f32>,
-	/// `pdd_proj_out.i` weight and bias per step.
-	heads: Vec<(Vec<f32>, Vec<f32>)>,
-	/// The timesteps the tables hold.
-	ts: Vec<f32>,
-	/// Per block `[ts][MODALITIES][6][hidden]`.
-	adaln: Vec<Vec<f32>>,
-	/// `norm_out`'s `[ts][2][hidden]` (shift, scale).
-	out_ss: Vec<f32>,
-}
-
-/// A block's weights: resident, or loaded for one use.
-enum BlockRef<'a> {
-	Res(&'a BlockW),
-	Own(Box<BlockW>),
-}
-
-impl std::ops::Deref for BlockRef<'_> {
-	type Target = BlockW;
-	fn deref(&self) -> &BlockW {
-		match self {
-			BlockRef::Res(b) => b,
-			BlockRef::Own(b) => b,
-		}
-	}
 }
 
 /// `(cos, sin)` per row over the `3 * rope_freq` rotary frequencies
@@ -242,42 +100,6 @@ pub struct BlockW {
 	pub down: Lin,
 }
 
-impl BlockW {
-	fn lins(&self) -> [&Lin; 7] {
-		[
-			&self.q, &self.k, &self.v, &self.o, &self.up, &self.gate, &self.down,
-		]
-	}
-
-	fn bytes(&self) -> usize {
-		self.lins().iter().map(|l| l.bytes()).sum()
-	}
-
-	fn save(&self, w: &mut wcache::Writer) -> Result<(), String> {
-		for v in [&self.n1, &self.n2, &self.nq, &self.nk] {
-			w.f32s(v)?;
-		}
-		self.lins().iter().try_for_each(|l| w.lin(l))
-	}
-
-	fn read(r: &mut wcache::Reader) -> Result<BlockW, String> {
-		let (n1, n2, nq, nk) = (r.f32s()?, r.f32s()?, r.f32s()?, r.f32s()?);
-		Ok(BlockW {
-			n1,
-			n2,
-			nq,
-			nk,
-			q: r.lin()?,
-			k: r.lin()?,
-			v: r.lin()?,
-			o: r.lin()?,
-			up: r.lin()?,
-			gate: r.lin()?,
-			down: r.lin()?,
-		})
-	}
-}
-
 /// `x[s][k] w^T + b`.
 pub fn linear_b(x: &[f32], s: usize, k: usize, w: &[f32], b: &[f32]) -> Vec<f32> {
 	let n = b.len();
@@ -330,155 +152,7 @@ impl Dit {
 		Ok(Dit {
 			cfg: cfg.clone(),
 			ck,
-			res: None,
 		})
-	}
-
-	/// [`Self::open`] with every matmul converted to `fmt` once and kept,
-	/// and the modulation tables of timesteps `ts` (and [`REF_T`]); through
-	/// the weight cache file `file` when given (read when it was made from
-	/// this checkpoint, `fmt` and `ts`, else written after the load).
-	/// `progress(block)` after each transformer block. `WFmt::F32` keeps
-	/// nothing (the reference).
-	pub fn load(
-		dir: &Path,
-		cfg: &DitCfg,
-		fmt: WFmt,
-		ts: &[f32],
-		file: Option<&Path>,
-		mut progress: impl FnMut(usize),
-	) -> Result<Dit, String> {
-		let mut d = Self::open(dir, cfg)?;
-		if fmt == WFmt::F32 {
-			return Ok(d);
-		}
-		let all = with_ref(ts);
-		let key = match file {
-			Some(_) => Some(wcache::key(
-				&dir.join("transformer_diffusers"),
-				&format!("h3dit;{fmt:?};rot {};ts {all:?}", ops::rot_on()),
-			)?),
-			None => None,
-		};
-		if let (Some(f), Some(k)) = (file, &key) {
-			if let Some(mut r) = wcache::Reader::open(f, k) {
-				d.res = Some(Resident::read(&mut r, cfg, &mut progress)?);
-				return Ok(d);
-			}
-		}
-		let res = d.make_resident(fmt, all, true, &mut progress)?;
-		if let (Some(f), Some(k)) = (file, &key) {
-			let save = || -> Result<(), String> {
-				let mut w = wcache::Writer::create(f, k)?;
-				res.save(&mut w)?;
-				w.finish()
-			};
-			if let Err(e) = save() {
-				eprintln!("image: transformer weights not cached: {e}");
-			}
-		}
-		d.res = Some(res);
-		Ok(d)
-	}
-
-	/// [`Self::open`] with what the NPU backend leaves to the cores: the
-	/// text rows' embedder and refiner (in `fmt`), `proj_in`, `norm_out`'s
-	/// table of timesteps `ts` (and [`REF_T`]) and the output heads; no
-	/// blocks, no AdaLN tables.
-	pub fn load_small(dir: &Path, cfg: &DitCfg, fmt: WFmt, ts: &[f32]) -> Result<Dit, String> {
-		let mut d = Self::open(dir, cfg)?;
-		d.res = Some(d.make_resident(fmt, with_ref(ts), false, &mut |_| {})?);
-		Ok(d)
-	}
-
-	/// The resident AdaLN tables: (timesteps, per block
-	/// `[ts][MODALITIES][6][hidden]`).
-	pub fn tables(&self) -> Option<(&[f32], &[Vec<f32>])> {
-		self.res
-			.as_ref()
-			.filter(|r| !r.adaln.is_empty())
-			.map(|r| (&r.ts[..], &r.adaln[..]))
-	}
-
-	fn make_resident(
-		&self,
-		fmt: WFmt,
-		ts: Vec<f32>,
-		with_blocks: bool,
-		progress: &mut dyn FnMut(usize),
-	) -> Result<Resident, String> {
-		let c = &self.cfg;
-		let temb = self.temb(&ts)?;
-		let mut blocks = Vec::with_capacity(c.layers);
-		let mut adaln = Vec::with_capacity(c.layers);
-		for l in (0..c.layers).filter(|_| with_blocks) {
-			blocks.push(self.load_block(&format!("transformer_blocks.{l}."), fmt)?);
-			adaln.push(self.adaln(l, &temb)?);
-			progress(l);
-		}
-		let refiner = (0..c.refiner_layers)
-			.map(|j| self.load_block(&format!("token_refiner.refiner_blocks.{j}."), fmt))
-			.collect::<Result<_, _>>()?;
-		let (k, d, pd) = (c.text_dim, c.hidden, c.patch_dim());
-		Ok(Resident {
-			blocks,
-			refiner,
-			ctx: Lin::new(self.w("context_embedder.weight")?, d, k, fmt),
-			ctx_b: self.w("context_embedder.bias")?,
-			proj_in: Lin::new(self.w("proj_in.weight")?, d, pd, WFmt::F32),
-			proj_in_b: self.w("proj_in.bias")?,
-			refiner_norm: self.w("token_refiner.final_norm.weight")?,
-			out_norm: self.w("norm_out.norm.weight")?,
-			heads: (0..c.pdd_heads)
-				.map(|i| {
-					let p = format!("pdd_proj_out.{i}.");
-					Ok((self.w(&format!("{p}weight"))?, self.w(&format!("{p}bias"))?))
-				})
-				.collect::<Result<_, String>>()?,
-			out_ss: self.out_table(&temb)?,
-			ts,
-			adaln,
-		})
-	}
-
-	/// Bytes of the resident weights and tables.
-	pub fn resident_bytes(&self) -> usize {
-		self.res.as_ref().map_or(0, |r| {
-			r.blocks
-				.iter()
-				.chain(&r.refiner)
-				.map(BlockW::bytes)
-				.sum::<usize>()
-				+ r.ctx.bytes()
-				+ r.adaln.iter().map(|t| t.len() * 4).sum::<usize>()
-				+ r.out_ss.len() * 4
-		})
-	}
-
-	fn block_w(&self, l: usize) -> Result<BlockRef<'_>, String> {
-		Ok(match &self.res {
-			Some(r) => BlockRef::Res(&r.blocks[l]),
-			None => BlockRef::Own(Box::new(
-				self.load_block(&format!("transformer_blocks.{l}."), WFmt::F32)?,
-			)),
-		})
-	}
-
-	fn refiner_w(&self, j: usize) -> Result<BlockRef<'_>, String> {
-		Ok(match &self.res {
-			Some(r) => BlockRef::Res(&r.refiner[j]),
-			None => BlockRef::Own(Box::new(
-				self.load_block(&format!("token_refiner.refiner_blocks.{j}."), WFmt::F32)?,
-			)),
-		})
-	}
-
-	/// The resident tables' row of each of `ts`, when they hold them all.
-	fn table_rows(&self, ts: &[f32]) -> Option<Vec<usize>> {
-		let r = self.res.as_ref()?;
-		ts.iter()
-			.map(|t| r.ts.iter().position(|x| x == t))
-			.collect()
 	}
 
 	fn w(&self, name: &str) -> Result<Vec<f32>, String> {
@@ -486,13 +160,13 @@ impl Dit {
 	}
 
 	/// The weights of block `prefix` (`transformer_blocks.L.` or
-	/// `token_refiner.refiner_blocks.L.`), matmuls in `fmt`.
-	pub fn load_block(&self, prefix: &str, fmt: WFmt) -> Result<BlockW, String> {
+	/// `token_refiner.refiner_blocks.L.`).
+	pub fn load_block(&self, prefix: &str) -> Result<BlockW, String> {
 		let c = &self.cfg;
 		let (d, inner, f) = (c.hidden, c.inner(), c.ffn);
 		let p = |n: &str| format!("{prefix}{n}");
 		let lin = |n: &str, rows: usize, cols: usize| -> Result<Lin, String> {
-			Ok(Lin::new(self.ck.mat(&p(n), rows, cols)?, rows, cols, fmt))
+			Ok(Lin::new(self.ck.mat(&p(n), rows, cols)?, rows, cols))
 		};
 		let ff0 = p("ff.net.0.proj.weight");
 		if self.ck.shape(&ff0)? != [2 * f, d] {
@@ -508,8 +182,8 @@ impl Dit {
 			nk: self.w(&p("attn.norm_k.weight"))?,
 			o: lin("attn.to_out.0.weight", d, inner)?,
 			// SwiGLU: the first half of `net.0.proj` is the value, the second the gate
-			up: Lin::new(self.ck.rows(&ff0, 0, f)?, f, d, fmt),
-			gate: Lin::new(self.ck.rows(&ff0, f, 2 * f)?, f, d, fmt),
+			up: Lin::new(self.ck.rows(&ff0, 0, f)?, f, d),
+			gate: Lin::new(self.ck.rows(&ff0, f, 2 * f)?, f, d),
 			down: lin("ff.net.2.weight", d, f)?,
 		})
 	}
@@ -517,13 +191,7 @@ impl Dit {
 	/// Full attention of rows `h` (`[n][hidden]`, already normalized and
 	/// modulated) through `w`: q / k head norms, RoPE (`rope`, `None` in the
 	/// refiner), SDPA over all rows, `to_out`.
-	fn attention(
-		&self,
-		w: &BlockW,
-		h: &[f32],
-		rope: Option<&Rope>,
-		cal: Option<usize>,
-	) -> Vec<f32> {
+	fn attention(&self, w: &BlockW, h: &[f32], rope: Option<&Rope>) -> Vec<f32> {
 		let c = &self.cfg;
 		let (hd, nh) = (c.head_dim, c.heads);
 		let n = h.len() / c.hidden;
@@ -540,18 +208,24 @@ impl Dit {
 			r.apply(&mut k, nh, hd);
 		}
 		let mut a = vec![0f32; n * nh * hd];
-		// int8 in the quantized backend, f32 in the reference
-		attention_rows(&q, &k, &v, n, nh, hd, self.res.is_some(), &mut a);
+		quant::attn_block(
+			&q,
+			&k,
+			&v,
+			n,
+			0,
+			nh,
+			nh,
+			hd,
+			1.0 / (hd as f32).sqrt(),
+			&mut a,
+		);
 		drop((q, k, v));
-		if let Some(l) = cal {
-			cal_max(Some(l), 1, rot_max(&a, nh * hd));
-			hess_add(l, 1, &a);
-		}
 		w.o.apply(&a, n)
 	}
 
 	/// The SwiGLU MLP of rows `h` by row chunks, added to `x` through `add`.
-	fn mlp(&self, w: &BlockW, h: &[f32], cal: Option<usize>, mut add: impl FnMut(usize, &[f32])) {
+	fn mlp(&self, w: &BlockW, h: &[f32], mut add: impl FnMut(usize, &[f32])) {
 		let d = self.cfg.hidden;
 		let n = h.len() / d;
 		for c0 in (0..n).step_by(ops::MLP_CHUNK) {
@@ -559,12 +233,6 @@ impl Dit {
 			let hc = &h[c0 * d..(c0 + r) * d];
 			let mut gu = ops::multi(&[&w.gate, &w.up], hc, r).into_iter();
 			let (g, u) = (gu.next().unwrap(), gu.next().unwrap());
-			if let Some(l) = cal {
-				cal_max(Some(l), 4, max_abs(&g));
-				let hid: Vec<f32> = g.iter().zip(&u).map(|(&a, &b)| ops::silu(a) * b).collect();
-				cal_max(Some(l), 5, max_abs(&hid));
-				hess_add(l, 3, &hid);
-			}
 			add(c0, &ops::swiglu_down(&w.down, &g, u, r));
 		}
 	}
@@ -581,32 +249,23 @@ impl Dit {
 		let c = &self.cfg;
 		let (k, d) = (c.text_dim, c.hidden);
 		let n = te.len() / k;
-		let mut x = match &self.res {
-			Some(r) => {
-				let mut y = r.ctx.apply(te, n);
-				ops::rows_mut(&mut y, d, |row| {
-					row.iter_mut().zip(&r.ctx_b).for_each(|(v, &b)| *v += b)
-				});
-				y
-			}
-			None => linear_b(
-				te,
-				n,
-				k,
-				&self.w("context_embedder.weight")?,
-				&self.w("context_embedder.bias")?,
-			),
-		};
+		let mut x = linear_b(
+			te,
+			n,
+			k,
+			&self.w("context_embedder.weight")?,
+			&self.w("context_embedder.bias")?,
+		);
 		tap(usize::MAX, &x);
 		for j in 0..c.refiner_layers {
-			let w = self.refiner_w(j)?;
+			let w = self.load_block(&format!("token_refiner.refiner_blocks.{j}."))?;
 			let mut h = x.clone();
 			ops::rms(&mut h, &w.n1, c.eps, false);
-			let o = self.attention(&w, &h, None, None);
+			let o = self.attention(&w, &h, None);
 			x.iter_mut().zip(&o).for_each(|(a, b)| *a += b);
 			let mut h = x.clone();
 			ops::rms(&mut h, &w.n2, c.eps, false);
-			self.mlp(&w, &h, None, |c0, o| {
+			self.mlp(&w, &h, |c0, o| {
 				x[c0 * d..c0 * d + o.len()]
 					.iter_mut()
 					.zip(o)
@@ -614,53 +273,32 @@ impl Dit {
 			});
 			tap(j, &x);
 		}
-		match &self.res {
-			Some(r) => ops::rms(&mut x, &r.refiner_norm, c.final_eps, false),
-			None => ops::rms(
-				&mut x,
-				&self.w("token_refiner.final_norm.weight")?,
-				c.final_eps,
-				false,
-			),
-		}
+		ops::rms(
+			&mut x,
+			&self.w("token_refiner.final_norm.weight")?,
+			c.final_eps,
+			false,
+		);
 		Ok(x)
 	}
 
 	/// `proj_in` of packed latent rows `[n][patch_dim]`.
 	pub fn image_rows(&self, rows: &[f32]) -> Result<Vec<f32>, String> {
 		let k = self.cfg.patch_dim();
-		Ok(match &self.res {
-			Some(r) => {
-				let mut y = r.proj_in.apply(rows, rows.len() / k);
-				ops::rows_mut(&mut y, self.cfg.hidden, |row| {
-					row.iter_mut().zip(&r.proj_in_b).for_each(|(v, &b)| *v += b)
-				});
-				y
-			}
-			None => linear_b(
-				rows,
-				rows.len() / k,
-				k,
-				&self.w("proj_in.weight")?,
-				&self.w("proj_in.bias")?,
-			),
-		})
+		Ok(linear_b(
+			rows,
+			rows.len() / k,
+			k,
+			&self.w("proj_in.weight")?,
+			&self.w("proj_in.bias")?,
+		))
 	}
 
 	/// Timestep embedding rows `[ts.len()][temb_dim]`.
 	pub fn temb(&self, ts: &[f32]) -> Result<Vec<f32>, String> {
 		let c = &self.cfg;
-		let (fd, half) = (c.freq_dim, c.freq_dim / 2);
-		let mut e = vec![0f32; ts.len() * fd];
-		for (r, &t) in ts.iter().enumerate() {
-			for i in 0..half {
-				// diffusers get_timestep_embedding: exp(-ln(1e4) i / half), flip to [cos, sin]
-				let f = (-(10000f32.ln()) * i as f32 / half as f32).exp();
-				let a = t * f;
-				e[r * fd + i] = a.cos();
-				e[r * fd + half + i] = a.sin();
-			}
-		}
+		let fd = c.freq_dim;
+		let e = sinusoid(ts, fd);
 		let mut h = linear_b(
 			&e,
 			ts.len(),
@@ -701,45 +339,22 @@ impl Dit {
 		))
 	}
 
-	/// Block `l` over the packed rows `x`; `table` from [`Self::adaln`],
+	/// A block over the packed rows `x`; `table` from [`Self::adaln`],
 	/// `idx[r]` = row `r`'s table entry.
-	pub fn block(
-		&self,
-		l: usize,
-		w: &BlockW,
-		x: &mut [f32],
-		table: &[f32],
-		idx: &[u16],
-		rope: &Rope,
-	) {
+	pub fn block(&self, w: &BlockW, x: &mut [f32], table: &[f32], idx: &[u16], rope: &Rope) {
 		let c = &self.cfg;
 		let d = c.hidden;
-		let cal = cal_on().then_some(l);
-		if cal == Some(0) {
-			cal_max(None, 0, max_abs(x));
-		}
 		let h = rms_mod(x, &w.n1, c.eps, table, idx, 1);
-		if let Some(l) = cal {
-			cal_max(Some(l), 0, rot_max(&h, d));
-			hess_add(l, 0, &h);
-		}
-		let o = self.attention(w, &h, Some(rope), cal);
+		let o = self.attention(w, &h, Some(rope));
 		drop(h);
 		add_gate(x, &o, table, idx, 2, d);
 		drop(o);
 		let h = rms_mod(x, &w.n2, c.eps, table, idx, 4);
-		if let Some(l) = cal {
-			cal_max(Some(l), 2, rot_max(&h, d));
-			hess_add(l, 2, &h);
-		}
 		let mut ff = vec![0f32; x.len()];
-		self.mlp(w, &h, cal, |c0, o| {
+		self.mlp(w, &h, |c0, o| {
 			ff[c0 * d..c0 * d + o.len()].copy_from_slice(o)
 		});
 		add_gate(x, &ff, table, idx, 5, d);
-		if let Some(l) = cal {
-			cal_max(Some(l), 3, max_abs(x));
-		}
 	}
 
 	/// Table entry of every row: `t_index * MODALITIES + tag`.
@@ -781,49 +396,20 @@ impl Dit {
 				layout.len()
 			));
 		}
-		match (self.table_rows(ts), &self.res) {
-			(Some(rows), Some(r)) => {
-				// the resident tables, indexed by their own timestep rows
-				let g: Vec<u8> = tidx.iter().map(|&t| rows[t as usize] as u8).collect();
-				let idx = Self::entries(layout, &g);
-				for l in 0..c.layers {
-					self.block(l, &r.blocks[l], &mut x, &r.adaln[l], &idx, rope);
-					tap(l, &x);
-				}
-				self.out_with(
-					&x[layout.image0() * d..],
-					&r.out_ss,
-					&g[layout.image0()..],
-					step,
-				)
-			}
-			_ => {
-				let temb = self.temb(ts)?;
-				let idx = Self::entries(layout, tidx);
-				for l in 0..c.layers {
-					let w = self.block_w(l)?;
-					let table = self.adaln(l, &temb)?;
-					self.block(l, &w, &mut x, &table, &idx, rope);
-					tap(l, &x);
-				}
-				self.out(
-					&x[layout.image0() * d..],
-					&temb,
-					&tidx[layout.image0()..],
-					step,
-				)
-			}
+		let temb = self.temb(ts)?;
+		let idx = Self::entries(layout, tidx);
+		for l in 0..c.layers {
+			let w = self.load_block(&format!("transformer_blocks.{l}."))?;
+			let table = self.adaln(l, &temb)?;
+			self.block(&w, &mut x, &table, &idx, rope);
+			tap(l, &x);
 		}
-	}
-
-	/// `norm_out` at timestep `t` and output head `step` of final rows `x`
-	/// (`[n][hidden]`, all at `t`).
-	pub fn out_at(&self, x: &[f32], t: f32, step: usize) -> Result<Vec<f32>, String> {
-		let n = x.len() / self.cfg.hidden;
-		match (self.table_rows(&[t]), &self.res) {
-			(Some(r), Some(res)) => self.out_with(x, &res.out_ss, &vec![r[0] as u8; n], step),
-			_ => self.out(x, &self.temb(&[t])?, &vec![0u8; n], step),
-		}
+		self.out(
+			&x[layout.image0() * d..],
+			&temb,
+			&tidx[layout.image0()..],
+			step,
+		)
 	}
 
 	/// `norm_out`'s `[temb rows][2][hidden]` (shift, scale).
@@ -850,30 +436,12 @@ impl Dit {
 		step: usize,
 	) -> Result<Vec<f32>, String> {
 		let ss = self.out_table(temb)?;
-		self.out_with(x, &ss, tidx, step)
-	}
-
-	/// [`Self::out`] with `norm_out`'s table `ss` (`[ts][2][hidden]`).
-	fn out_with(
-		&self,
-		x: &[f32],
-		ss: &[f32],
-		tidx: &[u8],
-		step: usize,
-	) -> Result<Vec<f32>, String> {
 		let c = &self.cfg;
 		let d = c.hidden;
-		let own;
-		let nw = match &self.res {
-			Some(r) => &r.out_norm,
-			None => {
-				own = self.w("norm_out.norm.weight")?;
-				&own
-			}
-		};
+		let nw = self.w("norm_out.norm.weight")?;
 		let mut h = x.to_vec();
 		ops::rows_mut_idx(&mut h, d, |r, row| {
-			ops::rms_row(row, nw, c.final_eps, false);
+			ops::rms_row(row, &nw, c.final_eps, false);
 			let e = &ss[tidx[r] as usize * 2 * d..];
 			let (sh, sc) = (&e[..d], &e[d..2 * d]);
 			for ((v, &a), &b) in row.iter_mut().zip(sc).zip(sh) {
@@ -881,20 +449,31 @@ impl Dit {
 			}
 		});
 		let n = x.len() / d;
-		match self.res.as_ref().and_then(|r| r.heads.get(step)) {
-			Some((w, b)) => Ok(linear_b(&h, n, d, w, b)),
-			None => {
-				let p = format!("pdd_proj_out.{step}.");
-				Ok(linear_b(
-					&h,
-					n,
-					d,
-					&self.w(&format!("{p}weight"))?,
-					&self.w(&format!("{p}bias"))?,
-				))
-			}
+		let p = format!("pdd_proj_out.{step}.");
+		Ok(linear_b(
+			&h,
+			n,
+			d,
+			&self.w(&format!("{p}weight"))?,
+			&self.w(&format!("{p}bias"))?,
+		))
+	}
+}
+
+/// The timesteps' sinusoidal embedding `[ts][fd]` (`[cos, sin]`, the unscaled `t`).
+pub fn sinusoid(ts: &[f32], fd: usize) -> Vec<f32> {
+	let half = fd / 2;
+	let mut e = vec![0f32; ts.len() * fd];
+	for (r, &t) in ts.iter().enumerate() {
+		for i in 0..half {
+			// diffusers get_timestep_embedding: exp(-ln(1e4) i / half), flip to [cos, sin]
+			let f = (-(10000f32.ln()) * i as f32 / half as f32).exp();
+			let a = t * f;
+			e[r * fd + i] = a.cos();
+			e[r * fd + half + i] = a.sin();
 		}
 	}
+	e
 }
 
 /// `ts` with [`REF_T`], sorted, distinct: the timesteps of the tables.
@@ -904,70 +483,4 @@ pub fn with_ref(ts: &[f32]) -> Vec<f32> {
 	all.sort_by(f32::total_cmp);
 	all.dedup();
 	all
-}
-
-impl Resident {
-	fn save(&self, w: &mut wcache::Writer) -> Result<(), String> {
-		w.f32s(&self.ts)?;
-		for (b, t) in self.blocks.iter().zip(&self.adaln) {
-			b.save(w)?;
-			w.f32s(t)?;
-		}
-		for b in &self.refiner {
-			b.save(w)?;
-		}
-		w.lin(&self.ctx)?;
-		w.f32s(&self.ctx_b)?;
-		w.lin(&self.proj_in)?;
-		for v in [
-			&self.proj_in_b,
-			&self.refiner_norm,
-			&self.out_norm,
-			&self.out_ss,
-		] {
-			w.f32s(v)?;
-		}
-		for (hw, hb) in &self.heads {
-			w.f32s(hw)?;
-			w.f32s(hb)?;
-		}
-		Ok(())
-	}
-
-	fn read(
-		r: &mut wcache::Reader,
-		c: &DitCfg,
-		progress: &mut dyn FnMut(usize),
-	) -> Result<Resident, String> {
-		let ts = r.f32s()?;
-		let (mut blocks, mut adaln) = (Vec::new(), Vec::new());
-		for l in 0..c.layers {
-			blocks.push(BlockW::read(r)?);
-			adaln.push(r.f32s()?);
-			progress(l);
-		}
-		let refiner = (0..c.refiner_layers)
-			.map(|_| BlockW::read(r))
-			.collect::<Result<_, _>>()?;
-		let (ctx, ctx_b, proj_in) = (r.lin()?, r.f32s()?, r.lin()?);
-		let (proj_in_b, refiner_norm, out_norm, out_ss) =
-			(r.f32s()?, r.f32s()?, r.f32s()?, r.f32s()?);
-		let heads = (0..c.pdd_heads)
-			.map(|_| Ok((r.f32s()?, r.f32s()?)))
-			.collect::<Result<_, String>>()?;
-		Ok(Resident {
-			blocks,
-			refiner,
-			ctx,
-			ctx_b,
-			proj_in,
-			proj_in_b,
-			refiner_norm,
-			out_norm,
-			heads,
-			ts,
-			adaln,
-			out_ss,
-		})
-	}
 }

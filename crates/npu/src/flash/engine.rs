@@ -15,6 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use super::kvcol::Col;
+use super::mrope::{from_bytes, mrope, to_bytes, Img};
 use super::ngram;
 use super::{EOS, HC, NL, PLE_LAYER, W};
 use crate::engine::Scan;
@@ -724,7 +725,7 @@ impl CostMeter {
 /// Of a chain with the probabilities `ps` (each that every draft up to it
 /// is accepted), the number of drafts with the most expected tokens per
 /// unit of step cost `c` (the first strict maximum).
-fn mtp_keep(ps: &[f32], c: &[f32]) -> usize {
+pub fn mtp_keep(ps: &[f32], c: &[f32]) -> usize {
 	let mut best = (0, 1.0 / c[0]);
 	let mut e = 1f32;
 	for (i, p) in ps.iter().enumerate() {
@@ -743,7 +744,7 @@ fn mtp_keep(ps: &[f32], c: &[f32]) -> usize {
 /// softmax sum of at least 1, or the calibration at `p = 1`), so the
 /// expected tokens of a longer prefix are bounded. Lets the chain stop
 /// before running drafts the cost model would drop.
-fn mtp_may_grow(ps: &[f32], c: &[f32], room: usize, qmax: f32) -> bool {
+pub fn mtp_may_grow(ps: &[f32], c: &[f32], room: usize, qmax: f32) -> bool {
 	let Some(&last) = ps.last() else {
 		return room > 0;
 	};
@@ -796,35 +797,13 @@ pub struct Config {
 impl Config {
 	/// True when the `.npu` file at `path` describes Flash-Next.
 	pub fn is_flash(path: &str) -> bool {
-		std::fs::read_to_string(path)
-			.map(|t| {
-				t.lines().any(|l| {
-					l.split_once('=')
-						.is_some_and(|(k, v)| k.trim() == "arch" && v.trim() == "flash")
-				})
-			})
-			.unwrap_or(false)
+		crate::npufile::arch(path).as_deref() == Some("flash")
 	}
 
 	pub fn parse(path: &str) -> Result<Config, String> {
-		let t = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
-		let dir = Path::new(path).parent().unwrap_or(Path::new("."));
 		let mut c = Config::default();
-		for line in t.lines() {
-			let line = line.trim();
-			if line.is_empty() || line.starts_with('#') {
-				continue;
-			}
-			let (k, v) = line
-				.split_once('=')
-				.ok_or(format!("{path}: bad line {line}"))?;
-			let (k, v) = (k.trim(), v.trim());
-			let p = if Path::new(v).is_relative() {
-				dir.join(v)
-			} else {
-				PathBuf::from(v)
-			};
-			match k {
+		for (k, v, p) in crate::npufile::entries(path)? {
+			match k.as_str() {
 				"arch" => {}
 				"graphs" => c.graphs = p,
 				"weights" => c.weights = p,
@@ -832,8 +811,8 @@ impl Config {
 				"emb" => c.emb = p,
 				"head" => c.head = p,
 				"tokenizer" => c.tokenizer = p,
-				"scan" => c.scan = Some(v.to_string()),
-				"dense" => c.dense = Some(v.to_string()),
+				"scan" => c.scan = Some(v),
+				"dense" => c.dense = Some(v),
 				"vision" => c.vision = Some(p),
 				"mtp" => c.mtp = Some(p),
 				k => return Err(format!("{path}: unknown key {k}")),
@@ -2429,42 +2408,11 @@ struct Spec {
 	rin: Vec<Vec<(Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>)>>,
 }
 
-/// An image fed so far: its run of `gw * gh` positions from `start`, row
-/// by row. Its MRoPE coordinates follow from the images before it
-/// ([`FlashEngine::mrope`]).
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Img {
-	start: usize,
-	gw: usize,
-	gh: usize,
-}
-
-/// The MRoPE coordinates (t, h, w) of sequence position `p` after the
-/// images `imgs`: text advances all three together; an image's positions
-/// share one `t`, `h` / `w` are that plus the token's row / column, and the
-/// text after it resumes one past the largest coordinate it used (as
-/// `crate::engine`'s `mm_positions`).
-fn mrope(imgs: &[Img], p: usize) -> [f64; 3] {
-	let mut shift = 0;
-	for im in imgs {
-		if p < im.start {
-			break;
-		}
-		let n = im.gw * im.gh;
-		if p < im.start + n {
-			let (b, i) = ((im.start - shift) as f64, p - im.start);
-			return [b, b + (i / im.gw) as f64, b + (i % im.gw) as f64];
-		}
-		shift += n - im.gw.max(im.gh);
-	}
-	[(p - shift) as f64; 3]
-}
-
 /// (sin, cos) of the rotary pairs of position `p`. The MRoPE is the
 /// interleaved one (sections 11 / 11 / 10 cover all 32 pairs): pair `i`
 /// turns by coordinate `i % 3`. For text the three are equal.
 fn rope_sc(imgs: &[Img], p: usize) -> [(f64, f64); RD / 2] {
-	let c = mrope(imgs, p);
+	let c = mrope(imgs, p).map(f64::from);
 	let mut o = [(0f64, 0f64); RD / 2];
 	for (i, v) in o.iter_mut().enumerate() {
 		let w = 1e7f64.powf(-(i as f64) / (RD / 2) as f64);
@@ -3457,13 +3405,7 @@ impl FlashEngine {
 		}
 		// after images: their runs (u64 start, w, h each) and a tag
 		if !self.imgs.is_empty() {
-			parts.push(snap::part(
-				self.imgs
-					.iter()
-					.flat_map(|im| [im.start, im.gw, im.gh])
-					.flat_map(|v| (v as u64).to_le_bytes())
-					.collect(),
-			));
+			parts.push(snap::part(to_bytes(&self.imgs)));
 			parts.push(snap::part(Self::IMG_SNAP.to_vec()));
 		}
 		Ok(parts)
@@ -3481,25 +3423,9 @@ impl FlashEngine {
 		self.mtp_clear();
 		let tag = |p: &[Chunk]| snap::concat(p)[..] == Self::IMG_SNAP[..];
 		let (parts, imgs) = match parts {
-			[rest @ .., im, t] if tag(t) && snap::concat(im).len().is_multiple_of(24) => {
-				let v: Vec<usize> = snap::concat(im)
-					.chunks_exact(8)
-					.map(|c| u64::from_le_bytes(c.try_into().unwrap()) as usize)
-					.collect();
-				let imgs: Vec<Img> = v
-					.chunks_exact(3)
-					.map(|c| Img {
-						start: c[0],
-						gw: c[1],
-						gh: c[2],
-					})
-					.collect();
-				if imgs
-					.iter()
-					.any(|im| im.gw * im.gh == 0 || im.start + im.gw * im.gh > pos)
-				{
-					return Err("flash restore: bad image runs".into());
-				}
+			[rest @ .., im, t] if tag(t) => {
+				let imgs =
+					from_bytes(&snap::concat(im), pos).ok_or("flash restore: bad image runs")?;
 				(rest, imgs)
 			}
 			_ => (parts, Vec::new()),
@@ -7578,7 +7504,7 @@ impl FlashEngine {
 
 #[cfg(test)]
 mod tests {
-	use super::{mrope, mtp_accept, mtp_keep, mtp_may_grow, CostMeter, Img};
+	use super::{mtp_accept, mtp_keep, mtp_may_grow, CostMeter};
 
 	/// Measured widths replace the prior, unmeasured ones are the prior
 	/// scaled by the measured widths' total; a stall counts as 3x the mean.
@@ -7651,22 +7577,5 @@ mod tests {
 				assert_eq!(mtp_keep(&ps[..len], c), full, "{ps:?} {c:?}");
 			}
 		}
-	}
-
-	/// Flash-Next's MRoPE coordinates of every position equal the 27B
-	/// engine's `mm_positions` (the model's `build_image_prompt`).
-	#[test]
-	fn image_positions_match_the_27b_engine() {
-		for (n, spans) in [(6, vec![(1, 2, 2)]), (12, vec![(2, 3, 2), (9, 1, 2)])] {
-			let (want, _) = crate::engine::mm_positions(0, n, &spans).unwrap();
-			let imgs: Vec<Img> = spans
-				.iter()
-				.map(|&(start, gw, gh)| Img { start, gw, gh })
-				.collect();
-			for (p, w) in want.iter().enumerate() {
-				assert_eq!(mrope(&imgs, p), w.map(|v| v as f64), "position {p}");
-			}
-		}
-		assert_eq!(mrope(&[], 7), [7.0; 3]);
 	}
 }

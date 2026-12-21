@@ -12,8 +12,8 @@
 //! target]`.
 
 use super::config::DitCfg;
-use crate::ops::{self, Lin, WFmt};
-use npubuild::st::Checkpoint;
+use crate::ops::{self, Lin};
+use cardbuild::st::Checkpoint;
 use std::path::Path;
 
 /// `QWEN_IMAGE_TIMING=1`: seconds per block phase (qkv, norm + rope,
@@ -35,39 +35,9 @@ fn lap(i: usize, t: &mut std::time::Instant) {
 	}
 }
 
-/// Calibration of the NPU backend's activation ranges: while set, every
-/// block records the largest magnitude of its rotated QKV, out and
-/// gate / up inputs (`npubuild::qimage::Act::Static`), per block.
-pub static CAL: std::sync::Mutex<Option<Vec<[f32; 3]>>> = std::sync::Mutex::new(None);
-
-/// The largest magnitude of the rows of `x` (`k` wide) after the NPU
-/// graphs' rotation.
-fn rot_max(x: &[f32], k: usize) -> f32 {
-	let mut r = x.to_vec();
-	let sg = npubuild::gptq::signs(k);
-	npubuild::gptq::rotate_rows_b(&mut r, k, &sg, npubuild::qimage::ROT);
-	r.iter().fold(0f32, |m, v| m.max(v.abs()))
-}
-
-fn cal_add(l: usize, i: usize, x: &[f32], k: usize) {
-	if CAL.lock().unwrap().is_none() {
-		return;
-	}
-	let m = rot_max(x, k);
-	if let Some(v) = CAL.lock().unwrap().as_mut() {
-		if v.len() <= l {
-			v.resize(l + 1, [0.0; 3]);
-		}
-		v[l][i] = v[l][i].max(m);
-	}
-}
-
 pub struct Dit {
 	pub cfg: DitCfg,
 	ck: Checkpoint,
-	/// The 32 blocks' weights, quantized once ([`Dit::load`]); `None` = the
-	/// reference, which converts each block from BF16 per use.
-	resident: Option<Vec<BlockW>>,
 }
 
 /// Per-layer K / V of the prefix rows (post norm and RoPE), `[len][dim]`.
@@ -272,42 +242,6 @@ impl Dit {
 		Ok(Dit {
 			cfg: cfg.clone(),
 			ck,
-			resident: None,
-		})
-	}
-
-	/// [`Self::open`] with every block's matmuls converted to `fmt` once
-	/// and kept (`WFmt::F32`: nothing resident, the reference).
-	/// `progress(layer)` after each block.
-	pub fn load(
-		dir: &Path,
-		cfg: &DitCfg,
-		fmt: WFmt,
-		mut progress: impl FnMut(usize),
-	) -> Result<Dit, String> {
-		let mut d = Self::open(dir, cfg)?;
-		if fmt != WFmt::F32 {
-			let mut b = Vec::with_capacity(cfg.layers);
-			for l in 0..cfg.layers {
-				b.push(d.load_block(l, fmt)?);
-				progress(l);
-			}
-			d.resident = Some(b);
-		}
-		Ok(d)
-	}
-
-	/// Bytes of the resident weights.
-	pub fn resident_bytes(&self) -> usize {
-		self.resident.as_ref().map_or(0, |b| {
-			b.iter()
-				.map(|w| {
-					[&w.q, &w.k, &w.v, &w.o, &w.gate, &w.proj, &w.out]
-						.iter()
-						.map(|l| l.bytes())
-						.sum::<usize>()
-				})
-				.sum()
 		})
 	}
 
@@ -398,21 +332,27 @@ impl Dit {
 		))
 	}
 
-	/// [`Self::temb`] with `linear_1` / `linear_2` given.
-	fn temb_with(&self, ts: &[f32], l1: &[f32], l2: &[f32]) -> Vec<f32> {
-		let d = self.cfg.dim();
-		const TD: usize = 256;
-		let half = TD / 2;
-		let mut e = vec![0f32; ts.len() * TD];
+	/// The sinusoidal rows `[ts][td]` of [`Self::temb`].
+	pub fn time_embedding(ts: &[f32], td: usize) -> Vec<f32> {
+		let half = td / 2;
+		let mut e = vec![0f32; ts.len() * td];
 		for (r, &t) in ts.iter().enumerate() {
 			let t = 1000.0f32 * t;
 			for i in 0..half {
 				let f = (-(10000f32.ln()) * i as f32 / half as f32).exp();
 				let a = t * f;
-				e[r * TD + i] = a.cos();
-				e[r * TD + half + i] = a.sin();
+				e[r * td + i] = a.cos();
+				e[r * td + half + i] = a.sin();
 			}
 		}
+		e
+	}
+
+	/// [`Self::temb`] with `linear_1` / `linear_2` given.
+	fn temb_with(&self, ts: &[f32], l1: &[f32], l2: &[f32]) -> Vec<f32> {
+		let d = self.cfg.dim();
+		const TD: usize = 256;
+		let e = Self::time_embedding(ts, TD);
 		let mut h = ops::linear(&e, ts.len(), TD, l1, d);
 		ops::map(&mut h, ops::silu);
 		ops::linear(&h, ts.len(), d, l2, d)
@@ -476,7 +416,6 @@ impl Dit {
 	#[allow(clippy::too_many_arguments)]
 	fn block(
 		&self,
-		l: usize,
 		x: &mut [f32],
 		m: &[f32],
 		rope: &Rope,
@@ -489,7 +428,6 @@ impl Dit {
 		let n = x.len() / d;
 		let mut tt = std::time::Instant::now();
 		let h = ops::ln_scale(x, &m[..d], c.eps);
-		cal_add(l, 0, &h, d);
 		let mut qkv = ops::multi(&[&w.q, &w.k, &w.v], &h, n).into_iter();
 		drop(h);
 		let (mut q, mut k, v) = (
@@ -533,7 +471,6 @@ impl Dit {
 		}
 		drop(q);
 		lap(2, &mut tt);
-		cal_add(l, 1, &a, d);
 		let o = w.o.apply(&a, n);
 		drop(a);
 		ops::add_gated(x, &o, &m[d..2 * d]);
@@ -545,7 +482,6 @@ impl Dit {
 			let r = ops::MLP_CHUNK.min(n - c0);
 			let xc = &mut x[c0 * d..(c0 + r) * d];
 			let h = ops::ln_scale(xc, &m[2 * d..3 * d], c.eps);
-			cal_add(l, 2, &h, d);
 			let mut gu = ops::multi(&[&w.gate, &w.proj], &h, r).into_iter();
 			let (g, u) = (gu.next().unwrap(), gu.next().unwrap());
 			let o = ops::swiglu_down(&w.out, &g, u, r);
@@ -555,12 +491,12 @@ impl Dit {
 		(k, v)
 	}
 
-	fn load_block(&self, l: usize, fmt: WFmt) -> Result<BlockW, String> {
+	fn load_block(&self, l: usize) -> Result<BlockW, String> {
 		let p = |n: &str| format!("transformer_blocks.{l}.{n}");
 		let d = self.cfg.dim();
 		let f = self.cfg.mlp_ratio * d;
 		let lin = |n: &str, rows: usize, cols: usize| -> Result<Lin, String> {
-			Ok(Lin::new(self.ck.mat(&p(n), rows, cols)?, rows, cols, fmt))
+			Ok(Lin::new(self.ck.mat(&p(n), rows, cols)?, rows, cols))
 		};
 		Ok(BlockW {
 			q: lin("attn.to_q.weight", d, d)?,
@@ -593,24 +529,17 @@ impl Dit {
 		let mut x = self.img_in(lat)?;
 		let fill = pre.k.is_empty();
 		for l in 0..c.layers {
-			let tmp;
-			let w = match &self.resident {
-				Some(b) => &b[l],
-				None => {
-					tmp = self.load_block(l, WFmt::F32)?;
-					&tmp
-				}
-			};
+			let w = &self.load_block(l)?;
 			if fill {
 				let t = txt
 					.as_mut()
 					.ok_or("dit: no prefix rows for the first step")?;
-				let (k, v) = self.block(l, t, &m.prefix, rope, 0, Attn::Prefix(&pre.segments), w);
+				let (k, v) = self.block(t, &m.prefix, rope, 0, Attn::Prefix(&pre.segments), w);
 				pre.k.push(k);
 				pre.v.push(v);
 			}
 			let kv = (pre.len > 0).then(|| (&pre.k[l][..], &pre.v[l][..]));
-			self.block(l, &mut x, &m.target, rope, pre.len, Attn::Target(kv), w);
+			self.block(&mut x, &m.target, rope, pre.len, Attn::Target(kv), w);
 			tap(l, if fill { txt.as_deref() } else { None }, &x);
 		}
 		if fill {

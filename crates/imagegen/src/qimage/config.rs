@@ -2,7 +2,7 @@
 //! `transformer/`, `vae/`, `scheduler/` and `text_encoder/config.json`.
 
 use crate::config::{flag, num, nums, read, TeCfg};
-use npubuild::st::Json;
+use cardbuild::st::Json;
 use std::path::{Path, PathBuf};
 
 /// `transformer/config.json`.

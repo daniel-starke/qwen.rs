@@ -13,7 +13,6 @@ use imagegen::h3::dit::{Dit, Rope};
 use imagegen::h3::layout;
 use imagegen::h3::pipeline::{reference_pixels, sample_latents, Reference};
 use imagegen::h3::vae::{to_chw, Map, Vae};
-use imagegen::ops::WFmt;
 use imagegen::refdump::{rel_err, Dumps};
 use imagegen::rng::TorchGen;
 use imagegen::te::TextEncoder;
@@ -69,7 +68,7 @@ fn vision(m: &std::path::Path, d: &Dumps, te: &TextEncoder) -> Option<imagegen::
 		return None;
 	}
 	let conds: Vec<_> = refs.into_iter().map(|r| r.vision).collect();
-	Some(imagegen::cond::vision_rows(m, &te.ck, &conds, None).unwrap())
+	Some(imagegen::cond::vision_rows(m, &te.ck, &conds).unwrap())
 }
 
 /// The dump's layout, as the Rust side builds it.
@@ -302,12 +301,10 @@ fn transformer_blocks() {
 					&d.get(&format!("dit_s{step}_adaln{b}")).unwrap(),
 				));
 			}
-			let w = dit
-				.load_block(&format!("transformer_blocks.{b}."), WFmt::F32)
-				.unwrap();
+			let w = dit.load_block(&format!("transformer_blocks.{b}.")).unwrap();
 			let mut x = d.get(&input).unwrap();
 			let t0 = std::time::Instant::now();
-			dit.block(b, &w, &mut x, &table, &idx, &rope);
+			dit.block(&w, &mut x, &table, &idx, &rope);
 			let r = check(
 				&format!("block s{step} b{b} ({:.1} s)", t0.elapsed().as_secs_f64()),
 				&x,
@@ -392,105 +389,8 @@ fn vae_decoder_tile0() {
 	assert!(worst < TOL, "rel. error {worst:.2e}");
 }
 
-/// The quantized backend against the f32 dumps (`QWEN_TEST_H3_QUANT=1`;
-/// format `QWEN_IMAGE_WEIGHTS`, default Q6_K): each transformer block fed
-/// the reference's input (`QWEN_TEST_H3_BLOCKS`, default 0, 24, 49), the
-/// whole text encoder, and step 0's velocity through every quantized block
-/// (the resident model, through the weight cache when one is set).
-#[test]
-fn quantized() {
-	let Some((m, d, c)) = env() else { return };
-	if std::env::var("QWEN_TEST_H3_QUANT").map_or(true, |v| v != "1") {
-		return;
-	}
-	let fmt = WFmt::from_env();
-	let cache = imagegen::wcache::dir();
-	let tag = format!("{fmt:?}").to_ascii_lowercase();
-	let dit = Dit::open(&m, &c.dit).unwrap();
-	let l = layout_of(&d, &c);
-	let rope = Rope::new(&c.dit, &l.pos);
-	let (ts, _) = c.schedule();
-	let (u, tidx) = l.row_timesteps(ts[0]);
-	let temb = dit.temb(&u).unwrap();
-	let idx = Dit::entries(&l, &tidx);
-	let mut worst_block = 0f64;
-	for &b in &list("QWEN_TEST_H3_BLOCKS").unwrap_or(vec![0, 24, 49]) {
-		let input = if b == 0 {
-			"dit_x_in".to_string()
-		} else {
-			format!("dit_s0_block{}", b - 1)
-		};
-		let (Ok(mut x), Ok(want)) = (d.get(&input), d.get(&format!("dit_s0_block{b}"))) else {
-			continue;
-		};
-		let w = dit
-			.load_block(&format!("transformer_blocks.{b}."), fmt)
-			.unwrap();
-		let table = dit.adaln(b, &temb).unwrap();
-		dit.block(b, &w, &mut x, &table, &idx, &rope);
-		worst_block = worst_block.max(check(&format!("{tag} block s0 b{b}"), &x, &want));
-	}
-	drop(dit);
-
-	let te = TextEncoder::load_cached(
-		&m,
-		&c.te,
-		fmt,
-		cache
-			.as_ref()
-			.map(|p| p.join(format!("h3-te-{tag}.bin")))
-			.as_deref(),
-		|_| {},
-	)
-	.unwrap();
-	let vis = vision(&m, &d, &te);
-	let pads: Vec<usize> = vis
-		.as_ref()
-		.map_or_else(Vec::new, |v| v.grids.iter().map(|&(r, c)| r * c).collect());
-	let prompt = d.str("prompt").unwrap().to_string();
-	let (ids, _) = imagegen::h3::te::presentation(&te.tok, &prompt, &pads).unwrap();
-	let out = te.encode_ids(&ids, vis.as_ref(), &mut |_, _| {}).unwrap();
-	let r_te = check(&format!("{tag} te out"), &out, &d.get("te_out").unwrap());
-	drop((te, out));
-
-	let dit = Dit::load(
-		&m,
-		&c.dit,
-		fmt,
-		&ts,
-		cache
-			.as_ref()
-			.map(|p| p.join(format!("h3-dit-{tag}.bin")))
-			.as_deref(),
-		|_| {},
-	)
-	.unwrap();
-	let txt = dit.text_rows(&d.get("te_out").unwrap(), |_, _| {}).unwrap();
-	let r_txt = check(
-		&format!("{tag} text rows"),
-		&txt,
-		&d.get("dit_txt").unwrap(),
-	);
-	let mut img = d.get("dit_ref_rows").unwrap_or_default();
-	img.extend(d.get("noise").unwrap());
-	let v = dit
-		.forward(&l, &rope, &txt, &img, &u, &tidx, 0, |_, _| {})
-		.unwrap();
-	let n = l.target * c.dit.patch_dim();
-	let r_v = check(
-		&format!("{tag} velocity step 0"),
-		&v[v.len() - n..],
-		&d.get("dit_v0").unwrap(),
-	);
-	// Q6_K measures blocks 1.8e-3..2.3e-2, text encoder 7.6e-3, text rows
-	// 2.3e-2, velocity 5.4e-2 (s512); the gates are about twice that
-	assert!(
-		worst_block < 5e-2 && r_te < 2e-2 && r_txt < 5e-2 && r_v < 1e-1,
-		"quantized errors too large"
-	);
-}
-
 /// PSNR of two 8-bit images.
+#[cfg_attr(not(feature = "vulkan"), allow(dead_code))]
 fn psnr(a: &[u8], b: &[u8]) -> f64 {
 	let mse = a
 		.iter()
@@ -501,109 +401,124 @@ fn psnr(a: &[u8], b: &[u8]) -> f64 {
 	10.0 * (255.0f64 * 255.0 / mse.max(1e-12)).log10()
 }
 
-/// The NPU backend (`QWEN_TEST_H3_NPU` = its `image.npu`) against the f32
-/// dumps, the transformer fed the reference's text rows: the target rows
-/// after blocks `QWEN_TEST_H3_BLOCKS` (default 0, 24, 49) of step 0, every
-/// step's velocity fed the reference's latents, the free-running
-/// trajectory's final latents, and the NPU VAE decoder on the reference's
-/// latents and on the free-running ones (PSNR against the reference's
-/// image).
+/// The card backend (`QWEN_TEST_H3_CARD` = its `image.card`; without `te` / `dit` the
+/// checkpoint's weights as f16) against the f32 dumps: the text encoder, the text rows,
+/// the blocks `QWEN_TEST_H3_BLOCKS` (default 0, 24, 49) of step 0 each fed the
+/// reference's input, every step's velocity fed the reference's latents, the
+/// free-running latents, and the VAE decoder on the reference's latents and on the
+/// free-running ones.
+#[cfg(feature = "vulkan")]
 #[test]
-fn npu() {
-	use imagegen::h3::npudit::{NpuCfg, NpuDit};
-	use imagegen::h3::npuvae::NpuVae;
+fn card() {
+	use imagegen::h3::pipeline::OnCard;
 	let Some((m, d, c)) = env() else { return };
-	let Some(np) = std::env::var_os("QWEN_TEST_H3_NPU") else {
+	let Some(cp) = std::env::var_os("QWEN_TEST_H3_CARD") else {
 		return;
 	};
-	let nc = NpuCfg::parse(std::path::Path::new(&np)).unwrap();
-	let (ts, sg) = c.schedule();
-	let dit = Dit::load_small(&m, &c.dit, WFmt::Q6K, &ts).unwrap();
-	let mut n = NpuDit::load(&nc, &c.dit, |_| {}).unwrap();
+	let cc = imagegen::config::CardCfg::parse(std::path::Path::new(&cp)).unwrap();
+	let te = TextEncoder::open(&m, &c.te).unwrap();
+	let t = std::time::Instant::now();
+	let mut oc = OnCard::load(&cc, &c, &te, |_, _, _| {}).unwrap();
+	println!("card loaded in {:.1} s", t.elapsed().as_secs_f64());
+	let vis = match references(&d).is_empty() {
+		true => None,
+		false => {
+			let conds: Vec<_> = references(&d).into_iter().map(|r| r.vision).collect();
+			Some(oc.vision_rows(&m, &te, &conds).unwrap())
+		}
+	};
+	if let Some(v) = &vis {
+		check(
+			"card vision embeds",
+			&v.embeds,
+			&d.get("vis_embeds").unwrap(),
+		);
+	}
+	let t = std::time::Instant::now();
+	let out = oc
+		.encode(&te, &ids(&d, "te_input_ids"), vis.as_ref())
+		.unwrap();
+	let r_te = check(
+		&format!("card te out ({:.1} s)", t.elapsed().as_secs_f64()),
+		&out,
+		&d.get("te_out").unwrap(),
+	);
 	let l = layout_of(&d, &c);
 	let rope = Rope::new(&c.dit, &l.pos);
-	n.begin(&l, &rope).unwrap();
-	let txt = d.get("dit_txt").unwrap();
+	let (ts, sg) = c.schedule();
+	let dit = &mut oc.dit;
+	dit.begin(&l, &rope).unwrap();
+	dit.text(&d.get("te_out").unwrap()).unwrap();
+	let r_txt = check(
+		"card dit_txt",
+		&dit.text_rows().unwrap(),
+		&d.get("dit_txt").unwrap(),
+	);
 	let refs = d.get("dit_ref_rows").unwrap_or_default();
-	let x_of = |img: &[f32]| {
-		let mut all = refs.clone();
-		all.extend_from_slice(img);
-		let mut x = txt.clone();
-		x.extend(dit.image_rows(&all).unwrap());
-		x
-	};
+	let rows = |img: &[f32]| [&refs[..], img].concat();
 	let noise = d.get("noise").unwrap();
-	let hd = c.dit.hidden;
 	let mut worst_block = 0f64;
 	for &b in &list("QWEN_TEST_H3_BLOCKS").unwrap_or(vec![0, 24, 49]) {
-		let Ok(want) = d.get(&format!("dit_s0_block{b}")) else {
+		let input = match b {
+			0 => "dit_x_in".to_string(),
+			_ => format!("dit_s0_block{}", b - 1),
+		};
+		let (Ok(x), Ok(want)) = (d.get(&input), d.get(&format!("dit_s0_block{b}"))) else {
 			continue;
 		};
-		n.limit = Some(b + 1);
+		dit.set_rows(&x).unwrap();
 		let t = std::time::Instant::now();
-		let mut got = n.forward(&x_of(&noise), ts[0]).unwrap();
-		let s = n.scale(b);
-		got.iter_mut().for_each(|v| *v *= s);
+		dit.blocks(ts[0], b..b + 1, None).unwrap();
 		worst_block = worst_block.max(check(
-			&format!("npu block s0 b{b} ({:.1} s)", t.elapsed().as_secs_f64()),
-			&got,
-			&want[l.target0() * hd..],
+			&format!("card block s0 b{b} ({:.2} s)", t.elapsed().as_secs_f64()),
+			&dit.rows().unwrap(),
+			&want,
 		));
-	}
-	n.limit = None;
-	if std::env::var_os("QWEN_TEST_H3_NPU_BLOCKS_ONLY").is_some() {
-		return;
 	}
 	let mut worst_v = 0f64;
 	for (i, &t) in ts.iter().enumerate() {
-		let lat = if i == 0 {
-			noise.clone()
-		} else {
-			d.get(&format!("latents{i}")).unwrap()
+		let lat = match i {
+			0 => noise.clone(),
+			_ => d.get(&format!("latents{i}")).unwrap(),
 		};
 		let t0 = std::time::Instant::now();
-		let v = dit
-			.out_at(&n.forward(&x_of(&lat), t).unwrap(), t, i)
-			.unwrap();
-		worst_v = worst_v.max(check(
+		let v = dit.velocity(i, t, &rows(&lat)).unwrap();
+		let r = check(
 			&format!(
-				"npu velocity step {i} ({:.1} s)",
+				"card velocity step {i} ({:.2} s)",
 				t0.elapsed().as_secs_f64()
 			),
 			&v,
 			&d.get(&format!("dit_v{i}")).unwrap(),
-		));
+		);
+		worst_v = if r.is_nan() { r } else { worst_v.max(r) };
 	}
 	let mut lat = noise.clone();
 	for (i, &t) in ts.iter().enumerate() {
-		let v = dit
-			.out_at(&n.forward(&x_of(&lat), t).unwrap(), t, i)
-			.unwrap();
+		let v = dit.velocity(i, t, &rows(&lat)).unwrap();
 		let dt = sg[i] - sg[i + 1];
 		lat.iter_mut().zip(&v).for_each(|(x, &vv)| *x += dt * vv);
 	}
-	n.release_buffers();
-	drop(n);
+	dit.end();
 	let (lh, lw) = (
 		d.num("height").unwrap() as usize / 16,
 		d.num("width").unwrap() as usize / 16,
 	);
 	let fin = layout::unpatchify(&lat, c.dit.in_ch, lh, lw, c.dit.patch);
 	let r_lat = check(
-		"npu free-running latents",
+		"card free-running latents",
 		&fin,
 		&d.get("latents_final").unwrap(),
 	);
 	let vae = Vae::open(&m, &c.vae).unwrap();
-	let mut nv = NpuVae::load(nc.vae.as_ref().unwrap(), &m).unwrap();
 	let t = std::time::Instant::now();
-	let (img, oh, ow) = nv
+	let (img, oh, ow) = oc
+		.vae
 		.decode(&vae, &d.get("vae_z").unwrap(), lh, lw)
-		.unwrap()
 		.unwrap();
 	let want = d.get("vae_out").unwrap();
 	let r_vae = check(
-		&format!("npu vae decoder ({:.1} s)", t.elapsed().as_secs_f64()),
+		&format!("card vae decoder ({:.2} s)", t.elapsed().as_secs_f64()),
 		&img,
 		&want,
 	);
@@ -616,333 +531,24 @@ fn npu() {
 			.iter_mut()
 			.for_each(|v| *v = *v * s + mn);
 	}
-	let (img, _, _) = nv.decode(&vae, &z, lh, lw).unwrap().unwrap();
+	let (img, _, _) = oc.vae.decode(&vae, &z, lh, lw).unwrap();
 	let p_free = psnr(&imagegen::h3::vae::to_rgb8(&img, oh, ow), &ref8);
-	println!("npu vae decoder PSNR {p_vae:.1} dB; free-running image PSNR {p_free:.1} dB");
-	println!("npu worst: block {worst_block:.2e}, velocity {worst_v:.2e}, latents {r_lat:.2e}, vae {r_vae:.2e}");
-	// Q6_K (f32 attention) measures velocity 3.5-5.3e-2 per step on s512;
-	// the free-running image moves several dB with any change of rounding
-	// (reported, not gated)
-	assert!(worst_v < 1.1e-1 && p_vae > 40.0, "npu errors too large");
-}
-
-/// The NPU VAE decoder alone (`QWEN_TEST_H3_NPU_VAE` = its graphs
-/// directory) on the reference's latents, and its time on a 4 MP canvas.
-#[test]
-fn npu_vae() {
-	use imagegen::h3::npuvae::NpuVae;
-	let Some((m, d, c)) = env() else { return };
-	let Some(g) = std::env::var_os("QWEN_TEST_H3_NPU_VAE") else {
-		return;
-	};
-	let vae = Vae::open(&m, &c.vae).unwrap();
-	let t = std::time::Instant::now();
-	let mut nv = NpuVae::load(std::path::Path::new(&g), &m).unwrap();
-	eprintln!("npu vae loaded in {:.1} s", t.elapsed().as_secs_f64());
-	let (lh, lw) = (
-		d.num("height").unwrap() as usize / 16,
-		d.num("width").unwrap() as usize / 16,
-	);
-	let t = std::time::Instant::now();
-	let (img, oh, ow) = nv
-		.decode(&vae, &d.get("vae_z").unwrap(), lh, lw)
-		.unwrap()
-		.unwrap();
-	let want = d.get("vae_out").unwrap();
-	let r = check(
-		&format!("npu vae decoder ({:.1} s)", t.elapsed().as_secs_f64()),
-		&img,
-		&want,
-	);
-	let p = psnr(
-		&imagegen::h3::vae::to_rgb8(&img, oh, ow),
-		&imagegen::h3::vae::to_rgb8(&want, oh, ow),
-	);
-	println!("npu vae decoder PSNR {p:.1} dB");
-	// 4 MP: 128 x 128 latents (121 tiles)
-	let z: Vec<f32> = (0..c.vae.latent * 128 * 128)
-		.map(|i| ((i * 7919 % 1013) as f32 / 1013.0 - 0.5) * 2.0)
-		.collect();
-	(nv.t_wait, nv.t_cores) = (0.0, 0.0);
-	let t = std::time::Instant::now();
-	nv.decode(&vae, &z, 128, 128).unwrap().unwrap();
-	println!(
-		"npu vae decoder 2048x2048: {:.1} s (NPU wait {:.1} s, cores {:.1} s)",
-		t.elapsed().as_secs_f64(),
-		nv.t_wait,
-		nv.t_cores
-	);
-	if std::env::var_os("QWEN_TEST_H3_CPU_VAE").is_some() {
-		let t = std::time::Instant::now();
-		vae.decode(&z, 128, 128, |_, _| {}).unwrap();
-		println!(
-			"cpu vae decoder 2048x2048: {:.1} s",
-			t.elapsed().as_secs_f64()
-		);
-	}
-	assert!(r < 2e-2 && p > 40.0, "npu vae decoder error too large");
-}
-
-/// The quantized CPU backend's error through the chained blocks of step 0
-/// (`QWEN_TEST_H3_CHAIN=1`): the baseline of the NPU backend's block gate.
-#[test]
-fn quantized_chain() {
-	let Some((m, d, c)) = env() else { return };
-	if std::env::var("QWEN_TEST_H3_CHAIN").map_or(true, |v| v != "1") {
-		return;
-	}
-	let fmt = WFmt::from_env();
-	let cache = imagegen::wcache::dir();
-	let tag = format!("{fmt:?}").to_ascii_lowercase();
-	let (ts, _) = c.schedule();
-	let dit = Dit::load(
-		&m,
-		&c.dit,
-		fmt,
-		&ts,
-		cache
-			.as_ref()
-			.map(|p| p.join(format!("h3-dit-{tag}.bin")))
-			.as_deref(),
-		|_| {},
-	)
-	.unwrap();
-	let l = layout_of(&d, &c);
-	let rope = Rope::new(&c.dit, &l.pos);
-	let (u, tidx) = l.row_timesteps(ts[0]);
-	let txt = d.get("dit_txt").unwrap();
-	let mut img = d.get("dit_ref_rows").unwrap_or_default();
-	img.extend(d.get("noise").unwrap());
-	let t0 = l.target0() * c.dit.hidden;
-	let want = list("QWEN_TEST_H3_BLOCKS").unwrap_or(vec![12, 24, 30, 35, 40, 44, 49]);
-	let v = dit
-		.forward(&l, &rope, &txt, &img, &u, &tidx, 0, |b, x| {
-			if want.contains(&b) {
-				check(
-					&format!("{tag} chained block s0 b{b}"),
-					&x[t0..],
-					&d.get(&format!("dit_s0_block{b}")).unwrap()[t0..],
-				);
-			}
-		})
-		.unwrap();
-	let n = l.target * c.dit.patch_dim();
-	check(
-		&format!("{tag} velocity step 0"),
-		&v[v.len() - n..],
-		&d.get("dit_v0").unwrap(),
-	);
-	for i in 1..ts.len() {
-		let mut img = d.get("dit_ref_rows").unwrap_or_default();
-		img.extend(d.get(&format!("latents{i}")).unwrap());
-		let (u, tidx) = l.row_timesteps(ts[i]);
-		let v = dit
-			.forward(&l, &rope, &txt, &img, &u, &tidx, i, |_, _| {})
+	let mut r_enc = 0.0;
+	let refs = references(&d);
+	if let Some(r) = refs.first() {
+		let (chw, ph, pw) = reference_pixels(&c, r);
+		let (mo, _, _) = vae
+			.encode_moments_by(&chw, ph, pw, &mut |t| oc.vae.encode_tile(&vae, t))
 			.unwrap();
-		check(
-			&format!("{tag} velocity step {i}"),
-			&v[v.len() - n..],
-			&d.get(&format!("dit_v{i}")).unwrap(),
-		);
-	}
-	// free-running from the reference's noise, decoded on the cores
-	let (_, sg) = c.schedule();
-	let refs = d.get("dit_ref_rows").unwrap_or_default();
-	let mut lat = d.get("noise").unwrap();
-	for i in 0..ts.len() {
-		let mut img = refs.clone();
-		img.extend_from_slice(&lat);
-		let (u, tidx) = l.row_timesteps(ts[i]);
-		let v = dit
-			.forward(&l, &rope, &txt, &img, &u, &tidx, i, |_, _| {})
-			.unwrap();
-		let dt = sg[i] - sg[i + 1];
-		lat.iter_mut()
-			.zip(&v[v.len() - n..])
-			.for_each(|(x, &vv)| *x += dt * vv);
-	}
-	drop(dit);
-	let (lh, lw) = (
-		d.num("height").unwrap() as usize / 16,
-		d.num("width").unwrap() as usize / 16,
-	);
-	let fin = layout::unpatchify(&lat, c.dit.in_ch, lh, lw, c.dit.patch);
-	check(
-		&format!("{tag} free-running latents"),
-		&fin,
-		&d.get("latents_final").unwrap(),
-	);
-	let p = lh * lw;
-	let mut z = fin;
-	for (ch, (&s, &mn)) in c.vae.std.iter().zip(&c.vae.mean).enumerate() {
-		z[ch * p..(ch + 1) * p]
-			.iter_mut()
-			.for_each(|v| *v = *v * s + mn);
-	}
-	let vae = Vae::open(&m, &c.vae).unwrap();
-	let (img, oh, ow) = vae.decode(&z, lh, lw, |_, _| {}).unwrap();
-	let want = d.get("vae_out").unwrap();
-	let p = psnr(
-		&imagegen::h3::vae::to_rgb8(&img, oh, ow),
-		&imagegen::h3::vae::to_rgb8(&want, oh, ow),
-	);
-	println!("{tag} free-running image PSNR {p:.1} dB");
-}
-
-/// The NPU text encoder (`QWEN_TEST_H3_NPU` = an `image.npu` with `te`)
-/// against the f32 dumps: its output (`hidden_states[50]`, the vision
-/// rows and deepstack of an edit dump included), the text rows the
-/// refiner makes of it, step 0's velocity of the NPU transformer fed those
-/// rows, and the free-running image, each beside the same from the
-/// reference's text rows and from the cores' Q6_K text encoder (whose
-/// time is printed too). Gated on the velocity's increase against the
-/// Q6_K encoder's.
-#[test]
-fn npu_text_encoder() {
-	use imagegen::h3::npudit::{NpuCfg, NpuDit};
-	use imagegen::h3::npute::NpuTe;
-	use imagegen::h3::npuvae::NpuVae;
-	let Some((m, d, c)) = env() else { return };
-	let Some(np) = std::env::var_os("QWEN_TEST_H3_NPU") else {
-		return;
-	};
-	let nc = NpuCfg::parse(std::path::Path::new(&np)).unwrap();
-	let (Some(tw), Some(tg)) = (nc.te.clone(), nc.te_graphs.clone()) else {
-		println!("{}: no text encoder", std::path::Path::new(&np).display());
-		return;
-	};
-	let te = TextEncoder::open(&m, &c.te).unwrap();
-	let vis = vision(&m, &d, &te);
-	let pads: Vec<usize> = vis
-		.as_ref()
-		.map_or_else(Vec::new, |v| v.grids.iter().map(|&(r, c)| r * c).collect());
-	let prompt = d.str("prompt").unwrap().to_string();
-	let (ids, _) = imagegen::h3::te::presentation(&te.tok, &prompt, &pads).unwrap();
-	let grids: &[(usize, usize)] = vis.as_ref().map_or(&[], |v| &v.grids);
-	let pos = te.positions(&ids, grids).unwrap();
-	let (x, img) = te.inputs(&ids, vis.as_ref()).unwrap();
-	let (cos, sin) = te.rope_tables(&pos);
-	let deep: &[Vec<f32>] = vis.as_ref().map_or(&[], |v| &v.deep);
-	let mut n = NpuTe::load(&tw, &tg, &c.te, |_| {}).unwrap();
-	let mut out = Vec::new();
-	for i in 0..3 {
-		let t = std::time::Instant::now();
-		out = n.encode(&x, &cos, &sin, &img, deep).unwrap();
-		println!(
-			"npu te: {} rows in {:.2} s (run {i}; device waits {:.2} s, attention {:.2} s, iGPU jobs {})",
-			ids.len(),
-			t.elapsed().as_secs_f64(),
-			n.t_wait,
-			n.t_attn,
-			n.gpu_jobs
-		);
-	}
-	drop(n);
-	let r_te = check("npu te out", &out, &d.get("te_out").unwrap());
-	// the cores' Q6_K text encoder, the CPU backend's
-	let cache = imagegen::wcache::dir();
-	let q6 = TextEncoder::load_cached(
-		&m,
-		&c.te,
-		WFmt::Q6K,
-		cache.as_ref().map(|p| p.join("h3-te-q6k.bin")).as_deref(),
-		|_| {},
-	)
-	.unwrap();
-	let t = std::time::Instant::now();
-	let out_q6 = q6.encode_ids(&ids, vis.as_ref(), &mut |_, _| {}).unwrap();
-	println!(
-		"q6k te: {} rows in {:.2} s",
-		ids.len(),
-		t.elapsed().as_secs_f64()
-	);
-	drop(q6);
-	check("q6k te out", &out_q6, &d.get("te_out").unwrap());
-	let (ts, sg) = c.schedule();
-	let dit = Dit::load_small(&m, &c.dit, WFmt::Q6K, &ts).unwrap();
-	let txt = dit.text_rows(&out, |_, _| {}).unwrap();
-	let txt_q6 = dit.text_rows(&out_q6, |_, _| {}).unwrap();
-	let want_txt = d.get("dit_txt").unwrap();
-	let r_txt = check("npu te text rows", &txt, &want_txt);
-	let r_txt_q6 = check("q6k te text rows", &txt_q6, &want_txt);
-	let mut nd = NpuDit::load(&nc, &c.dit, |_| {}).unwrap();
-	let l = layout_of(&d, &c);
-	let rope = Rope::new(&c.dit, &l.pos);
-	nd.begin(&l, &rope).unwrap();
-	let refs = d.get("dit_ref_rows").unwrap_or_default();
-	let noise = d.get("noise").unwrap();
-	let v_of = |nd: &mut NpuDit, t: &[f32], lat: &[f32], i: usize| {
-		let mut img_rows = refs.clone();
-		img_rows.extend_from_slice(lat);
-		let mut x = t.to_vec();
-		x.extend(dit.image_rows(&img_rows).unwrap());
-		dit.out_at(&nd.forward(&x, ts[i]).unwrap(), ts[i], i)
-			.unwrap()
-	};
-	let want_v = d.get("dit_v0").unwrap();
-	let r_ref = check(
-		"npu velocity s0, ref text",
-		&v_of(&mut nd, &want_txt, &noise, 0),
-		&want_v,
-	);
-	let r_q6 = check(
-		"npu velocity s0, q6k te text",
-		&v_of(&mut nd, &txt_q6, &noise, 0),
-		&want_v,
-	);
-	let r_npu = check(
-		"npu velocity s0, npu te text",
-		&v_of(&mut nd, &txt, &noise, 0),
-		&want_v,
-	);
-	// free-running from the reference's noise with each text, decoded on the NPU
-	let free = |nd: &mut NpuDit, t: &[f32]| {
-		let mut lat = noise.clone();
-		for i in 0..ts.len() {
-			let v = v_of(nd, t, &lat, i);
-			let dt = sg[i] - sg[i + 1];
-			lat.iter_mut().zip(&v).for_each(|(x, &vv)| *x += dt * vv);
+		if let Ok(w) = d.get("ref0_moments") {
+			r_enc = check("card vae encoder moments", &mo, &w);
 		}
-		lat
-	};
-	let lats: Vec<Vec<f32>> = [&want_txt, &txt_q6, &txt]
-		.iter()
-		.map(|t| free(&mut nd, t))
-		.collect();
-	nd.release_buffers();
-	drop(nd);
-	let (lh, lw) = (
-		d.num("height").unwrap() as usize / 16,
-		d.num("width").unwrap() as usize / 16,
-	);
-	let vae = Vae::open(&m, &c.vae).unwrap();
-	let mut nv = NpuVae::load(nc.vae.as_ref().unwrap(), &m).unwrap();
-	let want = d.get("vae_out").unwrap();
-	let mut ref8 = None;
-	let mut db = Vec::new();
-	for lat in &lats {
-		let mut z = layout::unpatchify(lat, c.dit.in_ch, lh, lw, c.dit.patch);
-		let p = lh * lw;
-		for (ch, (&s, &mn)) in c.vae.std.iter().zip(&c.vae.mean).enumerate() {
-			z[ch * p..(ch + 1) * p]
-				.iter_mut()
-				.for_each(|v| *v = *v * s + mn);
-		}
-		let (img, oh, ow) = nv.decode(&vae, &z, lh, lw).unwrap().unwrap();
-		let r8 = ref8.get_or_insert_with(|| imagegen::h3::vae::to_rgb8(&want, oh, ow));
-		db.push(psnr(&imagegen::h3::vae::to_rgb8(&img, oh, ow), r8));
 	}
+	println!("card vae decoder PSNR {p_vae:.1} dB; free-running image PSNR {p_free:.1} dB");
 	println!(
-		"npu te: out {r_te:.2e}, text rows {r_txt:.2e} (q6k {r_txt_q6:.2e}), velocity step 0 {r_ref:.2e} -> {r_npu:.2e} (q6k {r_q6:.2e})"
+		"card worst: te {r_te:.2e}, text rows {r_txt:.2e}, block {worst_block:.2e}, velocity {worst_v:.2e}, latents {r_lat:.2e}, vae {r_vae:.2e}, encoder {r_enc:.2e}"
 	);
-	println!(
-		"free-running image PSNR: ref text {:.1} dB, q6k te {:.1} dB, npu te {:.1} dB",
-		db[0], db[1], db[2]
-	);
-	// the velocity's increase over the reference's text rows, against the
-	// cores' Q6_K encoder's
-	assert!(
-		r_te < 5e-2 && r_npu - r_ref < 2.0 * (r_q6 - r_ref).max(1e-2),
-		"npu text encoder errors too large"
-	);
+	let all = [r_te, r_txt, worst_block, worst_v, r_lat, r_vae, r_enc];
+	assert!(all.iter().all(|e| e.is_finite()), "card: not finite");
+	assert!(worst_v < 1.1e-1 && p_vae > 40.0, "card errors too large");
 }

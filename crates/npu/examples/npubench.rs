@@ -1716,8 +1716,8 @@ fn spec(a: &[String]) -> Result<(), String> {
 			let conv = rd(dl.g, 0)?; // [1, 3, C] token-major
 			let ssm = rd(dl.g, 1)?;
 			let sb = dl.wy.as_ref().map(|w| w.sb[0]).unwrap_or(dl.zero);
-			// the prefill graphs keep the export's state convention (x vmul:
-			// `--init-vscale L0,REST`, default 16,256 = QWEN_OV_DSCALE's), the
+			// the prefill graphs keep a scaled state (x vmul:
+			// `--init-vscale L0,REST`, default 16,256), the
 			// decode cuts an unscaled state
 			let vs: Vec<f32> = arg::<String>(a, "--init-vscale", "16,256".into())
 				.split(',')

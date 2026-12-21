@@ -6,7 +6,7 @@
 //! qimage_stageref check  REF MODEL [--free]
 //! ```
 //!
-//! `record` runs the f32 reference (`WFmt::F32`: weights widened from BF16
+//! `record` runs the f32 reference on the cores (weights widened from BF16
 //! per use) and writes into `REF` (raw little-endian f32 unless noted):
 //! `meta.txt` (prompt, size, seed, token counts), `te.f32` (text encoder
 //! output, kept rows), `prefix.f32` (`txt_in` rows), per step `i`
@@ -15,31 +15,22 @@
 //! rows after every block of the first and the last step
 //! (`blk{step}_{l}.f16`, f16 bits), `latents.f32` (after the last step) and
 //! `image.png` (the VAE's output). Size 256 by default (256 target rows:
-//! one NPU chunk; ~2 min, 0.3 GB).
+//! ~2 min, 0.3 GB).
 //!
-//! `check` runs `MODEL` (a checkpoint directory: the Q6_K CPU backend, or
-//! an `image.npu`) on the recorded inputs and prints the relative error of
-//! each stage: text encoder, prefix rows, every block of the first and the
-//! last step (each forward fed the recorded latents), every step's
-//! velocity, the VAE decoder on the recorded final latents against
-//! `image.png` (PSNR), the NPU VAE encoder against the cores' on
-//! `image.png` (an `image.npu` with `vae`), and with `--free` the
+//! `check` runs `MODEL` (an `image.card`; feature `vulkan`) on the recorded
+//! inputs and prints the relative error of each stage: text encoder,
+//! modulation, prefix rows, every block of the first and the last step (each
+//! forward fed the recorded latents), every step's velocity, the VAE decoder
+//! on the recorded final latents against `image.png` (PSNR), the VAE encoder
+//! against the cores' f32 one on `image.png`, and with `--free` the
 //! free-running image (its own latents from the recorded noise) against
 //! `image.png` (PSNR). Times per stage.
-//!
-//! The free-running PSNR is chaotic on the NPU backend: a 1-ulp change of
-//! the attention's f32 output moved it from 32.2 to 29.1 dB at 512x512;
-//! compare the per-step numbers, and the free-running one only for jumps
-//! beyond that band.
 
 use imagegen::qimage::dit::{layout, Dit, Modulation, Prefix, Rope};
-use imagegen::qimage::npudit::{NpuCfg, NpuDit};
-use imagegen::qimage::npuvae::NpuVae;
 use imagegen::qimage::sched::Schedule;
 use imagegen::qimage::vae::{to_rgba8, Vae};
 use imagegen::qimage::Config;
 use imagegen::te::TextEncoder;
-use imagegen::WFmt;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -50,6 +41,7 @@ fn wf32(p: &Path, v: &[f32]) -> Result<(), String> {
 	std::fs::write(p, b).map_err(|e| format!("{}: {e}", p.display()))
 }
 
+#[cfg_attr(not(feature = "vulkan"), allow(dead_code))]
 fn rf32(p: &Path) -> Result<Vec<f32>, String> {
 	Ok(std::fs::read(p)
 		.map_err(|e| format!("{}: {e}", p.display()))?
@@ -59,6 +51,7 @@ fn rf32(p: &Path) -> Result<Vec<f32>, String> {
 }
 
 /// PSNR of two 8-bit images.
+#[cfg_attr(not(feature = "vulkan"), allow(dead_code))]
 fn psnr(got: &[u8], want: &[u8]) -> f64 {
 	let mse = got
 		.iter()
@@ -77,6 +70,7 @@ fn wf16(p: &Path, v: &[f32]) -> Result<(), String> {
 	std::fs::write(p, b).map_err(|e| format!("{}: {e}", p.display()))
 }
 
+#[cfg_attr(not(feature = "vulkan"), allow(dead_code))]
 fn rf16(p: &Path) -> Result<Vec<f32>, String> {
 	Ok(std::fs::read(p)
 		.map_err(|e| format!("{}: {e}", p.display()))?
@@ -85,6 +79,7 @@ fn rf16(p: &Path) -> Result<Vec<f32>, String> {
 		.collect())
 }
 
+#[cfg_attr(not(feature = "vulkan"), allow(dead_code))]
 fn rel(a: &[f32], b: &[f32]) -> f64 {
 	if a.len() != b.len() {
 		return f64::NAN;
@@ -108,6 +103,7 @@ fn mod_rows(m: &Modulation) -> Vec<f32> {
 	[&m.target[..], &m.prefix, &m.out_scale].concat()
 }
 
+#[cfg_attr(not(feature = "vulkan"), allow(dead_code))]
 fn mod_from(v: &[f32], d: usize) -> Modulation {
 	Modulation {
 		target: v[..4 * d].to_vec(),
@@ -116,14 +112,14 @@ fn mod_from(v: &[f32], d: usize) -> Modulation {
 	}
 }
 
+#[cfg_attr(not(feature = "vulkan"), allow(dead_code))]
 struct Meta {
-	dir: PathBuf,
 	prompt: String,
 	size: usize,
-	seed: u64,
 	steps: usize,
 }
 
+#[cfg_attr(not(feature = "vulkan"), allow(dead_code))]
 fn read_meta(r: &Path) -> Result<Meta, String> {
 	let p = r.join("meta.txt");
 	let t = std::fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))?;
@@ -139,10 +135,8 @@ fn read_meta(r: &Path) -> Result<Meta, String> {
 			.map_err(|_| format!("{}: bad {k}", p.display()))
 	};
 	Ok(Meta {
-		dir: get("checkpoint")?.into(),
 		prompt: get("prompt")?,
 		size: num("size")? as usize,
-		seed: num("seed")?,
 		steps: num("steps")? as usize,
 	})
 }
@@ -159,7 +153,7 @@ fn record(a: &[String]) -> Result<(), String> {
 	let cfg = Config::load(&dir)?;
 	let d = cfg.dit.dim();
 	let t = Instant::now();
-	let te = TextEncoder::load(&dir, &cfg.te, WFmt::F32, |_| {})?;
+	let te = TextEncoder::open(&dir, &cfg.te)?;
 	let enc = te.encode(&prompt, |_, _| {})?;
 	eprintln!(
 		"text encoder {:.1} s ({} tokens, {} kept)",
@@ -222,200 +216,138 @@ fn record(a: &[String]) -> Result<(), String> {
 	Ok(())
 }
 
+#[cfg(not(feature = "vulkan"))]
+fn check(_: &[String]) -> Result<(), String> {
+	Err("check needs the feature vulkan".into())
+}
+
+#[cfg(feature = "vulkan")]
 fn check(a: &[String]) -> Result<(), String> {
 	let r = PathBuf::from(a.get(1).ok_or("check REF MODEL")?);
 	let model = PathBuf::from(a.get(2).ok_or("check REF MODEL")?);
 	let free = a.iter().any(|x| x == "--free");
 	let meta = read_meta(&r)?;
-	let nc = if NpuCfg::is_image_npu(&model) {
-		Some(NpuCfg::parse(&model)?)
-	} else {
-		None
-	};
-	let dir = nc.as_ref().map_or(model.clone(), |c| c.checkpoint.clone());
+	card(&r, &model, &meta, free)
+}
+
+/// [`check`] of an `image.card`.
+#[cfg(feature = "vulkan")]
+fn card(r: &Path, model: &Path, meta: &Meta, free: bool) -> Result<(), String> {
+	use imagegen::config::CardCfg;
+	use imagegen::qimage::carddit::Mods;
+	use imagegen::qimage::cardvae::CardVae;
+	use imagegen::qimage::pipeline::OnCard;
+	let rd = |n: &str| rf32(&r.join(n));
+	let c = CardCfg::parse(model)?;
+	let dir = c.checkpoint.clone();
 	let cfg = Config::load(&dir)?;
-	let (d, layers) = (cfg.dit.dim(), cfg.dit.layers);
+	let te = TextEncoder::open(&dir, &cfg.te)?;
 	let t = Instant::now();
-	let te = TextEncoder::load(&dir, &cfg.te, WFmt::Q6K, |_| {})?;
+	let mut m = OnCard::load(&c, &cfg, &te, |_, _, _| {})?;
 	println!(
-		"load text encoder (Q6_K): {:.1} s",
-		t.elapsed().as_secs_f64()
+		"load: {:.1} s, {:?} text encoder, {:?} transformer",
+		t.elapsed().as_secs_f64(),
+		m.te.layers.fmt,
+		m.dit.layers.fmt
 	);
-	let t = Instant::now();
-	let enc = te.encode(&meta.prompt, |_, _| {})?;
-	println!(
-		"text encoder: rel. error {:.3e} ({:.2} s)",
-		rel(&enc.hidden, &rf32(&r.join("te.f32"))?),
-		t.elapsed().as_secs_f64()
-	);
-	drop(te);
-	let t = Instant::now();
-	let (dit, mut npu) = match &nc {
-		Some(c) => (
-			Dit::open(&dir, &cfg.dit)?,
-			Some(NpuDit::load(c, &cfg.dit, |_| {})?),
-		),
-		None => (Dit::load(&dir, &cfg.dit, WFmt::Q6K, |_| {})?, None),
-	};
-	println!(
-		"load transformer ({}): {:.1} s",
-		if npu.is_some() { "NPU int8" } else { "Q6_K" },
-		t.elapsed().as_secs_f64()
-	);
-	// the recorded text encoder output from here on: each stage on the
-	// reference's inputs
-	let te_ref = rf32(&r.join("te.f32"))?;
+	for again in ["", ", again"] {
+		let t = Instant::now();
+		let e = te.encode_by(&meta.prompt, None, |ids| m.te.encode_ids(&te, ids, None))?;
+		println!(
+			"text encoder: rel. error {:.3e} ({:.2} s{again})",
+			rel(&e.hidden, &rd("te.f32")?),
+			t.elapsed().as_secs_f64()
+		);
+	}
+	let hidden = rd("te.f32")?;
 	let (h, w) = (meta.size / 16, meta.size / 16);
-	let slots = vec![false; te_ref.len() / cfg.dit.ctx_dim];
-	let lay = layout(&slots, &[], (h, w))?;
-	let txt = dit.prefix_rows(&te_ref, &lay, &[])?;
-	println!(
-		"prefix rows: rel. error {:.3e}",
-		rel(&txt, &rf32(&r.join("prefix.f32"))?)
-	);
-	let txt = rf32(&r.join("prefix.f32"))?;
+	let lay = layout(&vec![false; hidden.len() / cfg.dit.ctx_dim], &[], (h, w))?;
 	let rope = Rope::new(&cfg.dit, &lay.ids);
 	let sched = Schedule::new(&cfg.sched, cfg.sample_sigmas.as_deref(), 8, h * w);
 	let n = meta.steps;
-	let m0 = mod_from(&rf32(&r.join("mod0.f32"))?, d);
-	let (mm, _, _) = dit.modulation(sched.t(0, cfg.sched.train_steps))?;
-	println!(
-		"modulation: rel. error {:.3e}",
-		rel(&mod_rows(&mm), &mod_rows(&m0))
-	);
-	let mut pre = Prefix::new(&lay);
-	let t = Instant::now();
-	if let Some(np) = npu.as_mut() {
-		np.prefix(txt.clone(), &lay, &rope, &m0)?;
+	let ts: Vec<f32> = (0..n).map(|i| sched.t(i, cfg.sched.train_steps)).collect();
+	let d = &mut m.dit;
+	let mods: Vec<Modulation> = (0..n)
+		.map(|i| Ok(mod_from(&rd(&format!("mod{i}.f32"))?, cfg.dit.dim())))
+		.collect::<Result<_, String>>()?;
+	d.begin(&lay, &rope, Mods::Times(&ts))?;
+	let mut worst = 0f64;
+	for (i, m) in mods.iter().enumerate() {
+		worst = worst.max(rel(&mod_rows(&d.modulation(i)?), &mod_rows(m)));
 	}
+	println!("modulation: rel. error {worst:.3e}");
+	d.embed(&hidden, &lay, &[])?;
+	let want = rd("prefix.f32")?;
+	println!(
+		"prefix rows: rel. error {:.3e}",
+		rel(&d.rows(lay.prefix)?, &want)
+	);
+	d.begin(&lay, &rope, Mods::Given(&mods))?;
+	d.set_rows(&want)?;
+	let layers = cfg.dit.layers;
+	let t = Instant::now();
+	d.prefix_blocks(0..layers, None)?;
 	let t_pre = t.elapsed().as_secs_f64();
-	// per-block errors at the first and last step
 	for i in [0, n - 1] {
-		let x = rf32(&r.join(format!("x{i}.f32")))?;
-		let m = mod_from(&rf32(&r.join(format!("mod{i}.f32")))?, d);
-		let mut errs = vec![f64::NAN; layers];
-		match npu.as_mut() {
-			Some(np) => {
-				for (l, e) in errs.iter_mut().enumerate() {
-					np.limit = Some(l + 1);
-					let got = np.forward(&dit.img_in(&x)?, &lay, &rope, &m)?;
-					*e = rel(&got, &rf16(&r.join(format!("blk{i}_{l}.f16")))?);
-				}
-				np.limit = None;
-			}
-			None => {
-				let mut t_opt = (i == 0).then(|| txt.clone());
-				let mut err = Ok(());
-				dit.forward(&x, &mut t_opt, &mut pre, &rope, &m, |l, _, xs| {
-					match rf16(&r.join(format!("blk{i}_{l}.f16"))) {
-						Ok(want) => errs[l] = rel(xs, &want),
-						Err(e) => err = Err(e),
-					}
-				})?;
-				err?;
-			}
+		let x = rd(&format!("x{i}.f32"))?;
+		let mut s = String::new();
+		for l in 0..layers {
+			d.limit = Some(l + 1);
+			let want = rf16(&r.join(format!("blk{i}_{l}.f16")))?;
+			s += &format!(" {:.1e}", rel(&d.residual(i, &x)?, &want));
 		}
-		let s: Vec<String> = errs.iter().map(|e| format!("{e:.1e}")).collect();
-		println!("step {i} blocks: {}", s.join(" "));
+		d.limit = None;
+		println!("step {i} blocks:{s}");
 	}
-	// velocity per step on the recorded latents
-	let mut t_dit = 0.0;
-	if let Some(np) = npu.as_mut() {
-		np.reset_cache();
-	}
+	let t = Instant::now();
 	for i in 0..n {
-		let x = rf32(&r.join(format!("x{i}.f32")))?;
-		let m = mod_from(&rf32(&r.join(format!("mod{i}.f32")))?, d);
-		let t = Instant::now();
-		let v = match npu.as_mut() {
-			Some(np) => dit.out(&np.forward(&dit.img_in(&x)?, &lay, &rope, &m)?, &m)?,
-			None => {
-				let mut none = None;
-				dit.forward(&x, &mut none, &mut pre, &rope, &m, |_, _, _| {})?
-			}
-		};
-		let dt = t.elapsed().as_secs_f64();
-		t_dit += dt;
-		println!(
-			"step {i} velocity: rel. error {:.3e} ({dt:.2} s)",
-			rel(&v, &rf32(&r.join(format!("v{i}.f32")))?)
-		);
+		let v = d.velocity(i, &rd(&format!("x{i}.f32"))?)?;
+		let e = rel(&v, &rd(&format!("v{i}.f32"))?);
+		println!("step {i} velocity: rel. error {e:.3e}");
 	}
 	println!(
-		"transformer: prefix {t_pre:.2} s, {:.2} s per step",
-		t_dit / n as f64
+		"transformer: prefix {t_pre:.2} s, {:.3} s per step",
+		t.elapsed().as_secs_f64() / n as f64
 	);
-	// the VAE decoder alone, on the recorded latents
-	let vae = Vae::open(&dir, &cfg.vae)?;
-	let mut nv = match nc.as_ref().and_then(|c| c.vae.as_ref()) {
-		Some(g) => Some(NpuVae::load(g, &dir)?),
-		None => None,
-	};
 	let want_img = imgio::load_rgba(&r.join("image.png").to_string_lossy())?.2;
-	let lat = rf32(&r.join("latents.f32"))?;
+	let vae = Vae::open(&dir, &cfg.vae)?;
+	let cv = CardVae::new(m.card.clone())?;
 	let t = Instant::now();
-	let img = vae.decode_with(&lat, h, w, nv.as_mut(), |_, _| {})?;
-	let t1 = t.elapsed().as_secs_f64();
-	let t = Instant::now();
-	let img2 = vae.decode_with(&lat, h, w, nv.as_mut(), |_, _| {})?;
+	let img = cv.decode(&vae, &rd("latents.f32")?, h, w)?;
 	println!(
-		"vae decoder ({}): PSNR {:.1} dB vs the reference on its latents ({t1:.1} s, again {:.1} s)",
-		if nv.is_some() { "NPU f16 + cores" } else { "cores" },
+		"vae decoder: PSNR {:.1} dB vs the reference on its latents ({:.2} s)",
 		psnr(&to_rgba8(&img), &want_img),
 		t.elapsed().as_secs_f64()
 	);
-	drop((img, img2));
-	// the VAE encoder (edits) on the reference image: the backend's against
-	// the cores' f32 one
-	if let Some(n) = nv.as_mut() {
-		let px = imagegen::qimage::vae::Map {
-			h: meta.size,
-			w: meta.size,
-			c: 4,
-			d: want_img.iter().map(|&b| b as f32 / 127.5 - 1.0).collect(),
-		};
-		let t = Instant::now();
-		let want = vae.encode(&px, |_, _| {})?;
-		let t_cpu = t.elapsed().as_secs_f64();
-		let t = Instant::now();
-		let got = vae.encode_with(&px, Some(n), |_, _| {})?;
-		println!(
-			"vae encoder (NPU f16 + cores): rel. error {:.3e} vs the cores' ({:.2} s, cores {t_cpu:.2} s)",
-			rel(&got, &want),
-			t.elapsed().as_secs_f64()
-		);
-		n.release_buffers();
-	}
+	let px = imagegen::qimage::vae::Map {
+		h: meta.size,
+		w: meta.size,
+		c: 4,
+		d: want_img.iter().map(|&b| b as f32 / 127.5 - 1.0).collect(),
+	};
+	let want = vae.encode(&px, |_, _| {})?;
+	println!(
+		"vae encoder: rel. error {:.3e} vs the cores'",
+		rel(&cv.encode(&vae, &px)?, &want)
+	);
 	if free {
-		let mut x = rf32(&r.join("x0.f32"))?;
-		if let Some(np) = npu.as_mut() {
-			np.reset_cache();
-		}
+		let d = &mut m.dit;
+		let e = te.encode_by(&meta.prompt, None, |ids| m.te.encode_ids(&te, ids, None))?;
+		let mut x = rd("x0.f32")?;
+		d.begin(&lay, &rope, Mods::Times(&ts))?;
+		d.prefix(&e.hidden, &lay, &[])?;
 		for i in 0..n {
-			let (m, _, _) = dit.modulation(sched.t(i, cfg.sched.train_steps))?;
-			let v = match npu.as_mut() {
-				Some(np) => dit.out(&np.forward(&dit.img_in(&x)?, &lay, &rope, &m)?, &m)?,
-				None => {
-					let mut none = None;
-					dit.forward(&x, &mut none, &mut pre, &rope, &m, |_, _, _| {})?
-				}
-			};
+			let v = d.velocity(i, &x)?;
 			sched.step(i, &mut x, &v);
 		}
+		d.end();
+		let img = cv.decode(&vae, &x, h, w)?;
 		println!(
-			"free-running latents: rel. error {:.3e}",
-			rel(&x, &rf32(&r.join("latents.f32"))?)
-		);
-		let t = Instant::now();
-		let img = vae.decode_with(&x, h, w, nv.as_mut(), |_, _| {})?;
-		println!(
-			"free-running image: PSNR {:.1} dB vs the reference (vae {:.1} s)",
-			psnr(&to_rgba8(&img), &want_img),
-			t.elapsed().as_secs_f64()
+			"free-running: latents rel. error {:.3e}, image PSNR {:.1} dB vs the reference",
+			rel(&x, &rd("latents.f32")?),
+			psnr(&to_rgba8(&img), &want_img)
 		);
 	}
-	let _ = meta.dir;
-	let _ = meta.seed;
 	Ok(())
 }
 

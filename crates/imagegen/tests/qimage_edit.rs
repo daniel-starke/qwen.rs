@@ -5,6 +5,7 @@
 //! of a run with `--image`); skipped without them. Run with `--release
 //! --test-threads 1 --nocapture`.
 
+use cardbuild::st::Json;
 use imagegen::cond::Cond;
 use imagegen::qimage::dit::{layout, Dit, Layout, Prefix, Rope};
 use imagegen::qimage::sched::Schedule;
@@ -12,7 +13,6 @@ use imagegen::qimage::vae::{Map, Vae};
 use imagegen::qimage::Config;
 use imagegen::refdump::{rel_err, Dumps};
 use imagegen::te::{TextEncoder, VisionRows};
-use npubuild::st::Json;
 use std::path::PathBuf;
 
 const TOL: f64 = 1e-3;
@@ -113,7 +113,7 @@ fn vision_tower() {
 	let (files, res) = images(&d);
 	let conds: Vec<Cond> = files.iter().map(|f| Cond::load(f, res).unwrap()).collect();
 	let te = TextEncoder::open(&m, &c.te).unwrap();
-	let vm = npubuild::vis::model_deepstack(&te.ck).unwrap();
+	let vm = cardbuild::vis::model_deepstack(&te.ck).unwrap();
 	assert_eq!(vm.deepstack.len(), 3);
 	// the processor's pixels: [patch][3][2 (temporal)][16][16], frame 0
 	let pv = d.get("vis_pixel_values").unwrap();
@@ -132,7 +132,7 @@ fn vision_tower() {
 		})
 		.collect();
 	worst = worst.max(check("vision pixels", &px_all, &want_px));
-	let rows = imagegen::cond::vision_rows(&m, &te.ck, &conds, None).unwrap();
+	let rows = imagegen::cond::vision_rows(&m, &te.ck, &conds).unwrap();
 	worst = worst.max(check(
 		"vision embeds",
 		&rows.embeds,

@@ -1,0 +1,27 @@
+# The image gate's jobs (`examples/qimage_gate.rs`), frozen: a changed line changes the
+# reference. NAME | WIDTHxHEIGHT | condition images (names of jobs above) | text the image
+# must show (parts separated by " / ") | prompt. The seed is 5000 + the job's number.
+photo-street | 1024x1024 | | | A rainy evening street in Kyoto with paper lanterns, a cyclist with an umbrella, reflections on the wet pavement, photograph
+photo-food | 1024x1024 | | | Overhead photograph of a rustic breakfast table: sourdough bread, two fried eggs in a pan, blueberries in a ceramic bowl, linen napkin
+photo-animal | 1216x832 | | | A snow leopard resting on a rocky ledge, looking into the camera, telephoto lens, falling snow
+photo-night | 1216x832 | | | Long exposure of the Milky Way above a small wooden cabin with one lit window, mountain lake in front
+person-studio | 832x1216 | | | Studio portrait of a young woman with curly red hair and freckles, green turtleneck, grey background, soft key light
+person-group | 1216x832 | | | Four friends of different ages laughing around a campfire at a lake, warm light, candid photograph
+person-work | 1024x1024 | | | A watchmaker at his bench repairing a pocket watch with tweezers, magnifying loupe, close view of his hands
+illus-flat | 1024x1024 | | | Flat vector illustration of a hot air balloon over rolling hills, limited palette of five colors
+illus-ink | 832x1216 | | | Detailed ink drawing of an old oak tree with a treehouse and a rope ladder, crosshatching, white paper
+illus-anime | 1216x832 | | | Anime scene of a girl waiting at a rural train stop in summer, cumulus clouds, power lines, cicadas
+illus-3d | 1024x1024 | | | Cute 3D render of a robot gardener watering sunflowers, clay material, soft studio light
+illus-oil | 1024x1024 | | | Impressionist oil painting of a harbor at sunrise with fishing boats, thick brush strokes
+text-poster | 832x1216 | | CITY MARATHON / Sunday 12 May / Start: 9:00 am | A minimalist running event poster, the large title "CITY MARATHON", below it "Sunday 12 May" and at the bottom "Start: 9:00 am"
+text-sign | 1024x1024 | | Open daily / Fresh Bread & Coffee | A hand painted wooden shop sign that reads "Open daily" and under it "Fresh Bread & Coffee", brick wall, photograph
+text-code | 1216x832 | | def add(a, b): / return a + b / print(add(2, 3)) | A laptop screen with a dark code editor showing exactly three lines of Python: "def add(a, b):", "    return a + b", "print(add(2, 3))"
+text-german | 1024x1024 | | Straßenfest / Samstag ab 18 Uhr / Für Groß und Klein | Ein Plakat mit der Überschrift "Straßenfest", darunter "Samstag ab 18 Uhr" und "Für Groß und Klein", bunte Wimpel, flache Illustration
+text-chinese | 1024x1024 | | 山水之间 / 二零二六年 秋季展览 | 一张艺术展览海报，大标题写着“山水之间”，下面写着“二零二六年 秋季展览”，水墨风格，留白
+text-japanese | 832x1216 | | 本日のおすすめ / 焼き魚定食 / 900円 | 居酒屋の黒板メニュー。チョークで「本日のおすすめ」「焼き魚定食」「900円」と書いてある。写真
+text-slide | 1216x832 | | Project Status / Design: done / Build: in progress / Launch: June | A clean presentation slide with the title "Project Status" and three bullet points: "Design: done", "Build: in progress", "Launch: June"
+edit-weather | 0x0 | photo-street | | Change the scene to a clear sunny morning, dry pavement, keep the cyclist and the lanterns
+edit-style | 0x0 | photo-animal | | Turn the photo into a stained glass window
+edit-text | 0x0 | text-poster | CITY MARATHON / Saturday 8 June / Start: 9:00 am | Replace "Sunday 12 May" with "Saturday 8 June", keep everything else unchanged
+edit-two | 1024x1024 | person-studio, photo-night | | Place the woman from image 1 in front of the cabin of image 2 at night, lit by the window
+edit-three | 1024x1024 | person-work, illus-3d, illus-oil | | Put the watchmaker of image 1 and the robot of image 2 side by side, in the painting style of image 3

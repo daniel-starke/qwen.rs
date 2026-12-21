@@ -172,7 +172,7 @@ a = [v for v in a if v != "--lt"]
 TCOL = "--tcol" in a
 a = [v for v in a if v != "--tcol"]
 # `--shinv`: T = (I + A)^-1 by our SHAVE kernel (forward substitution,
-# `crates/npu/shave/trinv.c`) instead of the doubling's MatMuls. The kernel
+# `crates/npu/shave/trinv.sk`) instead of the doubling's MatMuls. The kernel
 # rides on a LogSoftmax over the flattened [C*C] axis (never split by the
 # compiler, unused elsewhere in a delta layer); compile with
 # NPU_RS_KERNEL_DIR holding it as log_softmax_3720xx(_lsu0_wo).elf.

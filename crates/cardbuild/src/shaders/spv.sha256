@@ -1,0 +1,62 @@
+# Written by build.sh: the sources of each kernel, then the SHA-256 of every file.
+act.spv: act.glsl common.glsl
+conv.spv: conv.glsl common.glsl
+elem.spv: elem.glsl common.glsl
+gemm.spv: gemm.glsl common.glsl
+gptq.spv: gptq.glsl common.glsl
+gramh.spv: gramh.glsl common.glsl
+had.spv: had.glsl common.glsl
+kl.spv: kl.glsl common.glsl
+levels.spv: levels.glsl ../../../chat/src/shaders/trellis.glsl level.glsl common.glsl
+mulh.spv: mulh.glsl common.glsl
+near.spv: near.glsl common.glsl
+norm.spv: norm.glsl common.glsl
+recur.spv: recur.glsl common.glsl
+ridge.spv: ridge.glsl common.glsl
+scale.spv: scale.glsl common.glsl
+seek_dn.spv: seek_dn.glsl common.glsl
+seek_gu.spv: seek_gu.glsl common.glsl
+soft.spv: soft.glsl common.glsl
+trellis.spv: trellis.glsl level.glsl common.glsl
+ef3ef83ba654e46f25c801b0c4d2fe911aa11a88025251a8ad0377b9ce487b6b  ../../../chat/src/shaders/trellis.glsl
+0c2232d1f0ae9c244ab3e0c06764f28feb19ad78e467f235450874ef0c54e250  act.glsl
+e2bdd65c10c3a6a30aa00a9945e7acd8c5a091fac662daf7d4a6561cf96eec45  act.spv
+826adb4543e5bf32fe1cacc92c09b4ef291906ccd6bf7235f2ddba7a97bfaf7a  build.sh
+e2537d1a7e84e6a432af4b04ef249e551b817a3ec8747e8b22c45f01cbb53c84  common.glsl
+25922ffc09cc56864b6d99aeb582c880daff6b5deec8a9364602ae4362304917  conv.glsl
+194da1503022c38cd61cbb41347bde5b950e749b7f0733a1f6cd317b6ad1a1d4  conv.spv
+7788cca3127fe66d5bca7f5eb39342214e6717d8d32638ed9357c92816a60b95  elem.glsl
+a5c3c8b1dcdd5737e5f1201d28a9378afdd6dab678f23684a4400bf29fbad9d0  elem.spv
+04c939afc3700287ac56e866799053dddde04f6a6f8aaa121fdbbc41b5d49c65  gemm.glsl
+d8b3c4a1344cd2b2fd484efd3c417b0f17e4558981e54cfa3929fe137c750c36  gemm.spv
+0a94bdc7e5a5d181dc0087d0f8bcbb6dee09eb7c7223b6022a7a6d4865765c8f  gptq.glsl
+915b24e5650e8213bd3f0f158b38464472838c775acb5b908e13ae1707773be8  gptq.spv
+90af324b79a8f5ffddca259fe55289bfd4085172a8446772d34988879192dae1  gramh.glsl
+fd0dffa9d51381e526f10525ca6aa6d0a4fa84b6c8e453614134076dbdab6880  gramh.spv
+91e7e5732d7efa5bc743642a5645a567c949b2ecd7752ae4641ebaae5a825266  had.glsl
+dab96ec81032625178c47fa257cf8eeaa3d8595f878e2b4119d7436b9f19aee1  had.spv
+56ca4f611b511190ca01599d5b38ce14a786d8cc3ac30a7a4d79459c66a461de  kl.glsl
+560925410973ec7de5291805a2d7f801bb586ae4f98f1185b60a4a5929ca31fd  kl.spv
+886cab7bc895efb4d7ff3aa10b85f207875c411b01aee6e2d1370b7bc6e73fa0  level.glsl
+d80ace917a1ea2829f172df4185f5d4155be51092e14be9f71acb7255ce52123  levels.glsl
+77311db7e46dfa72a153c260a30379270267e88c7be7670c9a05834a033c288c  levels.spv
+ab66c4cf5b03cc66797d597da926516c6770d23c4d43bec07000df7e10b5d0dc  mulh.glsl
+9ad2e277d881fa508c2514ac8af091995dbe6238f648236c8643bcd72d33734c  mulh.spv
+2c6cdafd218aa1c34720392468a58cb597bd9443f34cb16bee1fec1afc704d50  near.glsl
+3069073d096c8d84d380f93d289abb7bc8a726710131f28104573c32e709c3c2  near.spv
+d4dc2d87094070e8b69140b8766654e089d704017dfb4fd53bde230531e48cfb  norm.glsl
+4a3e23ad79e5f3ee836be27134571c19c31930ec41c5c0838ced78a2665e5413  norm.spv
+b684a621c5f4f4afd06cf3a69e3685b8167d8634f092edb0207bd36cc6f0614d  recur.glsl
+25e9172470614875bddf9cfd1b32e158bba27e0da64cf2465a4504b0e97e4e31  recur.spv
+6c6e1158e6d38783ce7b7ff0107c0292a649c6b8bf848152ff16120be1498bc4  ridge.glsl
+1de676521973ca4202c2808b5e974f48208678c307ee029611c657a18881469e  ridge.spv
+2e2458f2ba2d4d81a3d2559f19243ef3df08eec9f22cc68b9948b27ae38c01d9  scale.glsl
+f2bd9a3194a45c6a638b175f5fae7b46ef3336b838691b55eb9f22f24a317b18  scale.spv
+814262d12d7a4e5a39400988c672060aae35fea49e7582334f3c0991c3ec934d  seek_dn.glsl
+9599d09f5ac5f434cd0abb893a935adf6af950baa1f202a49c99f1a1d5bbf972  seek_dn.spv
+1374fd025c3ad79799bf035c3bb610c1aa238c8629cbb6f4ba44a58f992d5ce1  seek_gu.glsl
+419056e1271516383de75da8bfeb141343bbce26234df4cf89a1452579b1cd2d  seek_gu.spv
+462ca8a0860d1c335840ece65f3b85c372ec35c5c81e4c698c9322180e8dd5ae  soft.glsl
+d001e22d250d3a3c7da89e7e13a4977ab0d4a5b38a9d743c8bcb5ecdd954bd27  soft.spv
+368a96fd0bc4b41bad58b5e977a3d0fdcd1b1f52120b3cf6e69d7a2bb055b9f2  trellis.glsl
+cc20c157f9547b4ca234d8e42b82c032e256bd63938052e5b45bfad6bb73f85b  trellis.spv

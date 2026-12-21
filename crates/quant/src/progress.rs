@@ -1,4 +1,4 @@
-//! Console progress bar for a prefill (`cli --progress`, or `QWEN_PROGRESS=1`).
+//! Console progress bar for a prefill (`qcli --progress`, or `QWEN_PROGRESS=1`).
 //!
 //! Off by default. A prefill opens a bar with [`Prefill::start`] and reports
 //! into it with [`chunk`] (the span of positions now running) and [`part`]
@@ -41,7 +41,7 @@ static ENABLED: AtomicBool = AtomicBool::new(false);
 const INTERVAL: Duration = Duration::from_secs(1);
 const WIDTH: usize = 30;
 
-/// Turn the bar on for the rest of the process (`cli --progress`).
+/// Turn the bar on for the rest of the process (`qcli --progress`).
 pub fn set_enabled(on: bool) {
 	ENABLED.store(on, Ordering::Relaxed);
 }

@@ -211,6 +211,9 @@ pub struct Hf {
 	pub merges: Vec<String>,
 	/// GGUF token types: 1 NORMAL, 3 CONTROL, 4 USER_DEFINED, 5 UNUSED.
 	pub types: Vec<i32>,
+	/// A pre-token that is in the vocabulary as a whole is that token,
+	/// whatever the merges make of it (`model.ignore_merges`).
+	pub ignore_merges: bool,
 }
 
 pub fn load(path: &std::path::Path) -> Result<Hf, String> {
@@ -274,5 +277,6 @@ pub fn load(path: &std::path::Path) -> Result<Hf, String> {
 		vocab,
 		merges,
 		types,
+		ignore_merges: matches!(model.get("ignore_merges"), Some(J::Bool(true))),
 	})
 }

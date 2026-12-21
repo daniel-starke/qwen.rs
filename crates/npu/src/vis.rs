@@ -1,10 +1,10 @@
 //! The vision tower on the NPU (`vision = DIR` of a `.npu` file; the set
-//! `cli BF16_DIR --npu-build` writes as `sets/vis`).
+//! `qcli BF16_DIR --npu-build` writes as `sets/vis`).
 //!
 //! The tower is cut at each block's attention (`npubuild::vis`): `layers +
 //! 1` graphs over `s` patches each do everything that is per patch, and the
 //! attention over all of an image's patches runs between two of them on
-//! another device ([`VisAttn`]: the iGPU's in `cli`, else the cores). The
+//! another device ([`VisAttn`]: the iGPU's in `qcli`, else the cores). The
 //! residual, the projections and the attention's output of the whole image
 //! live in host buffers ([`NpuVision::encode`] copies a job's rows in and
 //! out of them), so the attention device reads and writes them in place.
@@ -33,11 +33,18 @@ pub struct VisCfg {
 	/// The blocks whose outputs feed deepstack mergers (graph `l + 1` of
 	/// each has an output `deep{j}`).
 	pub deep: Vec<usize>,
+	/// Tokens an image is scaled up to at least, if the set says.
+	pub least: Option<usize>,
 }
 
 impl VisCfg {
 	pub fn parse(path: &Path) -> Result<VisCfg, String> {
 		let t = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+		Self::of(&t, path)
+	}
+
+	/// The same from the text `t`, which `path` has.
+	pub fn of(t: &str, path: &Path) -> Result<VisCfg, String> {
 		let mut c = VisCfg::default();
 		for line in t
 			.lines()
@@ -66,6 +73,7 @@ impl VisCfg {
 				"proj" => c.proj = n()?,
 				"npos" => c.n_pos = n()?,
 				"s" => c.s = n()?,
+				"least" => c.least = Some(n()?),
 				"mean" => c.mean = t3()?,
 				"std" => c.std = t3()?,
 				"deep" => {
@@ -185,11 +193,9 @@ impl NpuVision {
 		Ok(v)
 	}
 
-	/// [`Self::load`] without the graphs: the first encode loads them (the
-	/// blobs and the driver's copies of the graphs are most of the set's
-	/// memory, held only once an image comes).
-	pub fn open(npu: &'static Npu, dir: &str) -> Result<NpuVision, String> {
-		let d = Path::new(dir);
+	/// What the set in `d` is for: its `vis.cfg` and the learned position
+	/// grid, without the NPU.
+	pub fn describe(d: &Path) -> Result<(VisCfg, Vec<f32>), String> {
 		let cfg = VisCfg::parse(&d.join("vis.cfg"))?;
 		let pf = d.join("pos.f32");
 		let pos_w: Vec<f32> = std::fs::read(&pf)
@@ -206,6 +212,15 @@ impl NpuVision {
 				cfg.embd
 			));
 		}
+		Ok((cfg, pos_w))
+	}
+
+	/// [`Self::load`] without the graphs: the first encode loads them (the
+	/// blobs and the driver's copies of the graphs are most of the set's
+	/// memory, held only once an image comes).
+	pub fn open(npu: &'static Npu, dir: &str) -> Result<NpuVision, String> {
+		let d = Path::new(dir);
+		let (cfg, pos_w) = Self::describe(d)?;
 		let (s, e) = (cfg.s, cfg.embd);
 		let sizes = [
 			s * cfg.plen(),

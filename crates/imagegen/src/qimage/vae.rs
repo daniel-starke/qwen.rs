@@ -25,13 +25,10 @@
 //! channels), normalized with `latents_mean` / `latents_std`. The
 //! `downsample3d` blocks' `time_conv` is not used for the first frame.
 
-use std::borrow::Cow;
-
 use super::config::VaeCfg;
-use super::npuvae::{NpuVae, Src};
 use crate::ops::{self, Ptr};
-use npubuild::la::{gemm_nt_raw, Acc};
-use npubuild::st::Checkpoint;
+use cardbuild::la::{gemm_nt_raw, Acc};
+use cardbuild::st::Checkpoint;
 use std::path::Path;
 
 /// A pixel-major feature map.
@@ -64,6 +61,12 @@ impl Vae {
 			cfg: cfg.clone(),
 			ck,
 		})
+	}
+
+	/// The checkpoint's `vae/` tensors.
+	#[cfg_attr(not(feature = "vulkan"), allow(dead_code))]
+	pub(crate) fn ck(&self) -> &Checkpoint {
+		&self.ck
 	}
 
 	fn conv(&self, name: &str) -> Result<Conv, String> {
@@ -102,21 +105,8 @@ impl Vae {
 		lat: &[f32],
 		h: usize,
 		w: usize,
-		tap: impl FnMut(&str, &Map),
-	) -> Result<Map, String> {
-		self.decode_with(lat, h, w, None, tap)
-	}
-
-	/// [`Self::decode`] with the 3x3 convolutions `npu` has on the NPU.
-	pub fn decode_with(
-		&self,
-		lat: &[f32],
-		h: usize,
-		w: usize,
-		mut npu: Option<&mut NpuVae>,
 		mut tap: impl FnMut(&str, &Map),
 	) -> Result<Map, String> {
-		let npu = &mut npu;
 		let c = &self.cfg;
 		let z = c.z;
 		let mut x = Map {
@@ -132,31 +122,22 @@ impl Vae {
 			}
 		}
 		x = conv_apply(&self.conv("post_quant_conv")?, &x);
-		x = self.conv3(npu, "decoder.conv_in", &x, Pre::None, None)?;
+		x = self.conv3("decoder.conv_in", &x, Pre::None)?;
 		tap("conv_in", &x);
-		x = self.resblock_with(npu, "decoder.mid_block.resnets.0", Cow::Owned(x))?;
+		x = self.resblock("decoder.mid_block.resnets.0", x)?;
 		x = self.attention("decoder.mid_block.attentions.0", x)?;
-		x = self.resblock_with(npu, "decoder.mid_block.resnets.1", Cow::Owned(x))?;
+		x = self.resblock("decoder.mid_block.resnets.1", x)?;
 		tap("mid_block", &x);
 		for i in 0..c.dim_mult.len() {
 			let p = format!("decoder.up_blocks.{i}");
 			let up = self.ck.has(&format!("{p}.upsampler.resample.1.weight"));
-			// the shortcut of an upsampling block reads its input: kept, and
-			// lent to the first resnet (not copied)
-			let input: Option<Map>;
-			let mut y = if up {
-				input = Some(x);
-				Cow::Borrowed(input.as_ref().unwrap())
-			} else {
-				input = None;
-				Cow::Owned(x)
-			};
+			// the shortcut of an upsampling block reads its input
+			let input = up.then(|| x.clone());
 			for j in 0..=c.res_blocks {
-				y = Cow::Owned(self.resblock_with(npu, &format!("{p}.resnets.{j}"), y)?);
+				x = self.resblock(&format!("{p}.resnets.{j}"), x)?;
 			}
-			x = y.into_owned();
 			if let Some(input) = &input {
-				x = self.conv3(npu, &format!("{p}.upsampler.resample.1"), &x, Pre::Up, None)?;
+				x = self.conv3(&format!("{p}.upsampler.resample.1"), &x, Pre::Up)?;
 				let ft = if self.ck.has(&format!("{p}.upsampler.time_conv.weight")) {
 					2
 				} else {
@@ -177,20 +158,7 @@ impl Vae {
 	/// Encode an image `[h][w][in_ch]` in [-1, 1] (pixel-major) into
 	/// normalized latents `[h / 16 w / 16][z]` (token-major, as the
 	/// transformer takes them); `tap(name, map)` sees each stage's output.
-	pub fn encode(&self, px: &Map, tap: impl FnMut(&str, &Map)) -> Result<Vec<f32>, String> {
-		self.encode_with(px, None, tap)
-	}
-
-	/// [`Self::encode`] with the 3x3 stride-1 convolutions `npu` has on the
-	/// NPU (the `norm_out` stage is then not tapped: it is fused into
-	/// `conv_out`'s input).
-	pub fn encode_with(
-		&self,
-		px: &Map,
-		mut npu: Option<&mut NpuVae>,
-		mut tap: impl FnMut(&str, &Map),
-	) -> Result<Vec<f32>, String> {
-		let npu = &mut npu;
+	pub fn encode(&self, px: &Map, mut tap: impl FnMut(&str, &Map)) -> Result<Vec<f32>, String> {
 		let c = &self.cfg;
 		if px.c != c.in_ch || !px.h.is_multiple_of(c.scale) || !px.w.is_multiple_of(c.scale) {
 			return Err(format!(
@@ -203,14 +171,11 @@ impl Vae {
 		let nb = c.dim_mult.len();
 		for i in 0..nb {
 			let p = format!("encoder.down_blocks.{i}");
-			// the block's input, read by its shortcut: lent to the first
-			// resnet (not copied)
-			let input = x;
-			let mut y = Cow::Borrowed(&input);
+			// the block's input, read by its shortcut
+			let input = x.clone();
 			for j in 0..c.res_blocks {
-				y = Cow::Owned(self.resblock_with(npu, &format!("{p}.resnets.{j}"), y)?);
+				x = self.resblock(&format!("{p}.resnets.{j}"), x)?;
 			}
-			x = y.into_owned();
 			let down = self.ck.has(&format!("{p}.downsampler.resample.1.weight"));
 			if down {
 				x = conv_s2(&self.conv(&format!("{p}.downsampler.resample.1"))?, &x);
@@ -223,24 +188,14 @@ impl Vae {
 			avg_down_add(&mut x, &input, ft, if down { 2 } else { 1 });
 			tap(&format!("down_blocks{i}"), &x);
 		}
-		x = self.resblock_with(npu, "encoder.mid_block.resnets.0", Cow::Owned(x))?;
+		x = self.resblock("encoder.mid_block.resnets.0", x)?;
 		x = self.attention("encoder.mid_block.attentions.0", x)?;
-		x = self.resblock_with(npu, "encoder.mid_block.resnets.1", Cow::Owned(x))?;
+		x = self.resblock("encoder.mid_block.resnets.1", x)?;
 		tap("mid_block", &x);
-		if npu.as_deref().is_some_and(|n| n.has("encoder.conv_out")) {
-			x = self.conv3(
-				npu,
-				"encoder.conv_out",
-				&x,
-				Pre::NormSilu("encoder.norm_out"),
-				None,
-			)?;
-		} else {
-			rms_ch(&mut x, &self.gamma("encoder.norm_out")?);
-			tap("norm_out", &x);
-			ops::map(&mut x.d, ops::silu);
-			x = conv_apply(&self.conv("encoder.conv_out")?, &x);
-		}
+		rms_ch(&mut x, &self.gamma("encoder.norm_out")?);
+		tap("norm_out", &x);
+		ops::map(&mut x.d, ops::silu);
+		x = conv_apply(&self.conv("encoder.conv_out")?, &x);
 		tap("conv_out", &x);
 		x = conv_apply(&self.conv("quant_conv")?, &x);
 		let z = c.z;
@@ -275,74 +230,13 @@ impl Vae {
 		Ok(lat)
 	}
 
-	/// 3x3 conv `name` of `x` after `pre`, plus `add`: on the NPU when `npu`
-	/// has it, else on the cores.
-	fn conv3(
-		&self,
-		npu: &mut Option<&mut NpuVae>,
-		name: &str,
-		x: &Map,
-		pre: Pre,
-		add: Option<&Map>,
-	) -> Result<Map, String> {
-		if let Some(n) = npu.as_deref_mut().filter(|n| n.has(name)) {
-			let g: Vec<f32>;
-			let src = match pre {
-				Pre::None => Src::Map(x),
-				Pre::Up => Src::Up(x),
-				Pre::NormSilu(gn) => {
-					let sc = (x.c as f32).sqrt();
-					g = self.gamma(gn)?.iter().map(|v| v * sc).collect();
-					Src::NormSilu(x, &g)
-				}
-			};
-			return n.conv(name, &src, add);
-		}
+	/// 3x3 conv `name` of `x` after `pre`.
+	fn conv3(&self, name: &str, x: &Map, pre: Pre) -> Result<Map, String> {
 		let cv = self.conv(name)?;
-		let mut y = match pre {
+		Ok(match pre {
 			Pre::None => conv_apply(&cv, x),
 			Pre::Up => conv_up2(&cv, x),
-			Pre::NormSilu(gn) => {
-				let mut h = x.clone();
-				rms_ch(&mut h, &self.gamma(gn)?);
-				ops::map(&mut h.d, ops::silu);
-				conv_apply(&cv, &h)
-			}
-		};
-		if let Some(a) = add {
-			y.d.iter_mut().zip(&a.d).for_each(|(v, b)| *v += b);
-		}
-		Ok(y)
-	}
-
-	/// [`Self::resblock`] with its convolutions through [`Self::conv3`].
-	/// `x` is only read on the NPU path, so it may be borrowed.
-	fn resblock_with(
-		&self,
-		npu: &mut Option<&mut NpuVae>,
-		p: &str,
-		x: Cow<'_, Map>,
-	) -> Result<Map, String> {
-		if npu.is_none() {
-			return self.resblock(p, x.into_owned());
-		}
-		let sm;
-		let short = if self.ck.has(&format!("{p}.conv_shortcut.weight")) {
-			sm = conv_apply(&self.conv(&format!("{p}.conv_shortcut"))?, &x);
-			&sm
-		} else {
-			&x
-		};
-		let n1 = format!("{p}.norm1");
-		let n2 = format!("{p}.norm2");
-		let h = self.conv3(npu, &format!("{p}.conv1"), &x, Pre::NormSilu(&n1), None)?;
-		self.conv3(
-			npu,
-			&format!("{p}.conv2"),
-			&h,
-			Pre::NormSilu(&n2),
-			Some(short),
-		)
+		})
 	}
 
 	fn resblock(&self, p: &str, x: Map) -> Result<Map, String> {
@@ -386,10 +280,8 @@ impl Vae {
 
 /// What precedes a convolution.
 #[derive(Clone, Copy)]
-enum Pre<'a> {
+enum Pre {
 	None,
-	/// RMS norm with gamma `{name}.gamma`, then SiLU.
-	NormSilu(&'a str),
 	/// Nearest-neighbor 2x upsampling.
 	Up,
 }

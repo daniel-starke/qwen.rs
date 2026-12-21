@@ -3,7 +3,7 @@
 //! `vae_diffusers/` and `text_encoder/config.json`.
 
 use crate::config::{num, nums, read, TeCfg};
-use npubuild::st::Json;
+use cardbuild::st::Json;
 use std::path::{Path, PathBuf};
 
 /// Which Qwen3-VL hidden state conditions the transformer: `hidden_states[50]`,
@@ -109,6 +109,11 @@ pub struct Config {
 	pub vae: VaeCfg,
 	/// The text stack, cut to the [`TE_LAYER`] layers that run.
 	pub te: TeCfg,
+}
+
+/// The checkpoint an `image.card` names, if `p` is one of MiniMax-H3-Image.
+pub fn card_checkpoint(p: &Path) -> Option<PathBuf> {
+	cardbuild::cardfile::checkpoint(p).filter(|ck| is_checkpoint(ck))
 }
 
 /// Whether `dir` holds a MiniMax-H3-Image checkpoint.

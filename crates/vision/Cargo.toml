@@ -11,14 +11,9 @@ categories.workspace = true
 publish.workspace = true
 
 [dependencies]
-gguf = { path = "../gguf" }
 quant = { path = "../quant" }
 imgio = { path = "../imgio" }
-model = { path = "../model" }
 tokenizer = { path = "../tokenizer" }
-
-[features]
-vulkan = ["model/vulkan"]
 
 [lints]
 workspace = true

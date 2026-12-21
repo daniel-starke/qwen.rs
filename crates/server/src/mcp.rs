@@ -10,8 +10,9 @@
 //! Write paths (`docs/image.md` "Interface"): a file goes only inside one
 //! of the client's roots or an `--image-out-dir`.
 
-use crate::images::{self, Done, Job};
+use crate::images::{self, Done, Images, Job};
 use crate::{jstr, Json};
+use imagegen::Info;
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::PathBuf;
@@ -100,7 +101,7 @@ struct Sse<'a> {
 impl Sse<'_> {
 	/// Send the stream's head (once). A `tools/call` opens it right away:
 	/// Zed's transport sends its messages one at a time and waits for each
-	/// response's head, so a head held back for the minutes of a job would
+	/// response's head, so a head held back for the length of a job would
 	/// hold back everything else the client has to say (another call,
 	/// `notifications/cancelled`).
 	fn open(&mut self) -> std::io::Result<()> {
@@ -149,6 +150,7 @@ impl Sse<'_> {
 /// `POST /mcp` (and `GET` / `DELETE`).
 pub(crate) fn handle(
 	w: &mut dyn Write,
+	g: &Images,
 	method: &str,
 	headers: &[(String, String)],
 	body: &[u8],
@@ -268,7 +270,7 @@ pub(crate) fn handle(
 				"{{\"protocolVersion\":{},\"capabilities\":{{\"tools\":{{\"listChanged\":false}}}},\"serverInfo\":{{\"name\":\"qwen.rs\",\"title\":\"qwen.rs image generation\",\"version\":{}}},\"instructions\":{}}}",
 				jstr(ver),
 				jstr(env!("CARGO_PKG_VERSION")),
-				jstr(instructions())
+				jstr(&instructions_of(&g.info()))
 			);
 			reply(w, 200, "OK", Some(&s), &rpc_result(&id, &result))
 		}
@@ -278,11 +280,11 @@ pub(crate) fn handle(
 			200,
 			"OK",
 			None,
-			&rpc_result(&id, &format!("{{\"tools\":{}}}", tools_json())),
+			&rpc_result(&id, &format!("{{\"tools\":{}}}", tools_json(g))),
 		),
 		"tools/call" => {
 			let sse = header(headers, "accept").is_some_and(|a| a.contains("text/event-stream"));
-			call(w, sid, &id, &params, sse)
+			call(w, g, sid, &id, &params, sse)
 		}
 		_ => reply(
 			w,
@@ -294,37 +296,96 @@ pub(crate) fn handle(
 	}
 }
 
-const INSTRUCTIONS: &str = "Local image generation with Qwen-Image-2.1 on this machine. generate_image makes an image from a detailed prompt (describe subject, composition, style, lighting, any text to render in quotes); edit_image changes or combines existing images (1-10, absolute paths or data: URLs) as the prompt says. Give output_path (inside the project) to save the PNG there. An image takes a few minutes on the CPU; progress is reported per step.";
-
-const INSTRUCTIONS_H3: &str = "Local image generation with MiniMax-H3-Image on this machine. generate_image makes an image from a long, precise English description (subject, composition, camera, style, lighting, colors, any text to render in quotes); the model follows detailed descriptions, so write one rather than a short phrase. edit_image changes or combines 1-16 existing images (absolute paths or data: URLs); the prompt refers to them as <Picture 1>, <Picture 2>, ... in the order given. Images are generated at 4 megapixels or more (2048x2048 by default; smaller sizes are generated at 4 MP and scaled down) and look best toward 16 MP. Give output_path (inside the project) to save the PNG there. This is a large model: a 4 MP image takes about 12 minutes on the CPU (16 MP several times that), and every reference image makes each of the 6 steps longer (a 1 MP reference adds about a quarter to a 4 MP image, a 4 MP reference doubles it); progress is reported per step.";
-
-fn instructions() -> &'static str {
-	match images::info().steps {
-		true => INSTRUCTIONS,
-		false => INSTRUCTIONS_H3,
-	}
-}
-
-fn tools_json() -> String {
-	if !images::info().steps {
-		return tools_json_h3();
-	}
-	let common = r#""prompt":{"type":"string","description":"What to draw: subject, composition, style, lighting, colors; text to render in quotes."},"aspect":{"type":"string","enum":["1:1","4:3","3:4","3:2","2:3","16:9","9:16"],"description":"Aspect ratio at about 1 megapixel (default 1:1, or the last input image's for an edit)."},"width":{"type":"integer","description":"Width in pixels (multiple of 32, 256-2048); with height, overrides aspect."},"height":{"type":"integer","description":"Height in pixels (multiple of 32, 256-2048)."},"seed":{"type":"integer","description":"Seed for a reproducible image (random when absent; returned)."},"steps":{"type":"integer","minimum":1,"maximum":50,"description":"Denoising steps (default 9: the model's 8 distilled steps plus one refinement step for fine texture). 8 = the model's schedule as shipped (~11 % faster, softer detail). Other counts stretch the schedule: slower, change the composition, and look over-sharpened from about 12 on; rarely useful."},"transparent":{"type":"boolean","description":"Keep the alpha channel (RGBA PNG) for a transparent background; ask for it in the prompt too."},"output_path":{"type":"string","description":OUTPUT_PATH_DOC},"return":{"type":"string","enum":["path","inline","both"],"description":"path: only save the file; inline: only return the image; both (default when output_path is given, else inline)."}"#;
-	let dirs = images::cfg().map_or(&[][..], |c| &c.out_dirs[..]);
-	let common = common.replace("OUTPUT_PATH_DOC", &jstr(&output_path_doc(dirs)));
+/// What an MCP client is told about the tools of model `i`.
+fn instructions_of(i: &Info) -> String {
+	let t = &i.text;
+	let refs = match t.refs {
+		Some(r) => format!("; the prompt refers to them as {r} in the order given"),
+		None => " as the prompt says".into(),
+	};
 	format!(
-		r#"[{{"name":"generate_image","title":"Generate image","description":"Generate an image from a text prompt with Qwen-Image-2.1 (local). Returns the image inline (a preview of at most 1024 px) and/or saves the PNG to output_path.","inputSchema":{{"type":"object","properties":{{{common}}},"required":["prompt"]}}}},{{"name":"edit_image","title":"Edit image","description":"Edit or combine images with Qwen-Image-2.1 (local) as the prompt instructs (e.g. 'replace the sky with a sunset', 'put the cat from image 1 on the sofa of image 2'). Returns the result inline and/or saves it to output_path.","inputSchema":{{"type":"object","properties":{{"images":{{"type":"array","items":{{"type":"string"}},"minItems":1,"maxItems":10,"description":"Input images: absolute file paths or data: URLs."}},{common}}},"required":["prompt","images"]}}}}]"#
+		"Local image generation with {} on this machine. generate_image makes an image from {}. edit_image changes or combines 1-{} existing images (absolute paths or data: URLs){refs}. {}Give output_path (inside the project) to save the PNG there. {}; progress is reported per step.",
+		i.name, t.prompting, i.max_images, t.canvas, t.times
 	)
 }
 
-/// The tools on MiniMax-H3-Image: 4 MP and up, up to 16 references, a fixed
-/// schedule (no steps), no alpha.
-fn tools_json_h3() -> String {
-	let common = r#""prompt":{"type":"string","description":"A long, precise English description of the image: subject, composition, camera and lens, style, lighting, colors; text to render in quotes. For an edit, refer to the inputs as <Picture 1>, <Picture 2>, ..."},"aspect":{"type":"string","enum":["1:1","4:3","3:4","3:2","2:3","16:9","9:16","21:9","9:21"],"description":"Aspect ratio at 4 megapixels (default 1:1, or the last input image's for an edit)."},"width":{"type":"integer","description":"Width in pixels (multiple of 32, 256-8192, at most 16 megapixels with height); with height, overrides aspect. Below 4 MP the image is generated at 4 MP and scaled down."},"height":{"type":"integer","description":"Height in pixels (multiple of 32, 256-8192)."},"seed":{"type":"integer","description":"Seed for a reproducible image (random when absent; returned)."},"output_path":{"type":"string","description":OUTPUT_PATH_DOC},"return":{"type":"string","enum":["path","inline","both"],"description":"path: only save the file; inline: only return the image; both (default when output_path is given, else inline)."}"#;
-	let dirs = images::cfg().map_or(&[][..], |c| &c.out_dirs[..]);
-	let common = common.replace("OUTPUT_PATH_DOC", &jstr(&output_path_doc(dirs)));
+/// The tools of the configured model ([`tools_of`]).
+fn tools_json(g: &Images) -> String {
+	tools_of(&g.info(), &g.cfg().out_dirs)
+}
+
+/// The tools of model `i`, `dirs` the server's output directories.
+fn tools_of(i: &Info, dirs: &[PathBuf]) -> String {
+	let t = &i.text;
+	let mp = |px: usize| px as f64 / 1048576.0;
+	let (lo, hi) = i.sides;
+	let a = mp(i.area);
+	let area = match (i.floor, a == 1.0) {
+		(true, _) => format!("{a} megapixels"),
+		(false, true) => "about 1 megapixel".into(),
+		(false, false) => format!("about {a} megapixels"),
+	};
+	let most = match i.max_area < hi * hi {
+		true => format!(", at most {} megapixels with height", mp(i.max_area)),
+		false => String::new(),
+	};
+	let floor = match i.floor {
+		true => format!(
+			" Below {0} MP the image is generated at {0} MP and scaled down.",
+			mp(i.area)
+		),
+		false => String::new(),
+	};
+	let aspects: Vec<String> = t.aspects.iter().map(|a| jstr(a)).collect();
+	let mut props = format!(
+		r#""prompt":{{"type":"string","description":{}}},"aspect":{{"type":"string","enum":[{}],"description":{}}},"width":{{"type":"integer","description":{}}},"height":{{"type":"integer","description":{}}},"seed":{{"type":"integer","description":"Seed for a reproducible image (random when absent; returned)."}}"#,
+		jstr(t.prompt_field),
+		aspects.join(","),
+		jstr(&format!(
+			"Aspect ratio at {area} (default 1:1, or the last input image's for an edit)."
+		)),
+		jstr(&format!(
+			"Width in pixels (multiple of 32, {lo}-{hi}{most}); with height, overrides aspect.{floor}"
+		)),
+		jstr(&format!("Height in pixels (multiple of 32, {lo}-{hi}).")),
+	);
+	if i.steps {
+		props += &format!(
+			r#","steps":{{"type":"integer","minimum":1,"maximum":{},"description":{}}}"#,
+			imagegen::MAX_STEPS,
+			jstr(t.steps_field)
+		);
+	}
+	if i.alpha {
+		props += r#","transparent":{"type":"boolean","description":"Keep the alpha channel (RGBA PNG) for a transparent background; ask for it in the prompt too."}"#;
+	}
+	props += &format!(
+		r#","output_path":{{"type":"string","description":{}}},"return":{{"type":"string","enum":["path","inline","both"],"description":"path: only save the file; inline: only return the image; both (default when output_path is given, else inline)."}}"#,
+		jstr(&output_path_doc(dirs))
+	);
+	let (refer, order) = match t.refs {
+		Some(r) => (
+			format!(", referring to them as {r}"),
+			format!(" in order ({} first)", r.split(',').next().unwrap_or(r)),
+		),
+		None => (String::new(), String::new()),
+	};
+	let generate = format!(
+		"Generate an image from {} with {} (local{}). Returns the image inline (a preview of at most 1024 px) and/or saves the PNG to output_path.",
+		t.gen_what, i.name, t.gen_note
+	);
+	let edit = format!(
+		"Edit or combine 1-{} images with {} (local) as the prompt instructs{refer} (e.g. {}).{} Returns the result inline and/or saves it to output_path.",
+		i.max_images, i.name, t.edit_example, t.edit_cost
+	);
 	format!(
-		r#"[{{"name":"generate_image","title":"Generate image","description":"Generate an image from a detailed text description with MiniMax-H3-Image (local, 4-16 megapixels, about 12 minutes for 4 MP). Returns the image inline (a preview of at most 1024 px) and/or saves the PNG to output_path.","inputSchema":{{"type":"object","properties":{{{common}}},"required":["prompt"]}}}},{{"name":"edit_image","title":"Edit image","description":"Edit or combine 1-16 images with MiniMax-H3-Image (local) as the prompt instructs, referring to them as <Picture 1>, <Picture 2>, ... (e.g. 'Put the cat from <Picture 1> on the sofa of <Picture 2>'). Each reference makes the job slower: a 1 MP reference adds about a quarter to a 4 MP image, a 4 MP reference doubles it. Returns the result inline and/or saves it to output_path.","inputSchema":{{"type":"object","properties":{{"images":{{"type":"array","items":{{"type":"string"}},"minItems":1,"maxItems":16,"description":"Input images in order (<Picture 1> first): absolute file paths or data: URLs."}},{common}}},"required":["prompt","images"]}}}}]"#
+		r#"[{{"name":"generate_image","title":"Generate image","description":{},"inputSchema":{{"type":"object","properties":{{{props}}},"required":["prompt"]}}}},{{"name":"edit_image","title":"Edit image","description":{},"inputSchema":{{"type":"object","properties":{{"images":{{"type":"array","items":{{"type":"string"}},"minItems":1,"maxItems":{},"description":{}}},{props}}},"required":["prompt","images"]}}}}]"#,
+		jstr(&generate),
+		jstr(&edit),
+		i.max_images,
+		jstr(&format!(
+			"Input images{order}: absolute file paths or data: URLs."
+		)),
 	)
 }
 
@@ -340,7 +401,7 @@ fn tool_error(id: &Json, msg: &str) -> String {
 	)
 }
 
-fn job_of(name: &str, a: &Json) -> Result<Job, String> {
+fn job_of(g: &Images, name: &str, a: &Json) -> Result<Job, String> {
 	let prompt = a
 		.get("prompt")
 		.and_then(Json::as_str)
@@ -349,9 +410,9 @@ fn job_of(name: &str, a: &Json) -> Result<Job, String> {
 		.to_string();
 	let num = |k: &str| a.get(k).and_then(Json::as_f64).map(|v| v as i64);
 	let (width, height) = match (num("width"), num("height")) {
-		(Some(w), Some(h)) if w > 0 && h > 0 => images::check_size(w as usize, h as usize)?,
+		(Some(w), Some(h)) if w > 0 && h > 0 => images::check_size(g, w as usize, h as usize)?,
 		(None, None) => match a.get("aspect").and_then(Json::as_str) {
-			Some(s) => images::aspect_size(s)?,
+			Some(s) => images::aspect_size(g, s)?,
 			None => (0, 0),
 		},
 		_ => return Err("give both width and height, or aspect".into()),
@@ -376,7 +437,7 @@ fn job_of(name: &str, a: &Json) -> Result<Job, String> {
 			.get("images")
 			.and_then(Json::as_array)
 			.ok_or("images is required")?;
-		let max = images::info().max_images;
+		let max = g.info().max_images;
 		if list.is_empty() || list.len() > max {
 			return Err(format!("edit_image takes 1..{max} images"));
 		}
@@ -511,6 +572,7 @@ fn output_path_doc(dirs: &[PathBuf]) -> String {
 
 fn call(
 	w: &mut dyn Write,
+	g: &Images,
 	sid: Option<String>,
 	id: &Json,
 	params: &Json,
@@ -532,7 +594,7 @@ fn call(
 		.get("_meta")
 		.and_then(|m| m.get("progressToken"))
 		.cloned();
-	let job = match job_of(name, args) {
+	let job = match job_of(g, name, args) {
 		Ok(j) => j,
 		Err(e) => return reply(w, 200, "OK", None, &tool_error(id, &e)),
 	};
@@ -549,15 +611,13 @@ fn call(
 		open: false,
 	};
 	sse.open()?;
-	// the allowed directories, before the minutes of work
+	// the allowed directories, before the work
 	let mut allowed: Vec<PathBuf> = Vec::new();
 	let need_dirs = want.is_some();
 	if need_dirs {
 		allowed = roots(sid.as_deref(), &mut sse);
-		if let Some(c) = images::cfg() {
-			allowed.extend(c.out_dirs.iter().cloned());
-		}
-		if let Err(e) = images::out_path(want.as_deref(), &allowed, 0) {
+		allowed.extend(g.cfg().out_dirs.iter().cloned());
+		if let Err(e) = images::out_path(g, want.as_deref(), &allowed, 0) {
 			return sse.finish(&tool_error(id, &write_error(e, sid.as_deref(), &allowed)));
 		}
 	}
@@ -608,7 +668,7 @@ fn call(
 				}
 			}
 		};
-		images::run(job, cancel.clone(), &mut progress)
+		images::run(g, job, cancel.clone(), &mut progress)
 	};
 	RUNNING
 		.lock()
@@ -616,7 +676,7 @@ fn call(
 		.get_or_insert_with(HashMap::new)
 		.remove(&rkey);
 	let msg = match r {
-		Ok(d) => match finish(&d, want.as_deref(), &allowed, ret, transparent) {
+		Ok(d) => match finish(g, &d, want.as_deref(), &allowed, ret, transparent) {
 			Ok(result) => rpc_result(id, &result),
 			Err(e) => tool_error(id, &e),
 		},
@@ -630,13 +690,14 @@ fn call(
 
 /// Write the file and build the tool result.
 fn finish(
+	g: &Images,
 	d: &Done,
 	want: Option<&str>,
 	allowed: &[PathBuf],
 	ret: &str,
 	alpha: bool,
 ) -> Result<String, String> {
-	let path = images::out_path(want, allowed, d.seed)?;
+	let path = images::out_path(g, want, allowed, d.seed)?;
 	if let Some(p) = &path {
 		if let Some(dir) = p.parent() {
 			std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -677,13 +738,39 @@ fn finish(
 mod tests {
 	use super::*;
 
+	/// Each model's tools are JSON with its limits; its instructions name it.
+	#[test]
+	fn tools_come_from_the_info() {
+		for k in [imagegen::Kind::QwenImage, imagegen::Kind::H3] {
+			let i = k.info();
+			let t = Json::parse(tools_of(&i, &[]).as_bytes()).unwrap();
+			let tools = t.as_array().unwrap();
+			let props = |n: usize| {
+				tools[n]
+					.get("inputSchema")
+					.and_then(|s| s.get("properties"))
+			};
+			let edit = props(1).and_then(|p| p.get("images")).unwrap();
+			let most = edit.get("maxItems").and_then(|v| v.as_f64());
+			assert_eq!(most, Some(i.max_images as f64));
+			assert_eq!(props(0).and_then(|p| p.get("steps")).is_some(), i.steps);
+			assert_eq!(
+				props(0).and_then(|p| p.get("transparent")).is_some(),
+				i.alpha
+			);
+			let text = instructions_of(&i);
+			assert!(text.contains(i.name) && text.contains(&format!("1-{}", i.max_images)));
+		}
+	}
+
 	fn post(body: &str, headers: &[(&str, &str)]) -> String {
 		let h: Vec<(String, String)> = headers
 			.iter()
 			.map(|(a, b)| (a.to_string(), b.to_string()))
 			.collect();
 		let mut out = Vec::new();
-		handle(&mut out, "POST", &h, body.as_bytes()).unwrap();
+		let g = images::Images::new(images::qwen_image_test());
+		handle(&mut out, &g, "POST", &h, body.as_bytes()).unwrap();
 		String::from_utf8(out).unwrap()
 	}
 

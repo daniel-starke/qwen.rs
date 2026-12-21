@@ -4,6 +4,41 @@ M.N.P
 | +---- minor: increased if new features were added
 +------ major: increased if elementary changes (from user's point of view) were made
 
+2.0.0 (2026-12-21)
+ - added: `GET /.well-known/opencode`: `opencode auth login http://127.0.0.1:8080` configures OpenCode for the loaded model (context, vision, thinking efforts, image tools); the README describes it and the configuration by hand
+ - added: Qwen4-35B-A3B on the discrete GPU (RTX 5070 Ti): --generate, --interactive and --serve with a context of 262144 tokens by default and up to 1048576, images, tool use, both APIs and the prefix cache; ~7000 tokens/s of prefill and ~240 tokens/s when writing code
+ - added: `qcli BF16_DIR --card-build OUT` builds Qwen4-35B-A3B from the BF16 checkpoint on the GPU in about 20 minutes: routed experts in a trellis code of 4 bits a weight, everything else int8
+ - added: speculative decoding for Qwen4-35B-A3B with its MTP layer and from the context; the output stays the same
+ - added: the GPU engines recover from a lost GPU and from VRAM taken by another application, and use at most 15.5 GiB of VRAM (QWEN_VRAM_CAP_MB lowers it)
+ - added: Qwen3.8-27B on the discrete GPU: `qcli BF16_DIR --card-build OUT --card-drafter DFLASH2_DIR` builds it from the BF16 checkpoint in 36 minutes, every matrix in a trellis code of 4 bits a weight (but the delta-nets' small projections a and b, int8) and all of them in VRAM; up to 262144 tokens of context (keys and values VRAM cannot hold go to RAM), images, tool use, both APIs and the prefix cache; ~2600 tokens/s of prefill and ~135 tokens/s when writing code
+ - added: speculative decoding for Qwen3.8-27B with the DFlash2 drafter, its MTP layer and from the context; the output stays the same
+ - added: Qwen3.8-Flash-Next on the discrete GPU: `qcli BF16_DIR --card-build OUT` builds it in 71 minutes, experts in VRAM as far as they fit and read from RAM in place beyond; ~2600 tokens/s of prefill (10x the NPU engine's) and 31-46 tokens/s in agentic coding, with the cores, the NPU and the iGPU free
+ - added: Qwen-Image-2.1 entirely on the discrete GPU: `qcli QWEN_IMAGE_DIR --card-build OUT` writes an image.card (text encoder and transformer in a trellis code of 8 bits a weight); a 1 MP image in 15 s, 5x as fast as the NPU set at less than half the energy, edits with up to 10 references
+ - added: MiniMax-H3-Image entirely on the discrete GPU (image.card): a 4 MP image in 29 s, 7.5x as fast as the NPU set at under a third of the energy
+ - added: an image model served next to a chat model shares the 15.5 GiB VRAM cap: it loads on the first image job and gives its VRAM back, and the chat model makes room for it
+ - added: --tune-profile tunes the GPU engines; profiles/qwen4-35b-a3b.profile, profiles/qwen3.8-27b-card.profile and profiles/qwen3.8-flash-next-card.profile hold this machine's drafting settings
+ - changed: the GPU starts about 0.5 s sooner: only its own Vulkan driver is loaded (all drivers if that finds none, or what VK_LOADER_DRIVERS_SELECT and the like choose)
+ - changed: a prompt longer than the context is refused as "prompt is too long: N tokens > M maximum" with the code context_length_exceeded, so OpenCode compacts the conversation and Claude Code reports it
+ - changed: every model is built from its BF16 checkpoint on the GPU with --card-build (with --card-steps, --card-no-gpu, --card-drafter), which replaces --npu-build
+ - changed: a model file is recognized by its contents (`arch = ...` a chat model, `checkpoint = ...` an image model), not by its name; anything else is refused with the reason
+ - changed: --card-build writes a chat model's file as model.card (was model.npu); qcli takes the file by its contents, so an existing model.npu still runs, and model.profile beside it stays
+ - changed: `/v1/models` of a server without a chat model lists its image model (was a fixed Qwen3.8-27B); the startup line names the model, not the engine
+ - changed: the Qwen3.8-27B build and engine take the model's sizes from its config.json; a checkpoint of the family with sizes the GPU kernels do not take is refused with the reason
+ - changed: --card-build refuses unknown --card-steps / --card-parts names and a --card-drafter for a model without a DFlash2 drafter before any work, with the list; the usage names no models
+ - changed: Qwen3.8-27B: QWEN_DRAFTER (dflash, mtp, none) chooses the drafter at load; QWEN_MTP_N=0 / QWEN_DFLASH_N=0 no longer leave a drafter out
+ - changed: Qwen3.8-27B's cap on the keys and values in VRAM is QWEN_KV_VRAM_MAX (QWEN_KV_VRAM is Qwen4-35B-A3B's and Flash-Next's)
+ - changed: --think refuses a level the model does not know with the model's own list of levels
+ - changed: the crates qwen4 and npubuild are called chat and cardbuild (features chat/vulkan, cardbuild/vulkan)
+ - changed: the program is called qcli (qcli.exe, crates/qcli; was cli)
+ - changed: --tokenize reads the tokenizer of a model.card
+ - fixed: Qwen3.8 tool calls with nested arguments are replayed into the prompt as the chat template writes them
+ - removed: GGUF models: the CPU forward, the GPU row split, the GGUF vision tower and the flags --n-gpu-layers, --mmproj, --mtp, --dflash, --batch, --forward, --dequant, --tokmeta, --embedtok, --image-probe, --kld-eval and --tune-split
+ - removed: the NPU engines of Qwen3.8-27B and Qwen3.8-Flash-Next from qcli, and their builds (the engines stay in crates/npu)
+ - removed: the OpenVINO export mode and the --ov-* flags
+ - removed: the image models' NPU sets and their CPU backend, with --image-cache and QWEN_IMAGE_WEIGHTS
+ - removed: profiles/qwen3.8-flash-next.profile, the NPU engine's
+ - removed: the patched NPU compiler and the Visual C++ runtime from the binary distribution, which now holds no NPU parts
+
 1.1.0 (2026-11-27)
  - added: image generation and editing with MiniMax-H3-Image (--txt2img, MCP and the OpenAI Images API, picked by the --image-model path): 4 MP images by default, up to 16 MP, up to 16 reference images
  - added: MiniMax-H3-Image on the NPU: `cli H3_DIR --npu-build OUT` builds an image.npu (int8 GPTQ weights) that runs the text encoder, the transformer and the VAE decoder on the NPU, with shares on the iGPU and a discrete Vulkan card (GTX 1060): a 4 MP image in about 3 minutes instead of 10 on the cores

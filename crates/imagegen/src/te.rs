@@ -13,9 +13,8 @@
 //! after the first text layers (one merger per layer).
 
 use crate::config::TeCfg;
-use crate::ops::{self, Lin, WFmt};
-use crate::wcache;
-use npubuild::st::Checkpoint;
+use crate::ops::{self, Lin};
+use cardbuild::st::Checkpoint;
 use std::path::Path;
 use tokenizer::Tokenizer;
 
@@ -24,9 +23,6 @@ pub struct TextEncoder {
 	pub ck: Checkpoint,
 	pub tok: Tokenizer,
 	pre: String,
-	/// The text layers, quantized once ([`TextEncoder::load`]); `None` =
-	/// the reference, which converts each layer from BF16 per use.
-	resident: Option<Vec<Layer>>,
 }
 
 /// One text layer's weights.
@@ -42,48 +38,6 @@ struct Layer {
 	gate: Lin,
 	up: Lin,
 	down: Lin,
-}
-
-impl Layer {
-	fn save(&self, w: &mut wcache::Writer) -> Result<(), String> {
-		w.f32s(&self.ln1)?;
-		for l in [&self.q, &self.k, &self.v] {
-			w.lin(l)?;
-		}
-		w.f32s(&self.nq)?;
-		w.f32s(&self.nk)?;
-		w.lin(&self.o)?;
-		w.f32s(&self.ln2)?;
-		for l in [&self.gate, &self.up, &self.down] {
-			w.lin(l)?;
-		}
-		Ok(())
-	}
-
-	fn read(r: &mut wcache::Reader) -> Result<Layer, String> {
-		Ok(Layer {
-			ln1: r.f32s()?,
-			q: r.lin()?,
-			k: r.lin()?,
-			v: r.lin()?,
-			nq: r.f32s()?,
-			nk: r.f32s()?,
-			o: r.lin()?,
-			ln2: r.f32s()?,
-			gate: r.lin()?,
-			up: r.lin()?,
-			down: r.lin()?,
-		})
-	}
-
-	fn bytes(&self) -> usize {
-		[
-			&self.q, &self.k, &self.v, &self.o, &self.gate, &self.up, &self.down,
-		]
-		.iter()
-		.map(|l| l.bytes())
-		.sum()
-	}
 }
 
 /// The condition images as the text encoder sees them: the vision tower's
@@ -120,86 +74,16 @@ impl TextEncoder {
 			ck,
 			tok,
 			pre,
-			resident: None,
 		})
 	}
 
-	/// [`Self::open`] with every text layer's matmuls converted to `fmt`
-	/// once and kept (`WFmt::F32`: nothing resident). `progress(layer)`
-	/// after each.
-	pub fn load(
-		dir: &Path,
-		cfg: &TeCfg,
-		fmt: WFmt,
-		mut progress: impl FnMut(usize),
-	) -> Result<TextEncoder, String> {
-		let mut t = Self::open(dir, cfg)?;
-		if fmt != WFmt::F32 {
-			let mut v = Vec::with_capacity(cfg.layers);
-			for l in 0..cfg.layers {
-				v.push(t.layer(l, fmt)?);
-				progress(l);
-			}
-			t.resident = Some(v);
-		}
-		Ok(t)
-	}
-
-	/// [`Self::load`] through the weight cache file `file` (`None`: no
-	/// cache): read when it was made from this checkpoint in `fmt`, else
-	/// made after the load (a failed write is reported, not fatal).
-	/// `progress(layer)` after each layer either way.
-	pub fn load_cached(
-		dir: &Path,
-		cfg: &TeCfg,
-		fmt: WFmt,
-		file: Option<&Path>,
-		mut progress: impl FnMut(usize),
-	) -> Result<TextEncoder, String> {
-		let Some(file) = file.filter(|_| fmt != WFmt::F32) else {
-			return Self::load(dir, cfg, fmt, progress);
-		};
-		let key = wcache::key(
-			&dir.join("text_encoder"),
-			&format!("te;{fmt:?};layers {};rot {}", cfg.layers, ops::rot_on()),
-		)?;
-		if let Some(mut r) = wcache::Reader::open(file, &key) {
-			let mut t = Self::open(dir, cfg)?;
-			let mut v = Vec::with_capacity(cfg.layers);
-			for l in 0..cfg.layers {
-				v.push(Layer::read(&mut r)?);
-				progress(l);
-			}
-			t.resident = Some(v);
-			return Ok(t);
-		}
-		let t = Self::load(dir, cfg, fmt, progress)?;
-		let save = || -> Result<(), String> {
-			let mut w = wcache::Writer::create(file, &key)?;
-			for l in t.resident.as_deref().unwrap_or_default() {
-				l.save(&mut w)?;
-			}
-			w.finish()
-		};
-		if let Err(e) = save() {
-			eprintln!("image: text encoder weights not cached: {e}");
-		}
-		Ok(t)
-	}
-
-	pub fn resident_bytes(&self) -> usize {
-		self.resident
-			.as_ref()
-			.map_or(0, |v| v.iter().map(Layer::bytes).sum())
-	}
-
-	fn layer(&self, l: usize, fmt: WFmt) -> Result<Layer, String> {
+	fn layer(&self, l: usize) -> Result<Layer, String> {
 		let c = &self.cfg;
 		let (d, hd) = (c.dim, c.head_dim);
 		let (nq, nk) = (c.heads * hd, c.kv_heads * hd);
 		let n = |x: &str| format!("{}layers.{l}.{x}", self.pre);
 		let lin = |x: &str, rows: usize, cols: usize| -> Result<Lin, String> {
-			Ok(Lin::new(self.ck.mat(&n(x), rows, cols)?, rows, cols, fmt))
+			Ok(Lin::new(self.ck.mat(&n(x), rows, cols)?, rows, cols))
 		};
 		Ok(Layer {
 			ln1: self.ck.f32(&n("input_layernorm.weight"))?,
@@ -365,14 +249,7 @@ impl TextEncoder {
 		};
 
 		for l in 0..c.layers {
-			let tmp;
-			let w = match &self.resident {
-				Some(v) => &v[l],
-				None => {
-					tmp = self.layer(l, WFmt::F32)?;
-					&tmp
-				}
-			};
+			let w = &self.layer(l)?;
 			let mut h = x.clone();
 			ops::rms(&mut h, &w.ln1, c.eps, false);
 			let mut qkv = ops::multi(&[&w.q, &w.k, &w.v], &h, s).into_iter();

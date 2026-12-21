@@ -11,38 +11,18 @@ categories.workspace = true
 publish.workspace = true
 
 [dependencies]
-quant = { path = "../quant" }
-
-# Vulkan offload path: raw `ash` (Vulkan) running fused dequant+matmul compute
-# shaders precompiled to SPIR-V (see `src/shaders/*.spv`). Weights are uploaded
-# as the ORIGINAL quantized GGUF bytes and dequantized on the fly on the GPU, so
-# they stay compressed in VRAM (the llama.cpp mechanism). No shaderc/glslang/naga
-# runtime dependency: the binary only links the system `vulkan-1` loader at
-# runtime (ash `Entry::load()`), so no Vulkan SDK / import lib is needed to build.
+# Raw `ash`: the binary only links the system `vulkan-1` loader at run time
+# (`Entry::load()`), so no Vulkan SDK / import lib is needed to build.
 [dependencies.ash]
 version = "0.38"
 optional = true
 
 [features]
-# Enables the real Vulkan offload path (raw `ash` + fused SPIR-V dequant+matmul
-# kernels). Without it, `OffloadManager` still compiles and `matmul` falls back
-# to the verified CPU `quant::gemm_f16`, so the default build needs no network
-# access and no Vulkan SDK.
+# The device; without it only `vram`'s plan compiles.
 vulkan = ["ash"]
-
-# `gpubench` measures the real Vulkan kernels; without the feature its probe
-# entry points (`alu_probe`, `gemm_probe`) do not exist, so a plain
-# `cargo test --workspace` would fail to build the example rather than skip it.
-[[example]]
-name = "gpubench"
-required-features = ["vulkan"]
 
 [[example]]
 name = "heapprobe"
-required-features = ["vulkan"]
-
-[[example]]
-name = "vramprobe"
 required-features = ["vulkan"]
 
 [[example]]
@@ -54,15 +34,12 @@ name = "spvstats"
 required-features = ["vulkan"]
 
 [[example]]
-name = "densebench"
+name = "matbench"
 required-features = ["vulkan"]
 
-[[example]]
-name = "visbench"
-required-features = ["vulkan"]
-
-[build-dependencies]
-miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
+[dev-dependencies]
+# `matbench` reads the energy counters
+quant = { path = "../quant" }
 
 [lints]
 workspace = true

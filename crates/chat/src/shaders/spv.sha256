@@ -1,0 +1,235 @@
+# Written by build.sh: the sources of each kernel, then the SHA-256 of every file.
+act.spv: act.glsl dims.glsl common.glsl
+act_n.spv: act.glsl dims.glsl common.glsl
+att1_0.spv: att1.glsl place.glsl dims.glsl common.glsl
+att1_1.spv: att1.glsl place.glsl dims.glsl common.glsl
+att1_2.spv: att1.glsl place.glsl dims.glsl common.glsl
+att1_3.spv: att1.glsl place.glsl dims.glsl common.glsl
+att_t.spv: att_t.glsl dims.glsl common.glsl
+att_uni.spv: att_uni.glsl common.glsl
+conv.spv: conv.glsl dims.glsl common.glsl
+copy.spv: copy.glsl common.glsl
+df_att.spv: df_att.glsl common.glsl
+df_conv.spv: df_conv.glsl dims.glsl common.glsl
+df_heads.spv: df_heads.glsl common.glsl
+embed.spv: embed.glsl dims.glsl common.glsl
+ex_dn.spv: ex_gemm.glsl expert.glsl dims.glsl common.glsl
+ex_dnt.spv: ex_gemm.glsl trellis.glsl expert.glsl dims.glsl common.glsl
+ex_fetch.spv: ex_fetch.glsl expert.glsl dims.glsl common.glsl
+ex_gather.spv: ex_gather.glsl dims.glsl common.glsl
+ex_gu.spv: ex_gemm.glsl expert.glsl dims.glsl common.glsl
+ex_gut.spv: ex_gemm.glsl trellis.glsl expert.glsl dims.glsl common.glsl
+ex_lists.spv: ex_lists.glsl expert.glsl dims.glsl common.glsl
+ex_sum.spv: ex_sum.glsl expert.glsl dims.glsl common.glsl
+fuse_add.spv: fuse_add.glsl dims.glsl common.glsl
+fuse_norm.spv: fuse_norm.glsl dims.glsl common.glsl
+gemm.spv: gemm.glsl common.glsl
+gemm_rt.spv: gemm.glsl common.glsl
+gemm_w.spv: gemm.glsl common.glsl
+gemm_ws.spv: gemm.glsl common.glsl
+gemm_x.spv: gemm.glsl common.glsl
+gemm_xf.spv: gemm.glsl common.glsl
+gemm_xs.spv: gemm.glsl common.glsl
+gemv.spv: gemv.glsl common.glsl
+gemv_rt.spv: gemv.glsl common.glsl
+gemv_t.spv: gemv_t.glsl dense_t.glsl trellis.glsl common.glsl
+gemv_t_xf.spv: gemv_t.glsl dense_t.glsl trellis.glsl common.glsl
+gemv_xf.spv: gemv.glsl common.glsl
+heads.spv: heads.glsl rope.glsl dims.glsl common.glsl
+hist.spv: hist.glsl dims.glsl common.glsl
+idx.spv: idx.glsl common.glsl
+inject.spv: inject.glsl dims.glsl common.glsl
+ix_k.spv: ix.glsl rope.glsl common.glsl
+ix_old.spv: ix_old.glsl common.glsl
+ix_q.spv: ix.glsl rope.glsl common.glsl
+kv_copy.spv: kv_copy.glsl common.glsl
+kv_plan.spv: kv_plan.glsl place.glsl common.glsl
+mix.spv: mix.glsl dims.glsl common.glsl
+mix1.spv: mix1.glsl dims.glsl common.glsl
+mix1_l.spv: mix1.glsl dims.glsl common.glsl
+mix1_mid.spv: mix1.glsl dims.glsl common.glsl
+mix1_mid_l.spv: mix1.glsl dims.glsl common.glsl
+mix1_mid_t.spv: mix1.glsl dense_t.glsl trellis.glsl dims.glsl common.glsl
+mix1_t.spv: mix1.glsl dense_t.glsl trellis.glsl dims.glsl common.glsl
+mix_w.spv: mix.glsl dims.glsl common.glsl
+norm.spv: norm.glsl dims.glsl common.glsl
+one_dn.spv: one_dn.glsl expert.glsl dims.glsl common.glsl
+one_dnt.spv: one_dnt.glsl trellis.glsl expert.glsl dims.glsl common.glsl
+one_gu.spv: one_gu.glsl expert.glsl dims.glsl common.glsl
+one_gut.spv: one_gut.glsl trellis.glsl expert.glsl dims.glsl common.glsl
+pl_add.spv: pl_add.glsl dims.glsl common.glsl
+pl_att.spv: pl_att.glsl pages.glsl dims.glsl common.glsl
+pl_att1_0.spv: pl_att1.glsl pages.glsl dims.glsl common.glsl
+pl_att1_1.spv: pl_att1.glsl pages.glsl dims.glsl common.glsl
+pl_emb.spv: pl_add.glsl dims.glsl common.glsl
+pl_gemm.spv: pl_gemm.glsl trellis.glsl common.glsl
+pl_gemv.spv: pl_gemv.glsl trellis.glsl common.glsl
+pl_glu.spv: pl_glu.glsl common.glsl
+pl_heads.spv: pl_heads.glsl pages.glsl rope.glsl dims.glsl common.glsl
+pl_norm.spv: pl_norm.glsl dims.glsl common.glsl
+pl_page.spv: pl_page.glsl pages.glsl common.glsl
+pl_quant.spv: pl_quant.glsl common.glsl
+pl_small.spv: pl_small.glsl common.glsl
+ple.spv: ple.glsl dims.glsl common.glsl
+ple_conv.spv: ple_conv.glsl dims.glsl common.glsl
+rate.spv: rate.glsl dims.glsl common.glsl
+recur.spv: recur.glsl dims.glsl common.glsl
+route.spv: route.glsl dims.glsl common.glsl
+route_k.spv: route.glsl expert.glsl dims.glsl common.glsl
+topk.spv: topk.glsl common.glsl
+unpack.spv: unpack.glsl dense_t.glsl trellis.glsl common.glsl
+vis_att.spv: vis_att.glsl common.glsl
+vis_mul.spv: vis_mul.glsl common.glsl
+vis_norm.spv: vis_norm.glsl common.glsl
+vis_normw.spv: vis_norm.glsl common.glsl
+vis_rope.spv: vis_rope.glsl common.glsl
+f104da4ca2a71aeeb928712edaa4576a5e077f4e1aafdeddc20ca215e636a3ba  act.glsl
+277b90c01676a0c90d7b29728c283e6b63c4571d35e0b1111063920c64a9f4f3  act.spv
+1c9733911172dc90fe565e6a84785e6ddc1c1c3ec04937ac46d5a53d95f7edcd  act_n.spv
+4dee52a1bb438ee88b1e9bff91608db27f24a5e11be6512cd8e671f3ab13016a  att1.glsl
+b01b386dde5537f1020f432a3f58bfc8f0f85d8df249b2e375d909746f636a88  att1_0.spv
+0294fb12f94a0606f14420bc3b08cb92bca4f5818c7ae5dac3d350fa56202125  att1_1.spv
+84613929bce1338c5c30840a74b48c082b50ee658f3ea4e285cee788487cac58  att1_2.spv
+c4013446b1de95b4e91fbe435cffd511e1a78aa16c19d44d1199309d45ce0ed8  att1_3.spv
+674a6b4e7f10eb7684e0fe58e2419637eba0354e0c13a5a83ff92707d0f9a347  att_t.glsl
+7239a3ac15d7bedc486f2f84fae8b81606145c10fa62fa536594899653fdc381  att_t.spv
+6d700c3cf228decabce7a6077e40bdb63d55793d5b97d02361a066520893254e  att_uni.glsl
+3fe7f2834397280547e185a188a376c374cd6ae2a45b6d861345f24683633d1d  att_uni.spv
+888f97456376a2e250c2992c720162d3a31c87902122968c7a7ee680dea6eda9  build.sh
+ae988dd55bbbdb05932a0850b9f12c5265ca10d4e86ab2e06c6f5c9f732043ad  common.glsl
+653af83dbf91c3c25a82bb659669877f4608cde49987d4db7b49ce3a898a3dd9  conv.glsl
+4c6a8886830d760128442b21304a73bedc3d21d9c0f42b3b2a408682c69d3b7e  conv.spv
+d0c76dac5bfec4fcc2b184db7a73853d6ed3993d555968a8f6d458c82c57896e  copy.glsl
+2f2a302195417f0d71f8d4b7535255fe78741d17fa0b172bfadb40be61c33c9c  copy.spv
+c3e980ef254728abaeda8da38032f152b82ff18bba30ab307e8014694723fba5  dense_t.glsl
+a7c3841eeabac09893f38ec74de526fbd96d9fea4353b147bcbb674573a37054  df_att.glsl
+7910e39a85bbc26a893830ef004757b6e7b15392f9acc7e60df6b0b4fba57e10  df_att.spv
+ed5876082a62761f71e282c8d5bfbc13385f34928fbc658bbca883c256687f57  df_conv.glsl
+e03766699badb3d3e18bd0849d27277f6f97caab63c5e24585c20876c9ccd5c0  df_conv.spv
+749ac565bd57fa956d8e4286176f0e17c4c4bf176e30e30e3e24f76a6895d8e3  df_heads.glsl
+761f34657ffca3fdfe0cf32a3383225d8d3d7267fcdaca8de6e0e9cbff8f6d49  df_heads.spv
+e4f985a8b99a2dcf769d4ed1b58f7c4b6588f0b8ccffe43527d6745f4f27801f  dims.glsl
+a9ebd94e7d67118c92d9a885bb97812f0236e2091e24202ff06c0fe0bfb6fae6  embed.glsl
+c9ab55214538e8f489a462f430ca752f9b77c547925d74fbd7e8dfc87525c37e  embed.spv
+d2fbb961fade7cb7ffb76b0b74e83973e59e97ed82625a0ccd2eff5bef89cec7  ex_dn.spv
+17bac25960da63f5c69a9d2aff067522e8f7a884ef350f37b031d47cad8fcd6f  ex_dnt.spv
+b2915f7d27e1c0e2e10fd8170e6b8e2984758c71480f43ae4f6efe956c7a089c  ex_fetch.glsl
+73c58e46e044c945d5c7a98cc4432067c36c5881b2afda6e8857a82e4f3ae700  ex_fetch.spv
+030f8e864847a264eb8638b889f94f42e6e16dec0f3cbdad2c171681dfe2284b  ex_gather.glsl
+7c17b3e2df12e46c97c9b8fb3a70513a955e967283ee02b823198fffa6a4f4c7  ex_gather.spv
+b61d34b3582f9d1a82f6ea5817de63585d56257d5e1b2b22c1038f4c948cdff6  ex_gemm.glsl
+d68be6ec72ed9e59cb2609cb0970ecda480a4609dd04917e776206d2c1863e20  ex_gu.spv
+88139ced09d180c7e78585dd238994dc39fb2d92eba08bc07bcbfaf44855d745  ex_gut.spv
+0b2932d92bffab7c382500c5628d858ecca7eb6a31c4a55f9c8a431795647ec3  ex_lists.glsl
+a46d16a0e0c3fe170e99944ffa6b1fe3f390257e513c562c18a5a10f01b630d6  ex_lists.spv
+71be029beffe725887a7ad9bf9531997379f93d3aa9e46450b6f86463c8f4db6  ex_sum.glsl
+38ae9976a12c55f1be652cf8d0c17d335def713402e33b09ea5c192579210e36  ex_sum.spv
+cf7c5bfec48cbd3054436fc8627d5512a3d08201fc5ddbc0cbe01a06819dd441  expert.glsl
+f0af23cc4d77e615a05ed91c6fd35441febce9240b6c7182a77e2fc92d3e5ee2  fuse_add.glsl
+1f970714c55000cfe34b83950fc7e5aea2a5dc926c71510f26f0be8a0282ebb9  fuse_add.spv
+4a9a773e26acc6dab13c03cc2d922aa03f515d2589fd68c6f909f9f9a7da52a5  fuse_norm.glsl
+19e0f3d5ba1b1844a6e884643ad7c95094082eb1da830aed6268f7003dd64701  fuse_norm.spv
+a152be75870270c4ed043c7453a34c6a24d7d47d949febf8dd6c3eed6aec9fda  gemm.glsl
+7408ee2c39a9cefbeb4fd288309ee35f8f9065f65ce16f457356a8e6bcae7b3a  gemm.spv
+298e255ff3b8233e652bcc655a885782a2861e65f99e3e17e82fbaece26b1199  gemm_rt.spv
+82a26a3158fa1f743395b175110764785375d93c262ca095e8fe041025b4922b  gemm_w.spv
+5b4ae0aad76945330fc35e6abb46f572f96f3767b68011808dcaf35d441c8c34  gemm_ws.spv
+b1844c38f173fb4c2806f8b2c166bf650f0ffbf8d32e54a56b5c0dddeb9f0457  gemm_x.spv
+135fdb3880b3abffacecbfc10b2ad87a0379a97cd41fa17994b761d8b3b2808b  gemm_xf.spv
+f1457121b8439c0b0395c47ebcf8183906e57993370dafe8ae067d2dd5ce1120  gemm_xs.spv
+b59b248c7f0af88401b8170c1aa1cfddc04fa16af3cbfc40eeb766c038aeeca0  gemv.glsl
+3190e374f82cd69f12f86af9c168013da13a3b964a0c9879812e4a292bfc5f33  gemv.spv
+73de082276e7f1a8ebb8779bc6eab52050563dd8eceb4c3a9608e5e79c0bb35a  gemv_rt.spv
+0a453d52b1a85bc13a0f82c15db5a0a040e96b5a99dda9150dd8c44a0f2594ef  gemv_t.glsl
+417b755097d7f427ba2629b7c947e557e9641deb4d74f4f35478d5a050246198  gemv_t.spv
+e72ee8258253011715289a6513ae73942e652febc6fa256d3030fd86146208b8  gemv_t_xf.spv
+03d774b357b9ac3c81f0736b204215d3964112c2aef527c06c6aec38aa3760fd  gemv_xf.spv
+3dc166af61d32a234e7d7325d8ea542e6d2a9cf43614cb64b0c6f51dba655445  heads.glsl
+3278a59fa0c97bef72edf85b58c1b4d039a8043bf0922ffa7b3dd27c07abd48b  heads.spv
+4e0d6772cb6dba62a26c4b38527877be626f5477b642fbfba425a02a961ae5f7  hist.glsl
+407a5d327f58e96e88a32465daad56efb1e78f13089781ae789fae1d64a1ca14  hist.spv
+77bc8427ec9c82654021e9117876fdfaa90c0dce5c721722e7c848f6332f042b  idx.glsl
+74930ae681a5265530bd17a294d6b58dea2d03e74773deb9a000c4b9f3ca08e9  idx.spv
+7cd42ca50d45fa00b1bffda644011ebd9be484c152666f75ecd1028aea853fa4  inject.glsl
+a72a8a1117ccdcb4733c3c9c64d98b3dcf0d6394a3575faeb1bc9cd77ce53d9d  inject.spv
+2d25eba59fdcd4b9350ea6c1425e2db54c6497f42f46f1425e3c577df8e8ba4a  ix.glsl
+05da778dbe8ce021ff435e53a7d46c8d6619e1e226b73e2e2e00a5736673b346  ix_k.spv
+f48d1a4b8f403774b5db63f702868cec13c85d127be715b42e72a2f0da808141  ix_old.glsl
+dbc3fce39c4290b1421c6ba0c18cacd2c1699370ba87ced19b670d8aa024c470  ix_old.spv
+64f7c6b1041436b5730efc5d7c4a326a081480658e21c64bd4289401cb913f8f  ix_q.spv
+e8f851583a9968699de6fbd864ebe94aa915b6309045e5962bda94cc24aac216  kv_copy.glsl
+ec5c284b2327af05f786de837cb0eecae2aeb92852f7080f42039fa58e7e9c6b  kv_copy.spv
+fc24259bea8298425d0a2559445a98a82972dff7a52acc1f0848221587198ba7  kv_plan.glsl
+89bfba9b57716ef2cbbb37efd45f5a6756391c89e0d72e1edc9f6ee7f06a69b4  kv_plan.spv
+ce6507661373f585263b026fb3960bd2a465d6bc4639e0ddedfef93d438d9f17  mix.glsl
+d31bfd6dd1b4f8dc3cd91c72a574a8f23d14ac6354e70e1429e668e71e9165a5  mix.spv
+2c6ffdb2d08c0f7252cd8b9a0024799c2ef549d849ce04e12efa882d63cbfa0d  mix1.glsl
+784a931bca862196dfdef5f142c0fba2b824aab7b5d4e66a5d6c69ba1c38a0ad  mix1.spv
+1f1a4a39d246f571903de9363dc65e13cb1cea9aeb918f737238577329fc4ed0  mix1_l.spv
+a6091c4f26e8f02b0c1c8527e7f738ae794d51baf8267cb79526af4742d5d538  mix1_mid.spv
+4c24623f72df57c1b833c2b802673b6ffd2171490c0273cb7be9853a2f793553  mix1_mid_l.spv
+a225ad70e1f48c5e383cb6edc6528d3aa004414de80ba507ad0ddde2b97cc81b  mix1_mid_t.spv
+87d57d932b7c7707ae7df5033bec14fa048367f73ce6b280d41a4cef3ec3430b  mix1_t.spv
+66c949503b02d5bfb702b6b20eca19e8cb2422bb87eb2b5d45886543b9215756  mix_w.spv
+e6bf524cfb4e54432fa7f0d0fba05ed015c1b9ae8cc490d1f9e3d4b84e8fac02  norm.glsl
+4576ba8c3a9fd65b79846ffb2ab168f075269b1a4369ed9e094d853520d52c39  norm.spv
+c6d491c3a283a1e9794fa95369c45c37848f1cd8cbafa238877e0912647af3a3  one_dn.glsl
+01846c5abee3be5ab0c21bcc42fa85dd205e2d02b1f93705d204973b13c7fc87  one_dn.spv
+8c4d7b63820ac377417fb872be05a6089409cd08998e57e331945e9263f4109c  one_dnt.glsl
+ab0ee37038bd1adb4e60b32027a80a697304364bc6fd8f44fd633420bccd8196  one_dnt.spv
+b98690a0385450db4a7368144c87634965a87e283fc0f0e2e99c6d5aa964c9d8  one_gu.glsl
+632eab6434fdae2477ac58bb73e70d5cbd2c5af4cb32d4a378ab8dcc36babf74  one_gu.spv
+b4f7cba6c2ff3466ee07e9b7ded66fa3253bb84f1ccbe207a7c4f8e37c3b33c5  one_gut.glsl
+71e71d43183bd4dcdf543d541e01fe78357bd86c9a299009059b036cb0d41ca3  one_gut.spv
+51d37387000669975238245fb33564b1f4a22fa79ef2d250569aa81252f83a92  pages.glsl
+3d609b7fc87d61a759e956df8db9e8d2769cc77604ad3f2e1273fa21a56cd506  pl_add.glsl
+3592cd69128ccc538a4caefceb3c2761a14d4f8265cebece2b811a1a4e236350  pl_add.spv
+e2b15d463a8f7602004b8bd63c717934b4585aee4bc88069eb6913529bff8997  pl_att.glsl
+4af7ec321a38332f928fceb7e3933429f5650a984daf6394378746e72e57546f  pl_att.spv
+244402127a98060b65afc9d5d7759f1dd243888c7217233576166788825e3167  pl_att1.glsl
+59095e87c537c2bd8f7dd82e5072854c354670bc9b92ffbbe1833c5b8dbb50c4  pl_att1_0.spv
+b22d14d3b06a72be2ced576b7aa00afdc569ff425838df9210bf637e2f18ad06  pl_att1_1.spv
+e47d44fdbb5e4abfacbabac2082823b087bcd71c4ef268060521bf596ea6109f  pl_emb.spv
+19567ced37f1b0ab9f364ad294d7f16be62afa08ef49d95704d6870244191e17  pl_gemm.glsl
+7b2b7e26cae8b57b22cacc6f79fe66e8009f127aa1c43eb5a387adde67b5544c  pl_gemm.spv
+fd49e0b45ef9651d446cde62545bafa9fe801a8e2ca16f0d9bdbae058f735485  pl_gemv.glsl
+503907d9db1088b19a2267974ab0fa33b8236bb897fc2a0fd5e392acd7c8e6b0  pl_gemv.spv
+cc4ecb350e24ac1beddf7b7911163fb1e332e0880e38fce4cc32524cd1779a8f  pl_glu.glsl
+af080ce406585884debcf5c5e4d77d7f380fe738b9db14f1d83082f38015be2e  pl_glu.spv
+c8998e34474878f0091b503457ad309d287827ba138c5b90a839895160f21a81  pl_heads.glsl
+eadec8d0a3939a52cb492590593581ff3838cf3e53da8cebb3e0358f0b2d87df  pl_heads.spv
+670b8988439a1226f21e1e98cbcc95577ce817bdcf3ecec91a7fab4e90d9ec79  pl_norm.glsl
+29ff6471ff56d50e63832933aac9a8cd98c17469fe3f9151e3e6baec9065f384  pl_norm.spv
+0c55171003f2a0cc18c011933e53217735aac715e2b44d660e4a4a5978335531  pl_page.glsl
+5a7851ba534a92483799cbf52ca61b487aa7dd7a7588005d9222ea7a4bc795eb  pl_page.spv
+05f66a96eb866b8f9815457796a7c4a27c9e01aaace9316ec18c3a0ff275965e  pl_quant.glsl
+aa83e6dfd5ad820c2b1a219d32f028ae781d29c50f3e81fdbd12541eb9ca0ab6  pl_quant.spv
+39f37739063b55d2cf8af32b82a22f808f86f88fb10845fc069b06bf000725d3  pl_small.glsl
+3d51cd1f46d770a568bcdb3ede6154deb58469b4b8a138ecbe1e0a00223eed59  pl_small.spv
+e0f07b220fb59066d24a829ddf20b3398a2f5d949fc5e07fd7ca352a6abce52d  place.glsl
+aadbbf7981461c956751a9636caf995c5371c255deb717d504aece6d928db2f7  ple.glsl
+7091ab568375c0806736e31b6b4cf63eba20fe281db2382f2c777575afd007b7  ple.spv
+bca5950ddd4c554cd2c197a1a406dcb06623d0cd3fd30dcd7398611e16604798  ple_conv.glsl
+d90ee7efa31e8a7c28448c2620ccc7dcbb290175e03ead1873d89fe80a013f13  ple_conv.spv
+646b40820035ae8642497312c3e986c820f234db04eea8c36e5cffa074749aa5  rate.glsl
+3df7d3ad9927aac8f85771c1286b5fb15bd022c8e8a3ebca0b35629dda6b310a  rate.spv
+780f30c848f3d99eac8963fa4996d6b974a200d88212954f805e9e0aa9b684a6  recur.glsl
+104642fd841040bdc0860c98e6edd67cf0eb4feace449eddc8ac6581a72874fb  recur.spv
+5abcf6905c7d178daa1d79dc72ca1d62fc7ab7504106ed78dffddc606b730ab7  rope.glsl
+76745a8064f6bd3e31a251392120e71147ae6f5d56d54bd7fc4024119ba885bb  route.glsl
+ee7e065d34e380c02e4bed2db03ac611eaa7c78dcd5379e8606e9c3c450bb5a5  route.spv
+fa59fba86d6a2b834192c878af783cc0135ba1085217ff9608defd9e3270d2d1  route_k.spv
+99e098214e81fb402a8f814d1f399c6a831c3d85a7cd9fbb75922018f24c8e31  topk.glsl
+dafe8f3fa2922cd0092e4ffe0cc63cc66247511e17b0f40253d11da0bdb88639  topk.spv
+ef3ef83ba654e46f25c801b0c4d2fe911aa11a88025251a8ad0377b9ce487b6b  trellis.glsl
+1daa6762237c28403819c29816c89910c17e8ea48b73033f2b56732c3e8bff2f  unpack.glsl
+b55501f3f6d039cefc8fcccda238c854f3c153f66169c7c6a06b2fef0f42fc92  unpack.spv
+7e191d1dcafd2bb569911d3197ce813e3af94d004ef5bb30b59a843e7dc089ca  vis_att.glsl
+b0a9c82163dcd461105ca125452962b6807fb32d48a6bdd42e601ae21bb855c2  vis_att.spv
+969525fd4e9b98d7d640d6ddbc771e173bae3e8a7a96559c66ef65da467a0240  vis_mul.glsl
+e7ad67857d9707f05a352ceea74a02222aed02e502cbf35860f603c868d239f9  vis_mul.spv
+028fb6f2fe1e17c7e739d5052c042dc33bc32438d2ed3b9f273e9f1bae0585a0  vis_norm.glsl
+73569a37fe240e8811a75e0fe70cf41269e28c1ec47cf32976491134e3e36f62  vis_norm.spv
+d6fdbf077870557b7eb244a09486b3c9b0838171a4776e649df5a4c3d3f5aea0  vis_normw.spv
+8cde42900a1b76c1e1d70b9a5c88cc098b41a62832670b28924e8b6199e7d2ab  vis_rope.glsl
+5ffbeb8890d727794008c44551a60229c61c46982b7248a5f8ba001d372df44f  vis_rope.spv

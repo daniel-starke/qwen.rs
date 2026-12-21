@@ -13,8 +13,8 @@ env:
 jobs:
   test:
     name: Format, lint and test
-    # The binary targets Windows (x86_64-pc-windows-gnu): the NPU engine uses
-    # Win32 and Level Zero, and the tests run where they are built.
+    # The binary targets Windows (x86_64-pc-windows-gnu): it uses Win32, and
+    # the tests run where they are built.
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
@@ -26,13 +26,13 @@ jobs:
           toolchain: 1.99.1-x86_64-pc-windows-gnu
           components: rustfmt, clippy
       - run: cargo fmt --all --check
-      # Without Vulkan (CPU / NPU only) and with it (GPU offload).
+      # Without Vulkan (runs no model) and with it (the GPU engines).
       - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo clippy --workspace --all-targets --features cli/vulkan -- -D warnings
+      - run: cargo clippy --workspace --all-targets --features qcli/vulkan,chat/vulkan -- -D warnings
       # GPU and NPU tests skip themselves without the device; tests that need
       # model files are ignored by default.
       - run: cargo test --workspace --release
-      - run: cargo test --workspace --release --features cli/vulkan
+      - run: cargo test --workspace --release --features qcli/vulkan,chat/vulkan
 
   deploy:
     name: Deploy x64
@@ -44,17 +44,17 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.99.1-x86_64-pc-windows-gnu
-      # LTO, stripped; depends only on system DLLs (vulkan-1.dll and the NPU
-      # driver are loaded at run time).
-      - run: cargo build --profile deploy -p cli --features vulkan
+      # LTO, stripped; depends only on system DLLs (vulkan-1.dll is loaded at
+      # run time). The package holds no NPU parts.
+      - run: cargo build --profile deploy -p qcli --features vulkan
       - name: Package
         shell: pwsh
         run: |
           $out = "target/package/qwen.rs"
           New-Item -ItemType Directory -Force $out | Out-Null
-          Copy-Item target/deploy/cli.exe, README.md, CHANGELOG, LICENSE $out
+          Copy-Item target/deploy/qcli.exe, README.md, CHANGELOG, LICENSE, THIRD-PARTY-NOTICES.txt $out
           Copy-Item -Recurse docs, profiles $out
-          & "$out/cli.exe" --version
+          & "$out/qcli.exe" --version
       - uses: actions/upload-artifact@v7
         with:
           name: qwen.rs-x64

@@ -1,4 +1,4 @@
-//! Post recorded requests (`cli ... --serve --record-requests DIR`) to a
+//! Post recorded requests (`qcli ... --serve --record-requests DIR`) to a
 //! running server again, one after the other, without the original gaps:
 //!
 //! `cargo run --release -p server --example replay -- DIR [HOST:PORT] [--only N,M,..] [--rounds R] [--out OUT]`

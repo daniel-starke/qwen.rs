@@ -21,8 +21,8 @@
 
 use super::config::VaeCfg;
 use crate::ops::{self, Ptr};
-use npubuild::la::{gemm_nt_raw, Acc};
-use npubuild::st::Checkpoint;
+use cardbuild::la::{gemm_nt_raw, Acc};
+use cardbuild::st::Checkpoint;
 use std::path::Path;
 
 /// Tile size and minimum overlap in pixels (`tile_sample_min_*`).
@@ -38,13 +38,13 @@ pub struct Map {
 	pub d: Vec<f32>,
 }
 
-struct Conv {
-	cout: usize,
-	cin: usize,
-	k: usize,
+pub(crate) struct Conv {
+	pub(crate) cout: usize,
+	pub(crate) cin: usize,
+	pub(crate) k: usize,
 	/// `[k k][cout][cin]` (tap-major).
-	w: Vec<f32>,
-	b: Vec<f32>,
+	pub(crate) w: Vec<f32>,
+	pub(crate) b: Vec<f32>,
 }
 
 /// One decoder block's weights: (weight, bias) pairs and vectors.
@@ -347,13 +347,13 @@ impl Vae {
 		})
 	}
 
-	fn v(&self, name: &str) -> Result<Vec<f32>, String> {
+	pub(crate) fn v(&self, name: &str) -> Result<Vec<f32>, String> {
 		self.ck.f32(name)
 	}
 
 	/// A (causal 3-D or 2-D) conv's weights as a 2-D conv: the last
 	/// temporal slice (`[cout][cin][kt][k][k]` -> tap-major).
-	fn conv(&self, name: &str) -> Result<Conv, String> {
+	pub(crate) fn conv(&self, name: &str) -> Result<Conv, String> {
 		let sh = self.ck.shape(&format!("{name}.weight"))?.to_vec();
 		let (cout, cin, kt, k) = match sh[..] {
 			[o, i, t, a, b] if a == b => (o, i, t, a),
@@ -440,10 +440,26 @@ impl Vae {
 		w: usize,
 		mut tap: impl FnMut(&str, &Map),
 	) -> Result<(Vec<f32>, usize, usize), String> {
+		let mut first = true;
+		self.encode_moments_by(px, h, w, &mut |m| {
+			let mut noop = |_: &str, _: &Map| {};
+			let o = self.encode_tile(m, if first { &mut tap } else { &mut noop });
+			first = false;
+			o
+		})
+	}
+
+	/// [`Self::encode_moments`] with the encoder of a tile `tile`.
+	pub fn encode_moments_by(
+		&self,
+		px: &[f32],
+		h: usize,
+		w: usize,
+		tile: &mut dyn FnMut(&Map) -> Result<Map, String>,
+	) -> Result<(Vec<f32>, usize, usize), String> {
 		let r = self.cfg.ratio();
 		let (ys, th, hov) = split_tiles(h, TILE, TILE_OVERLAP, r);
 		let (xs, tw, wov) = split_tiles(w, TILE, TILE_OVERLAP, r);
-		let mut first = true;
 		let mut rows = Vec::new();
 		for &y0 in &ys {
 			let mut row = Vec::new();
@@ -462,10 +478,7 @@ impl Vae {
 						}
 					}
 				}
-				let mut noop = |_: &str, _: &Map| {};
-				let o = self.encode_tile(&m, if first { &mut tap } else { &mut noop })?;
-				first = false;
-				row.push(to_chw(&o));
+				row.push(to_chw(&tile(&m)?));
 			}
 			rows.push(row);
 		}

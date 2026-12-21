@@ -8,7 +8,7 @@ Level Zero (no NPUW) and times it.
 The residual before L becomes Parameter `x` [1, s, 5120] (f16), the residual
 after Lb Result `y`; the layers' past states stay Parameters and their
 present states Results (f16). Attention masks / position ids are Parameters
-of their static shapes. Cut logic as in crates/ov/scripts/npu_layer.py."""
+of their static shapes. Cut by node names."""
 import os
 import re, sys
 import openvino as ov

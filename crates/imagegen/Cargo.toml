@@ -1,6 +1,6 @@
 [package]
 name = "imagegen"
-description = "Image generation: Qwen-Image-2.1 (qimage) and MiniMax-H3-Image (h3) on shared text encoder, job and NPU parts."
+description = "Image generation on the discrete GPU: Qwen-Image-2.1 (qimage) and MiniMax-H3-Image (h3) on a shared text encoder, job and card layers."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -12,16 +12,16 @@ publish.workspace = true
 
 [dependencies]
 quant = { path = "../quant" }
-npubuild = { path = "../npubuild" }
-npu = { path = "../npu" }
+cardbuild = { path = "../cardbuild" }
 tokenizer = { path = "../tokenizer" }
 imgio = { path = "../imgio" }
 vision = { path = "../vision" }
 offload = { path = "../offload" }
+chat = { path = "../chat", optional = true }
 
 [features]
-# the iGPU's share of the transformer's attention (`npudit`)
-vulkan = ["offload/vulkan"]
+# the card backend (without it no image model runs)
+vulkan = ["offload/vulkan", "cardbuild/vulkan", "dep:chat", "chat/vulkan"]
 
 [lints]
 workspace = true

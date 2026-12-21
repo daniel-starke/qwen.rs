@@ -13,13 +13,13 @@
 //! logits it returns.
 //! The prefill's state is converted to the decode layout on the host:
 //! delta ssm `S x vmul` -> `S^T` (vmul 16 in layer 0, 256 elsewhere: the
-//! export's `QWEN_OV_DSCALE` convention the prefill graphs keep), the last
+//! state scale the prefill graphs keep), the last
 //! three conv rows -> columns 1..3 of the 4-column window, attention K rows
 //! -> ring slots, V rows -> columns of the transposed value window.
 //!
 //! A set may hold **cut** delta layers (`build_delta.py --cut pre|post`,
 //! `lean{L}a` / `lean{L}b`): the layer runs as two NPU jobs with its
-//! recurrence in between on another device ([`Scan`], the iGPU's in `cli`),
+//! recurrence in between on another device ([`Scan`], the iGPU's in `qcli`),
 //! which keeps the recurrent state (f32) between chunks. The host waits for
 //! the pre job, runs the scan on the pre job's output buffers, then submits
 //! the post job.
@@ -327,6 +327,7 @@ impl Config {
 				"scan" => c.scan = Some(v),
 				"mlpgpu" => c.mlpgpu = Some(v),
 				"vision" => c.vision = Some(v),
+				"arch" => return Err(format!("{path}: no engine for arch = {v} yet")),
 				k => return Err(format!("{path}: unknown key {k}")),
 			}
 		}

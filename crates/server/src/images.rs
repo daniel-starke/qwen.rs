@@ -6,7 +6,7 @@
 //! Images routes live here; MCP (`mcp.rs`) runs the same jobs.
 
 use crate::{jstr, respond_json, write_error, Json};
-use imagegen::{ImageModel, ImageSrc, Info, Kind, Options, WFmt};
+use imagegen::{ImageModel, ImageSrc, Info, Kind, Options};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,8 +20,7 @@ pub(crate) static DEVICES: RwLock<()> = RwLock::new(());
 /// What `--image-model` / `--image-out-dir` / `--image-idle` configure.
 #[derive(Clone, Debug)]
 pub struct ImageCfg {
-	/// The checkpoint directory (`Qwen-Image-2.1-Turbo` or `MiniMax-H3-Image`,
-	/// diffusers layout) or a Qwen-Image `image.npu`.
+	/// The model's `image.card` (Qwen-Image-2.1 or MiniMax-H3-Image).
 	pub dir: PathBuf,
 	/// The model `dir` holds ([`Kind::of`]).
 	pub kind: Kind,
@@ -30,80 +29,93 @@ pub struct ImageCfg {
 	pub out_dirs: Vec<PathBuf>,
 	/// Seconds without a job after which the model is dropped.
 	pub idle_secs: u64,
-	/// Weight format of the CPU backend.
-	pub fmt: WFmt,
 }
-
-static CFG: OnceLock<ImageCfg> = OnceLock::new();
 
 struct Slot {
 	m: Arc<ImageModel>,
 	last: Instant,
 }
 
-static MODEL: Mutex<Option<Slot>> = Mutex::new(None);
-
-/// What the chat engine frees before an image job ([`on_image_job`]).
+/// What the chat engine frees before an image job ([`Images::on_job`]).
 type MakeRoom = Box<dyn Fn() + Send + Sync>;
-static MAKE_ROOM: OnceLock<MakeRoom> = OnceLock::new();
 
-/// Set what runs before each image job, once no chat request runs (the
-/// server: the chat engine's `Engine::release_devices`).
-pub(crate) fn on_image_job(f: impl Fn() + Send + Sync + 'static) {
-	let _ = MAKE_ROOM.set(Box::new(f));
+/// Image generation of one server: its settings, the model while it is
+/// loaded, what runs before each job.
+pub struct Images {
+	cfg: ImageCfg,
+	model: Mutex<Option<Slot>>,
+	make_room: OnceLock<MakeRoom>,
 }
 
-/// Drop the loaded model now (and the allocator's cached blocks of it).
-fn unload(why: &str) {
-	let mut g = MODEL.lock().unwrap_or_else(|e| e.into_inner());
-	if g.take().is_some() {
-		drop(g);
-		let t = quant::alloc::trim();
-		eprintln!(
-			"image: model unloaded {why} ({:.1} GB of cached blocks released)",
-			t as f64 / 1e9
-		);
-	}
-}
-
-/// Enable the image routes (call once, before serving). Starts the idle
-/// unloader.
-pub fn configure(cfg: ImageCfg) {
-	let idle = Duration::from_secs(cfg.idle_secs.max(1));
-	if cfg.out_dirs.is_empty() {
-		eprintln!(
-			"image: no --image-out-dir: MCP clients without roots (Zed declares none) cannot save files (output_path), only get images inline"
-		);
-	}
-	if CFG.set(cfg).is_err() {
-		return;
-	}
-	std::thread::spawn(move || loop {
-		std::thread::sleep(idle.min(Duration::from_secs(15)));
-		let mut g = MODEL.lock().unwrap_or_else(|e| e.into_inner());
-		if let Some(s) = g.as_ref() {
-			if s.last.elapsed() >= idle && Arc::strong_count(&s.m) == 1 {
-				*g = None;
-				// the freed weights would otherwise sit in the allocator's cache
-				let t = quant::alloc::trim();
-				eprintln!(
-					"image: model unloaded after {} s idle ({:.1} GB of cached blocks released)",
-					idle.as_secs(),
-					t as f64 / 1e9
-				);
-			}
+impl Images {
+	/// Image generation with `cfg`, no model loaded (no idle unloader:
+	/// [`Images::start`]).
+	pub(crate) fn new(cfg: ImageCfg) -> Images {
+		Images {
+			cfg,
+			model: Mutex::new(None),
+			make_room: OnceLock::new(),
 		}
-	});
-}
+	}
 
-pub fn cfg() -> Option<&'static ImageCfg> {
-	CFG.get()
-}
+	/// [`Images::new`] and the thread that drops the model after
+	/// `cfg.idle_secs` without a job.
+	pub(crate) fn start(cfg: ImageCfg) -> Arc<Images> {
+		let idle = Duration::from_secs(cfg.idle_secs.max(1));
+		if cfg.out_dirs.is_empty() {
+			eprintln!(
+				"image: no --image-out-dir: MCP clients without roots (Zed declares none) cannot save files (output_path), only get images inline"
+			);
+		}
+		let g = Arc::new(Images::new(cfg));
+		let w = Arc::downgrade(&g);
+		std::thread::spawn(move || loop {
+			std::thread::sleep(idle.min(Duration::from_secs(15)));
+			let Some(g) = w.upgrade() else { return };
+			let mut m = g.model.lock().unwrap_or_else(|e| e.into_inner());
+			if let Some(s) = m.as_ref() {
+				if s.last.elapsed() >= idle && Arc::strong_count(&s.m) == 1 {
+					*m = None;
+					// the freed weights would otherwise sit in the allocator's cache
+					let t = quant::alloc::trim();
+					eprintln!(
+						"image: model unloaded after {} s idle ({:.1} GB of cached blocks released)",
+						idle.as_secs(),
+						t as f64 / 1e9
+					);
+				}
+			}
+		});
+		g
+	}
 
-/// What the configured model is ([`Kind::info`]); Qwen-Image's when image
-/// generation is not configured.
-pub fn info() -> Info {
-	cfg().map_or(Kind::QwenImage, |c| c.kind).info()
+	/// Set what runs before each job, once no chat request runs (the
+	/// server: the chat engine's `Engine::release_devices`).
+	pub(crate) fn on_job(&self, f: impl Fn() + Send + Sync + 'static) {
+		let _ = self.make_room.set(Box::new(f));
+	}
+
+	pub fn cfg(&self) -> &ImageCfg {
+		&self.cfg
+	}
+
+	/// What the configured model is ([`Kind::info`]).
+	pub fn info(&self) -> Info {
+		self.cfg.kind.info()
+	}
+
+	/// Drop the loaded model now (and the allocator's cached blocks of it).
+	fn unload(&self, why: &str) {
+		let mut g = self.model.lock().unwrap_or_else(|e| e.into_inner());
+		if g.take().is_some() {
+			drop(g);
+			let t = quant::alloc::trim();
+			eprintln!(
+				"image: model unloaded {why} ({:.1} GB of cached blocks released)",
+				t as f64 / 1e9
+			);
+		}
+	}
 }
 
 /// One image job.
@@ -149,29 +161,29 @@ fn random_seed() -> u64 {
 
 /// Sides for a requested aspect at the model's default area (multiples of
 /// 32).
-pub(crate) fn aspect_size(aspect: &str) -> Result<(usize, usize), String> {
+pub(crate) fn aspect_size(g: &Images, aspect: &str) -> Result<(usize, usize), String> {
 	let (a, b) = aspect
 		.split_once(':')
 		.and_then(|(a, b)| Some((a.trim().parse::<f64>().ok()?, b.trim().parse::<f64>().ok()?)))
 		.filter(|(a, b)| *a > 0.0 && *b > 0.0 && a / b <= 4.0 && b / a <= 4.0)
 		.ok_or_else(|| format!("aspect {aspect:?}: want W:H, e.g. 16:9 (at most 4:1)"))?;
-	Ok(imagegen::cond::dims(info().area as f64, a / b))
+	Ok(imagegen::cond::dims(g.info().area as f64, a / b))
 }
 
 /// Check explicit sides against the model's range ([`Info::check_size`]).
-pub(crate) fn check_size(w: usize, h: usize) -> Result<(usize, usize), String> {
-	info().check_size(w, h)
+pub(crate) fn check_size(g: &Images, w: usize, h: usize) -> Result<(usize, usize), String> {
+	g.info().check_size(w, h)
 }
 
 /// Run `job` on the loaded (or now loaded) model. `progress(stage, step,
 /// steps)` as `imagegen` reports it (`load ...` stages while loading).
 pub(crate) fn run(
+	g: &Images,
 	job: Job,
 	cancel: Arc<AtomicBool>,
 	progress: &mut dyn FnMut(&str, usize, usize),
 ) -> Result<Done, String> {
-	let cfg =
-		cfg().ok_or("image generation is not enabled (start the server with --image-model DIR)")?;
+	let cfg = g.cfg();
 	let t0 = Instant::now();
 	let waited = Instant::now();
 	let _devices = DEVICES.write().unwrap_or_else(|e| e.into_inner());
@@ -186,25 +198,25 @@ pub(crate) fn run(
 	}
 	// the chat engine's NPU graphs share the driver's memory with this
 	// model's, and a job does not fit beside Flash-Next's (0x70000002)
-	if let Some(f) = MAKE_ROOM.get() {
+	if let Some(f) = g.make_room.get() {
 		f();
 	}
 	// `--progress`: a stderr line per stage and step next to the caller's reports
-	let bar = model::progress::Stages::start("image");
+	let bar = quant::progress::Stages::start("image");
 	let progress = &mut |stage: &str, i: usize, n: usize| {
 		bar.update(stage, imagegen::steps_done(stage, i), n);
 		progress(stage, i, n)
 	};
 	let (m, load_secs) = {
-		let mut g = MODEL.lock().unwrap_or_else(|e| e.into_inner());
-		match g.as_ref() {
+		let mut slot = g.model.lock().unwrap_or_else(|e| e.into_inner());
+		match slot.as_ref() {
 			Some(s) => (s.m.clone(), None),
 			None => {
-				eprintln!("image: loading {} ({:?})", cfg.dir.display(), cfg.fmt);
-				let m = Arc::new(ImageModel::load(&cfg.dir, cfg.fmt, &mut *progress)?);
+				eprintln!("image: loading {}", cfg.dir.display());
+				let m = Arc::new(ImageModel::load(&cfg.dir, &mut *progress)?);
 				let (te, dit) = m.resident_bytes();
 				// (the bar may stand on the line: erased first)
-				model::progress::line(&format!(
+				quant::progress::line(&format!(
 					"image: {} loaded in {:.1} s, transformer on {} (text encoder {:.2} GB, transformer {:.2} GB)",
 					m.info().name,
 					m.load_secs(),
@@ -212,7 +224,7 @@ pub(crate) fn run(
 					te as f64 / 1e9,
 					dit as f64 / 1e9
 				));
-				*g = Some(Slot {
+				*slot = Some(Slot {
 					m: m.clone(),
 					last: Instant::now(),
 				});
@@ -234,19 +246,17 @@ pub(crate) fn run(
 	let r = m.generate(&o, &mut *progress);
 	// (the summary below replaces the bar)
 	drop(bar);
-	if let Some(s) = MODEL.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+	if let Some(s) = g.model.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
 		s.last = Instant::now();
 	}
-	// (before the devices lock is released: a chat request may follow)
-	m.release_devices();
 	drop(m);
 	let out = match r {
 		Ok(o) => o,
 		Err(e) => {
-			// a device error leaves the model's graphs holding what the next
-			// chat request or job may need; loaded again by the next job
+			// after a device error the model's state is unknown: loaded again
+			// by the next job
 			if e != "canceled" {
-				unload("after a failed job");
+				g.unload("after a failed job");
 			}
 			return Err(e);
 		}
@@ -366,7 +376,7 @@ pub(crate) fn steps_of(n: i64) -> Result<usize, String> {
 // ---------------------------------------------------------------------------
 
 /// The fields both OpenAI routes share; `n` images.
-fn openai_job(get: &dyn Fn(&str) -> Option<String>) -> Result<(Job, usize), String> {
+fn openai_job(g: &Images, get: &dyn Fn(&str) -> Option<String>) -> Result<(Job, usize), String> {
 	let prompt = get("prompt")
 		.filter(|p| !p.trim().is_empty())
 		.ok_or("prompt is required")?;
@@ -382,7 +392,7 @@ fn openai_job(get: &dyn Fn(&str) -> Option<String>) -> Result<(Job, usize), Stri
 		Some(s) => {
 			let p: Vec<usize> = s.split(['x', 'X']).filter_map(|v| v.parse().ok()).collect();
 			match p[..] {
-				[w, h] => check_size(w, h)?,
+				[w, h] => check_size(g, w, h)?,
 				_ => return Err(format!("size {s:?}: want WxH or auto")),
 			}
 		}
@@ -425,14 +435,14 @@ fn openai_job(get: &dyn Fn(&str) -> Option<String>) -> Result<(Job, usize), Stri
 fn json_field(req: &Json, k: &str) -> Option<String> {
 	match req.get(k)? {
 		Json::Str(s) => Some(s.clone()),
-		Json::Num(n) => Some(format!("{}", *n as i64)),
+		Json::Num(n) | Json::Lit(n, _) => Some(format!("{}", *n as i64)),
 		Json::Bool(b) => Some(b.to_string()),
 		_ => None,
 	}
 }
 
 /// Run `n` jobs (seeds `seed, seed + 1, ...`) and answer with their PNGs.
-fn openai_run(w: &mut dyn Write, job: Job, n: usize) -> std::io::Result<()> {
+fn openai_run(w: &mut dyn Write, g: &Images, job: Job, n: usize) -> std::io::Result<()> {
 	let seed = job.seed.unwrap_or_else(random_seed);
 	let mut data = Vec::new();
 	for i in 0..n {
@@ -442,7 +452,7 @@ fn openai_run(w: &mut dyn Write, job: Job, n: usize) -> std::io::Result<()> {
 			seed: Some(seed + i as u64),
 			..job
 		};
-		match run(j, Arc::new(AtomicBool::new(false)), &mut |_, _, _| {}) {
+		match run(g, j, Arc::new(AtomicBool::new(false)), &mut |_, _, _| {}) {
 			Ok(d) => data.push(format!(
 				"{{\"b64_json\":{},\"seed\":{}}}",
 				jstr(&base64_encode(&d.png)),
@@ -471,16 +481,17 @@ fn write_error_500(w: &mut dyn Write, msg: &str) -> std::io::Result<()> {
 }
 
 /// `POST /v1/images/generations`.
-pub(crate) fn handle_generations(w: &mut dyn Write, body: &[u8]) -> std::io::Result<()> {
-	if cfg().is_none() {
-		return write_error(w, 404, "image generation is not enabled (--image-model)");
-	}
+pub(crate) fn handle_generations(
+	w: &mut dyn Write,
+	g: &Images,
+	body: &[u8],
+) -> std::io::Result<()> {
 	let req = match Json::parse(body) {
 		Ok(r) => r,
 		Err(e) => return write_error(w, 400, &format!("invalid JSON: {e}")),
 	};
-	match openai_job(&|k| json_field(&req, k)) {
-		Ok((job, n)) => openai_run(w, job, n),
+	match openai_job(g, &|k| json_field(&req, k)) {
+		Ok((job, n)) => openai_run(w, g, job, n),
 		Err(e) => write_error(w, 400, &e),
 	}
 }
@@ -489,26 +500,24 @@ pub(crate) fn handle_generations(w: &mut dyn Write, body: &[u8]) -> std::io::Res
 /// fields), or JSON with `images` as `data:` URLs (strings or `{image_url}`).
 pub(crate) fn handle_edits(
 	w: &mut dyn Write,
+	g: &Images,
 	content_type: &str,
 	body: &[u8],
 ) -> std::io::Result<()> {
-	if cfg().is_none() {
-		return write_error(w, 404, "image generation is not enabled (--image-model)");
-	}
 	let r = if content_type.starts_with("multipart/form-data") {
-		edits_multipart(content_type, body)
+		edits_multipart(g, content_type, body)
 	} else {
-		edits_json(body)
+		edits_json(g, body)
 	};
 	match r {
-		Ok((job, n)) => openai_run(w, job, n),
+		Ok((job, n)) => openai_run(w, g, job, n),
 		Err(e) => write_error(w, 400, &e),
 	}
 }
 
-fn edits_json(body: &[u8]) -> Result<(Job, usize), String> {
+fn edits_json(g: &Images, body: &[u8]) -> Result<(Job, usize), String> {
 	let req = Json::parse(body).map_err(|e| format!("invalid JSON: {e}"))?;
-	let (mut job, n) = openai_job(&|k| json_field(&req, k))?;
+	let (mut job, n) = openai_job(g, &|k| json_field(&req, k))?;
 	let list: Vec<&Json> = match (req.get("images"), req.get("image")) {
 		(Some(Json::Arr(a)), _) => a.iter().collect(),
 		(_, Some(Json::Arr(a))) => a.iter().collect(),
@@ -528,8 +537,9 @@ fn edits_json(body: &[u8]) -> Result<(Job, usize), String> {
 		}
 		job.images.push(image_arg(s)?);
 	}
-	if job.images.is_empty() || job.images.len() > info().max_images {
-		return Err(format!("an edit takes 1..{} images", info().max_images));
+	let max = g.info().max_images;
+	if job.images.is_empty() || job.images.len() > max {
+		return Err(format!("an edit takes 1..{max} images"));
 	}
 	Ok((job, n))
 }
@@ -584,7 +594,7 @@ pub(crate) fn multipart(
 	Ok(out)
 }
 
-fn edits_multipart(content_type: &str, body: &[u8]) -> Result<(Job, usize), String> {
+fn edits_multipart(g: &Images, content_type: &str, body: &[u8]) -> Result<(Job, usize), String> {
 	let parts = multipart(content_type, body)?;
 	let field = |k: &str| {
 		parts
@@ -592,14 +602,15 @@ fn edits_multipart(content_type: &str, body: &[u8]) -> Result<(Job, usize), Stri
 			.find(|(n, f, _)| n == k && !f)
 			.map(|(_, _, v)| String::from_utf8_lossy(v).trim().to_string())
 	};
-	let (mut job, n) = openai_job(&field)?;
+	let (mut job, n) = openai_job(g, &field)?;
 	for (name, file, v) in &parts {
 		if (name == "image" || name == "image[]") && (*file || !v.is_empty()) {
 			job.images.push(image_bytes(v)?);
 		}
 	}
-	if job.images.is_empty() || job.images.len() > info().max_images {
-		return Err(format!("an edit takes 1..{} images", info().max_images));
+	let max = g.info().max_images;
+	if job.images.is_empty() || job.images.len() > max {
+		return Err(format!("an edit takes 1..{max} images"));
 	}
 	Ok((job, n))
 }
@@ -645,12 +656,13 @@ pub(crate) fn inside(p: &Path, dir: &Path) -> bool {
 /// directory) if it lies inside one of `allowed`; with no `want`, a new
 /// name in the first `--image-out-dir`. `None`: no file.
 pub(crate) fn out_path(
+	g: &Images,
 	want: Option<&str>,
 	allowed: &[PathBuf],
 	seed: u64,
 ) -> Result<Option<PathBuf>, String> {
 	let Some(w) = want.filter(|w| !w.is_empty()) else {
-		let Some(d) = cfg().and_then(|c| c.out_dirs.first()) else {
+		let Some(d) = g.cfg.out_dirs.first() else {
 			return Ok(None);
 		};
 		let t = std::time::SystemTime::now()
@@ -690,6 +702,17 @@ pub(crate) fn out_path(
 	Ok(Some(p))
 }
 
+/// Qwen-Image's settings without a model or output directories (tests).
+#[cfg(test)]
+pub(crate) fn qwen_image_test() -> ImageCfg {
+	ImageCfg {
+		dir: PathBuf::new(),
+		kind: Kind::QwenImage,
+		out_dirs: Vec::new(),
+		idle_secs: 60,
+	}
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -706,12 +729,13 @@ mod tests {
 
 	#[test]
 	fn sizes() {
-		assert_eq!(aspect_size("1:1").unwrap(), (1024, 1024));
-		let (w, h) = aspect_size("16:9").unwrap();
+		let g = Images::new(qwen_image_test());
+		assert_eq!(aspect_size(&g, "1:1").unwrap(), (1024, 1024));
+		let (w, h) = aspect_size(&g, "16:9").unwrap();
 		assert!(w % 32 == 0 && h % 32 == 0 && w > h);
-		assert!(aspect_size("9:0").is_err());
-		assert!(check_size(1000, 1024).is_err());
-		assert!(check_size(1024, 768).is_ok());
+		assert!(aspect_size(&g, "9:0").is_err());
+		assert!(check_size(&g, 1000, 1024).is_err());
+		assert!(check_size(&g, 1024, 768).is_ok());
 	}
 
 	#[test]
@@ -722,16 +746,17 @@ mod tests {
 			PathBuf::from("/proj")
 		};
 		let roots = vec![root.clone()];
-		let p = out_path(Some("img/a.png"), &roots, 1).unwrap().unwrap();
+		let g = Images::new(qwen_image_test());
+		let p = out_path(&g, Some("img/a.png"), &roots, 1).unwrap().unwrap();
 		assert!(inside(&p, &root));
-		assert!(out_path(Some("../x.png"), &roots, 1).is_err());
+		assert!(out_path(&g, Some("../x.png"), &roots, 1).is_err());
 		let other = if cfg!(windows) {
 			"C:\\projx\\a.png"
 		} else {
 			"/projx/a.png"
 		};
-		assert!(out_path(Some(other), &roots, 1).is_err());
-		let q = out_path(Some("b"), &roots, 1).unwrap().unwrap();
+		assert!(out_path(&g, Some(other), &roots, 1).is_err());
+		let q = out_path(&g, Some("b"), &roots, 1).unwrap().unwrap();
 		assert_eq!(q.extension().unwrap(), "png");
 	}
 

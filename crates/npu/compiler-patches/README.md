@@ -5,6 +5,9 @@ with our own build of that compiler (`vpux-opt` / `vpux-translate`, driven
 by `crates/npu/scripts/vpuxc.ps1`) instead of the compiler that ships inside
 the NPU driver. `../NPU.md` describes how the hardware and the compiler behave.
 
+`qcli` runs no NPU engine and the release holds no NPU parts: the engines
+stay in `crates/npu`, and these patches are what reconnecting them needs.
+
 **License.** `npu_compiler` is licensed under the Apache License 2.0. These
 patches are modifications of its source and are provided under the same
 license (Apache-2.0), not under this repository's MIT license. Each file
@@ -299,7 +302,7 @@ such file, blobs are unchanged.
 **Use.** This is how our own kernels get into a blob. Build one with our
 kernel compiler (`shave build KERNEL.sk OUT.elf`, `../SHAVE-DSL.md`), name
 it after a kernel the graph does not otherwise use, and give the graph that
-op as a carrier. `build_delta.py --shinv BS` puts `crates/npu/shave/trinv.c`
+op as a carrier. `build_delta.py --shinv BS` puts `crates/npu/shave/trinv.sk`
 (built with `-DBS=BS`) on a `LogSoftmax` over the flattened `[C*C]` axis.
 The kernel ABI our compiler emits has the entry `controlled_act(u32 params)`,
 packed 0x24-byte `MemRefData` records (data +0, numDims +8, dims +0xc,

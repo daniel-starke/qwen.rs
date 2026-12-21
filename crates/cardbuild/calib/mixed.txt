@@ -1,0 +1,1485 @@
+# Vision
+
+The model reads images through the Qwen3-VL vision tower, which has 27 transformer
+blocks over square patches (the mmproj's `clip.vision.patch_size`), 2-D
+RoPE, an interpolated learned position embedding, and a merger that turns
+each 2x2 group of patches into one token of the text model.
+
+The path is opt-in. On a GGUF nothing loads the tower unless `--mmproj` is
+given. On the NPU engine the tower is a graph set named in the `.npu` file
+(`vision = sets/vis`). The per-patch work runs on the NPU and the attention
+on the iGPU or the CPU cores, and `--image`, `/image` and image blocks work
+without `--mmproj`. Qwen3.8-Flash-Next has the same tower with a
+2560-wide merger output, and `--npu-build` makes its set the same way. Its
+n-gram embedding hashes the `<|image_pad|>` id at image positions, as the
+reference implementation does.
+
+```bash
+# one answer about an image
+cli MODEL.gguf --generate "Describe this image." \
+    --mmproj mmproj-Qwen3.8-27B-BF16.gguf --image pic.png \
+    --image-max-tokens 256 --max-new 60 --temp 0
+
+# chat, /image FILE attaches one mid-conversation
+cli MODEL.gguf --interactive --mmproj mmproj-Qwen3.8-27B-BF16.gguf
+
+# the tower alone, without the text model; writes the pixels it saw
+cli mmproj-Qwen3.8-27B-BF16.gguf --image-probe --image pic.jpg --image-dump seen.ppm
+```
+
+Over HTTP, images are content blocks (see [server.md](server.md)).
+
+## Cost
+
+`--image-max-tokens N` (default 1024) caps each image in *merged* tokens and
+is the cost knob. An image of N tokens is 4N patches through the tower, whose
+attention is O(patches²) and whose matmuls are O(patches), followed by N
+tokens of text-model prefill. `QWEN_VISION_TIMING=1` prints the tower's
+per-phase split. Which phase dominates depends on image size.
+
+## Preprocessing
+
+The image is resized so both sides are whole merge blocks (patch size x
+merge size, which is one merged token) within the token cap, using the same
+Pillow-compatible bicubic filter as the Hugging Face processor
+(`crates/imgio/src/resize.rs`). llama.cpp resizes bilinearly, so pixel-exact agreement with llama.cpp is not expected.
+
+The accepted formats are non-interlaced PNG (any color type and bit depth),
+baseline JPEG (progressive JPEG is refused with an error), BMP, Netpbm.
+mmproj files that use deepstack layers are refused rather than run without
+them.
+
+## Four invariants with no visible failure mode
+
+If one of these is wrong, the model gives confident nonsense instead of an
+error. Each is pinned by tests and called out in the source.
+
+1. **Patch order is merge-block major**, not raster. It goes by block row, block
+   column, then the 2x2 inside the block. The projector's reshape, the 2-D
+   RoPE ids and the position embedding all assume this order
+   (`vision::preprocess`).
+2. **The patch embedding is a Conv3d with temporal patch size 2.** A still
+   image is fed as the same frame twice, so the two temporal slices
+   (`v.patch_embd.weight` and `.weight.1`) collapse to one 2-D kernel equal
+   to their **sum**. The loader folds them at load time.
+3. **The learned position embedding is interpolated with
+   `linspace(0, 47, n)`**, endpoints included. A center-aligned resample
+   would be off by half a cell at the edges.
+4. **MRoPE positions are not sequence positions.** An image's tokens share
+   one `t`, while `h` and `w` sweep the merged grid. The text after the image
+   resumes one past the largest coordinate the image used. A 1024-token
+   image therefore advances the sequence position by 1024 but the MRoPE
+   position only by `max(grid_h, grid_w)`. The run state carries both
+   positions (`pos` and `mpos`), and mixing them up is the trap.
+
+## Prompt assembly
+
+An image becomes `<|vision_start|>`, one `<|image_pad|>` per merged token,
+and `<|vision_end|>` in the rendered prompt. The tower's output rows replace
+the placeholders' embeddings. A literal `<|image_pad|>` elsewhere in the text,
+such as in a quoted file, is encoded as ordinary characters, so it cannot be
+mistaken for an image. Each image is encoded once per conversation because the
+prefix cache keys it by a hash of its pixels.
+
+## Checking against llama.cpp
+
+LM Studio's prebuilt `llama-server` (with `mtmd`) runs the same GGUF and
+mmproj. It is a reference for the tower's output, within the resize
+difference noted above.
+
+# Optimization techniques
+
+> [!NOTE]
+> Items in this file never include absolute numbers. A result
+> appears at most as a relative improvement (a percentage or a factor against
+> the previous state). A design parameter appears only where the technique
+> cannot be reproduced without it.
+
+This file records the optimization techniques that have proven successful, and
+the ones that were measured and rejected, so that optimizing a new model path
+takes fewer development cycles. Start from what already worked, and skip what
+already failed unless the new path removes the reason.
+
+Relative gains describe the engine a technique was measured on. Read them as
+the order of magnitude to expect, not as a promise. Tags name that engine:
+**GGUF** (quantized weights on the cores and a discrete GPU), **NPU** (the
+dense model on the NPU), **Flash** (the MoE model on the NPU and iGPU for
+prefill, the discrete GPU and the cores for decode) and **Image** (the
+diffusion transformer and VAE).
+
+Items whose gain depends on the discrete GPU's own speed or VRAM size carry no
+figure: they are not measured on the current card yet. The techniques
+stand. What a smaller and slower card decided is listed under
+[To re-measure on the current discrete GPU](#to-re-measure-on-the-current-discrete-gpu).
+
+See [Method](#method) · [CPU kernels](#cpu-kernels) ·
+[GPU kernels](#gpu-kernels) · [NPU graphs](#npu-graphs) ·
+[Low-precision accuracy](#low-precision-accuracy) ·
+[Memory and data movement](#memory-and-data-movement) ·
+[Splitting work across devices](#splitting-work-across-devices) ·
+[Scheduling and pipelining](#scheduling-and-pipelining) ·
+[Speculative decoding](#speculative-decoding) ·
+[Serving and prefix cache](#serving-and-prefix-cache) ·
+[Rejected](#rejected) ·
+[To re-measure](#to-re-measure-on-the-current-discrete-gpu)
+
+## Method
+
+- **Find the bound first.** Decode is bound by reading weights, from DRAM for
+  every byte that lives in RAM, and prefill by compute. While a decode is
+  DRAM-bound, a lever that does not cut DRAM bytes per token does not move it.
+- **Choose the device by the end-to-end rate, then by energy.** Prefer the NPU
+  and iGPU when they come within 10 % of the best solution with the discrete
+  GPU, and record tokens per second and per joule of both.
+- **Take the largest measured time share next.** Then ask what bounds the
+  phase: a device's queue, its kernel, or the host waiting for either.
+- **Test whether a phase is critical by injecting delay.** If added delay does
+  not change the total, speeding that phase up will not either (Flash).
+- **Do not trust a bound taken by removing work.** Dropping an operation can
+  change the work downstream and overstate the possible gain (Flash).
+- **Run interleaved A/B rounds, never one run against one run.** A host can
+  have per-process performance states far apart, about 35 % on ours. One binary
+  and one environment variable apart is the cleanest comparison.
+- **Freeze adaptive splits during comparisons.** A refit changes the work split
+  and with it the logits.
+- **Make speedups bit-identical where possible** (same operations in the same
+  order per output) and check by dumping logits or output checksums. Give lossy
+  changes a KL gate against the full-precision reference.
+- **Check attention with KL over many teacher-forced positions.** A
+  single-token check does not exercise it, because a softmax over one score is
+  trivially exact.
+- **Check an exact-in-intent change to an MoE prefill at the changed op.**
+  Tokens are coupled through the expert pass, so whole-model KL moves anyway.
+- **Keep speed-neutral efficiency gains** and record what they save: CPU time,
+  bytes moved, memory or energy. They free a resource for the next change.
+- **Let work splits learn their device scale from their own timings.** Keep the
+  cost shape in code, fit one factor per device, freeze it, and key it to the
+  executable, so a rebuild needs no hand retuning.
+- **Tune profiles per thinking mode and context depth on the target machine**,
+  +3-10 % over code defaults (Flash).
+
+## CPU kernels
+
+Decode:
+- **Keep weights in their stored quantization** and dequantize in registers.
+  An f32 output head kept quantized is about 5x smaller and 4.7x faster (GGUF).
+- **Use an integer dot product on quantized activations** (`maddubs`), about
+  18x the float dequantization kernel (GGUF).
+- **Never concatenate weights per token.** Removing a per-token matrix fusion
+  gave about 8x, and two GEMVs also beat one fused GEMV (GGUF).
+- **Enable every feature the intrinsics need.** Without `fma` in
+  `#[target_feature]`, each `_mm256_fmadd_ps` was an out-of-line call, +53 %
+  once fixed (GGUF).
+- **Vectorize the activation quantizer and read CPU features once**, about 10x
+  (GGUF).
+- **Use a work-stealing pool on hybrid cores.** Equal stripes finish at E-core
+  speed, while chunks stolen from a shared cursor do not (GGUF).
+- **Run small-batch elementwise passes inline on the caller.** Pool barriers
+  dominate them, -6 % on a verify step (GGUF).
+- **Use fewer threads on DRAM-bound decode.** Two thirds of the threads decode
+  as fast as all of them, with -32 % CPU time (GGUF).
+- **Store the KV cache in f16** (F16C, round to nearest even), +12 % decode at
+  depth, -47 % cache state, KL unchanged (GGUF).
+- **Sample in one pass with a running top-k threshold**, about 150x on a large
+  vocabulary, where it had been a large share of a speculative step (Flash).
+
+Prefill GEMM, in the order the gains were found (GGUF):
+- **Hoist the scale unpack out of the position loop**, 2.7-4.2x, bit-exact.
+- **Tile the position dimension outside the row loop**, so activations are not
+  re-read per output row, 2.2x.
+- **Reduce horizontally in registers.** Store plus scalar sum was a
+  store-forwarding stall, +15 %.
+- **Keep per-position vector accumulators on block-major, 64-byte-aligned
+  packed tiles**, +14-30 %. The alignment also removed a bimodality between
+  processes.
+- **Iterate block-outer over 8-row groups** so the tile's block slice stays in
+  L1, +28-30 %, -15-19 % CPU time.
+- **Use AVX-VNNI with two sub-blocks per scale multiply**, +4-8 %, -5-6 % CPU
+  time.
+
+Other prefill passes:
+- **Tile causal attention and use an online softmax**, about 17x (GGUF).
+- **Split a recurrent block into parallel, recurrence-only and parallel
+  passes**, and scan per head and column block over all tokens, 4x,
+  bit-identical (GGUF).
+- **Watch for cache-set aliasing.** A power-of-two stride that mapped a state
+  copy to a quarter of the L1 sets cost 36 % of the scan (GGUF).
+- **Allocate nothing per row in parallel passes.** Small allocations serialize
+  on the heap lock, about 7x on the norm pass (GGUF).
+- **Fuse elementwise steps with quantization row by row**, so large float
+  intermediates are never written (GGUF).
+- **Do one cheap select instead of a full sort.** A histogram pass over
+  order-preserving keys, then a select within the boundary bucket, replaced a
+  score matrix and per-query vectors, -12 % CPU time (Flash).
+- **Do not compute precision the output cannot show.** A cubic `2^f` is enough
+  for 8-bit probabilities, about -4 % on the attention kernel (Image).
+- **Use integer attention where the error budget allows** (keys less their mean,
+  per-head rotation, per-key value scales, which keep the attention sinks),
+  3.2x on AVX-VNNI (Image).
+
+## GPU kernels
+
+- **Coalesce memory access.** A team of lanes per output row that splits one
+  contiguous super-block load speeds up a GEMV several times. One thread
+  per row collapsed at high workgroup counts (GGUF).
+- **Avoid emulated instructions on the target GPU.** Where 32-bit integer
+  multiplies are emulated, converting nibbles through the float mantissa is
+  faster than the integer form, and more accurate (GGUF). Check which
+  instructions are native on each new card before keeping such a form.
+- **Read each weight block once for all positions of a verify step** (GGUF).
+- **Tile prefill GEMMs**, an order of magnitude over a GEMV per position (GGUF).
+- **Use packed dot products** (`dotPacked4x8EXT`) with wide staging loads
+  (GGUF).
+- **Repack weights to a dword-aligned stride at upload**, for under 1 % more
+  VRAM (GGUF).
+- **When a kernel is bound by shared-memory loads, widen the loads.** Vector
+  loads with several value columns per lane took a recurrence -38 %. Check
+  register use, since a wider SIMD mode that spills is several times slower
+  (Flash).
+- **Reuse weights per thread tile**, -34 % on the hyper-connection call (Flash).
+- **Keep shared-memory operands in the cheapest form.** An int8 mirror of pooled
+  keys scored about 10x faster than an f32 form (Flash).
+
+## NPU graphs
+
+- **Bind weights as graph inputs instead of constants.** It is as fast, lets
+  layers share one compiled graph, and lifts the constant size limit (NPU).
+- **Share weight buffers between graph sets**, -50 % peak RAM and -36 % load
+  time (NPU).
+- **Read weight inputs swizzled**, +17 % prefill and +10 % decode (NPU), up to
+  -18 % per dense graph (Flash).
+- **Fold scales and signs into neighboring weights**, and move ops the NPU does
+  poorly to a neighbor, -17 % per block (Image).
+- **Replace a serial op chain through DDR with one custom kernel.** Norms and
+  activations in one SHAVE kernel took -17 % per graph (Flash) and -7 % (Image).
+  Stock chains that already stay in CMX gain nothing.
+- **Keep intermediates in CMX, group recurrences by head, and match the
+  compiler's fused forms**, +67 % over a series of steps (NPU).
+- **Drop passes another stage redoes.** A softmax without its normalize pass,
+  when the host merge divides anyway, took -26 % per block (NPU).
+- **Record command lists once and mutate their arguments.** Re-recording per
+  chunk cost about 20 % (NPU).
+- **Record lists on their own thread**, because an append waits while the NPU
+  runs (Image).
+- **Size job slots by fill.** Wide slots for full batches and narrow ones for
+  short pieces took the expert pass -27 % (Flash).
+- **Run VAE-style convolutions as halo tiles on the NPU**, with norms on the
+  cores, 2.9x (Image).
+- **Batch a ViT decoder's tiles into fixed-shape NPU graphs**, one graph per
+  layer over several tiles with the attention inside, norms and residual
+  scales folded into f16 weights: 2x over the cores, output within 0.5 % (Image, H3).
+- **Order rows by modulation entry.** When rows of one sequence take
+  different per-row modulation, group them by entry and pad each group to
+  whole jobs; full attention ignores the keys' order (Image, H3).
+- **Bound the executions recorded at once.** Too many appended graph
+  executions exhaust the driver's descriptor memory; keep a window of
+  lists alive (Image, H3).
+
+## Low-precision accuracy
+
+- **Find which error dominates before raising precision.** Activation error,
+  not int8 weights, was the KL, and rotating the activations cut it about 26x
+  (NPU).
+- **Rotate before quantizing.** Int4 per-row GPTQ on block-Hadamard-rotated
+  weights is faster than the grouped export, with about half the KL (NPU).
+- **GPTQ pays for int8 weights too, in the free-running output.** On a
+  diffusion transformer with static int8 activations it cut the block
+  errors only 3-7 % and left the per-step error unchanged, but the
+  free-running image moved about +2.6 dB closer to the reference and a
+  large one +1.3 dB closer to the Q6_K backend's: the weight errors
+  compound over the steps. The Hessians of all blocks' inputs are
+  collected in one calibration pass as packed lower triangles (half the
+  memory) (H3).
+- **Use calibrated static int8 ranges** folded into norm weights and row scales,
+  which removes per-token rescale passes, +43 % for +9 % KL (NPU).
+- **Calibrate on frozen texts of several kinds, and judge on a long text.** Mixing
+  code, prose and poetry in three languages instead of drawing on live source
+  files makes builds reproducible. KL fell 5 % on a long text and rose 7-40 % on
+  a short one, so a short text alone misjudges a calibration (Flash).
+- **Bound every intermediate of an f16 computation.** A chunked (WY) gated delta
+  rule with a blocked inverse keeps all intermediates in range, about 18x lower
+  KL than a Neumann product whose partial products overflowed (NPU). Order the
+  rescales of a per-row-quantized matmul by size: a text encoder whose early
+  layers' folded row scales were ~60x a transformer's overflowed to inf until
+  the row maximum was applied before the row scale (H3).
+- **Guard f16 range on the NPU.** Floor epsilons, pre-scale l2 norms by max-abs,
+  accumulate cumulative sums in fp32, and scale up subnormals the device flushes
+  (NPU).
+- **Store a residual stream that exceeds f16 at a calibrated scale per
+  block.** Fold `gate / c_l` into the projections' row scales and make the
+  step between blocks one multiply; RMSNorms ignore the scale (Image, H3).
+- **Keep several scales per group.** One scale per stream lost visible KL on the
+  hyper-connections (Flash).
+- **Center keys cheaply.** A softmax ignores per-channel key offsets, so the
+  previous step's means work as well as the block's own (Image).
+
+## Memory and data movement
+
+Binary:
+- **Deflate large embedded data, inflate on first use.** SPIR-V, instruction
+  tables, calibration texts and an embedded source corpus shrink 3-10x with
+  the deflate the image decoders link anyway; read-only data falls by more
+  than half and the shipped binary by about a sixth, at a few ms of
+  inflation per item when first used.
+- **Enable only the Unicode tables a regex uses.** A pre-tokenizer needs
+  general categories and Perl classes; the full table set is twice as large.
+
+Host:
+- **Read a tiled stage's weights once per run, not per tile**, 3.5x on a
+  ViT VAE decoder on the cores (Image, H3).
+- **Recycle large blocks.** The Windows heap returned every large buffer to the
+  OS and each layer re-faulted it, +40 % prefill (GGUF).
+- **Read large weight files unbuffered and in parallel.** The file cache pushed
+  out pinned pages. A few readers saturate the NVMe, and both fewer and more were
+  slower, about 4x on load (Flash).
+- **Convert a table block by block while reading it.** Reading the whole file
+  and converting it afterwards held the source twice beside the result. Reading
+  in row blocks gives the same codes with about -3 % peak load memory and half
+  the table's load time (Flash lm_head to int8).
+- **Give parallel readers their own file handles.** Windows serializes
+  synchronous reads on one handle, over 1000x on cold rows (Flash).
+- **Write buffers once, where they are read.** Bind outputs at their consumer's
+  slot and remove zero fills that the next write overwrites. Mostly speed
+  neutral, with -7-11 % host wait on the NPU (Flash), -10 % on a decode step
+  (Flash) and -4 % on the VAE (Image).
+- **Keep only the host's share of a table another device also holds.** With
+  the lm_head on the GPU, the host keeps just the rows it computes beside it and
+  reads the rest back if the GPU is lost: about -0.5 % memory, speed and
+  accuracy unchanged (Flash).
+- **Load rarely used graphs on first use.** The vision tower's graphs (blobs
+  and the driver's copies) loaded at startup for every chat; loaded with the
+  first image they cost about -2.5 % peak memory of a text session and one
+  short load on the first image (Flash).
+- **Keep threads persistent** instead of spawning them per step (Flash).
+- **Store long-lived state in immutable shared segments**, so a snapshot's size
+  does not grow with the conversation (Flash).
+- **Keep the display and system awake while serving.** In display standby the
+  iGPU stalled at random points, a 44-57 % higher prefill rate when kept awake
+  (NPU).
+- **Keep the iGPU out of its idle power state** during long NPU work, +41 %
+  (Flash).
+
+GPU:
+- **Choose memory types deliberately.** Keep shader-read buffers device-local
+  and readback buffers host-cached. Reuse the readback
+  destination, since a fresh allocation is limited by page faults, about 6x
+  (GGUF).
+- **Pool per-call buffers**, 3.6x on allocation and about 9x on release (GGUF).
+- **Sub-allocate small buffers from larger blocks.** Many small allocations next
+  to large weights lost the device (GGUF). Place first fit across
+  all blocks and size the last block to what is left: bump allocation in fixed
+  blocks left each block's tail and most of the last block unused, about -6 %
+  of the decode's VRAM (Flash).
+- **Upload only what a split runs on the device.** When a table is split
+  between a GPU and the cores, rows past the largest split never run there:
+  about -3 % VRAM, speed and output unchanged (Flash lm_head).
+- **Stream weights through reused VRAM slots for prefill**, because a chunk
+  reads each weight once (GGUF).
+- **Overlap uploads on the transfer queue with host work**, and prefetch the
+  next matmul's rows (GGUF).
+- **Import host memory as GPU memory** and write outputs in place (GGUF, Flash).
+- **Record decode command buffers once and resubmit them**, +3 % (GGUF).
+- **Respect the VRAM budget.** Past it, WDDM silently demotes VRAM to system RAM
+  and decode collapses, so plan from `VK_EXT_memory_budget` less a reserve
+  (GGUF), and cap the process below the card's size so that other applications
+  keep room.
+- **Count all devices against one residency limit.** What the NPU and GPUs keep
+  resident shares one WDDM limit. Importing only part of the expert pool avoided
+  device loss at full context, with speed within 1 % (Flash).
+- **Recover from device loss in-process** by rebuilding and re-uploading (GGUF),
+  and drop and re-upload when another application takes the VRAM (Flash).
+
+## Splitting work across devices
+
+- **Only bytes resident in another device's memory leave the DRAM bus.** The
+  gain comes from where the bytes live, not from faster compute.
+- **Split matmuls by rows.** Keep the first rows of every big matmul in VRAM and
+  compute the rest on the CPU, with fewer VRAM bytes than whole-layer offload
+  (GGUF).
+- **Add a streamed share for prefill**, resident, streamed and CPU rows with
+  fractions from measured rates (GGUF).
+- **Put a share of the attention on the GPU**, balanced by query rows
+  (GGUF); on a discrete card beside an NPU and iGPU, K / V copied to VRAM
+  once per block and the share from a frozen fit of both devices' rates (H3).
+- **Keep decode MLPs on the cores plus VRAM rows when the NPU is slower there**
+  (NPU).
+- **Put the recurrence on the iGPU between NPU graphs**, with host buffers
+  imported zero-copy, +26 % (NPU).
+- **Move whatever bounds the NPU to the iGPU while the iGPU has slack**, until
+  both are bound: hyper-connections +7-8 %, gated norm and rotation +4 %,
+  attention -23 % on its layers, indexer scores +2-3 % at depth (Flash).
+- **Split experts between devices by estimated time per device**, +9 % (Flash).
+- **Split far attention into key blocks merged by log-sum-exp**, which reaches
+  long contexts and lets a second device share the blocks, +9 % (NPU).
+- **Add an iGPU share of the blocks**, spreading its chunks through each block,
+  -15-18 % (Image); -9 % of the transformer where it then binds on the cores'
+  attention, which slows next to the iGPU (H3). Size the share so the iGPU
+  does not finish a block last: one chunk of 16 less took a further -7 %
+  (H3).
+- **Overlap NPU and iGPU jobs rather than alternating them** on shared DRAM:
+  an NPU job overlapped by iGPU jobs ran only 2 % longer (H3); check a
+  device's idle time first (ETW packets), a utilisation dip is usually a
+  wait on the other device, not bandwidth.
+- **Split independent tiles between the NPU and the iGPU**, whole tiles
+  through every layer on each device, -20 % on a ViT VAE decoder (H3).
+- **Run the vision tower's per-patch work on the NPU and its attention on the
+  iGPU**, 3-4x over the cores (NPU).
+- **Use int8 prefix K / V only when they do not fit**, about -30 % memory with
+  many references (Image).
+- **Keep the cores and discrete GPU free in prefill when other work needs them**,
+  by placing it on the NPU and iGPU only (Flash).
+
+## Scheduling and pipelining
+
+- **Shrink the jobs at a pipeline barrier.** When every job of a stage must
+  finish before the next stage starts (all keys before any attention), the
+  other device idles during the first and last job: smaller jobs there cut
+  that idle time about 3x (H3).
+- **Reorder the outer loops around the costly shared pass.** Layer-major prefill
+  with one expert pass per large piece gave +76 %, and larger pieces +11 % more
+  (Flash).
+- **Pipeline sub-chunks over two buffer banks**, +11 % (Flash).
+- **Overlap one half's GPU work with the other half's CPU phases**, +4-5 %, and
+  keep two batches in flight, +2-4 % (GGUF).
+- **Defer work behind phases that already run**, +1.5-2 % (GGUF).
+- **Overlap the NPU and the cores chunk by chunk**, -32 % (Image).
+- **Run two waves per decode step**, half the positions a layer behind, so the
+  GPU runs one wave's dense part while the cores run the other's experts, -13 %.
+  Queuing each wave's next GPU run behind the other's gave a further -7 % (Flash).
+- **Submit the critical kernel first.** The iGPU runs separate contexts in
+  submission order, and queue priorities changed nothing, +3-6 % (Flash).
+- **Do deferred work just before its consumer, while devices are busy.** Moving
+  a gather and combine into the next layer took the MoE pass -12 %, +3-4 % overall
+  (Flash).
+- **Prepare inputs while the devices run.** Packing keys chunk by chunk cut an
+  idle block boundary by 55 % (Image).
+- **Spin through short device waits.** Blocking waits and parked workers wake too
+  late for short gaps, +6 % decode (Flash).
+- **Merge small steps into the neighboring dispatch**, and copy only the ranges
+  the host reads, several percent each (Flash).
+- **Read each row once for all positions** in a step's mixer and head, -29 %, and
+  use one attention path for every query count, 2.6x (Flash).
+- **Compute only what later rows need.** Speculative head rows before the last as
+  key and value only took -19 %, and 2.6x on catch-up (Flash).
+- **Route short pieces through a cheaper path** than a full prefill chunk, up to
+  2.7x on very short pieces (Flash).
+- **Do the expert pass in one dispatch**, with partials summed in slot order,
+  +11 % and bit-identical (Flash).
+
+## Speculative decoding
+
+More tokens per weight read is the decode lever, because verifying several
+positions costs about as much as decoding one.
+
+- **Use the model's own next-token head (MTP)** where it exists, about 2x on code
+  with greedy output byte-identical (GGUF).
+- **Quantize the drafter harder than the model it drafts for.** Only the
+  acceptance rate depends on a draft's precision. Int4 drafter experts in place
+  of int8 halve their memory and the bytes a draft reads: about +1 % decode at
+  0.5 % lower acceptance, output unchanged (Flash MTP).
+- **Use a block drafter** that drafts from the target's features, +25 % over MTP
+  on code (GGUF).
+- **Draft from context without a model** by copying what followed an earlier
+  occurrence of the last tokens, 2.6-2.9x on edit-style output and neutral on
+  prose (GGUF).
+- **Choose draft length by expected value.** Learn acceptance per match length
+  online and draft only when it beats the alternative, +2-12 % on agentic turns
+  (GGUF).
+- **Reduce the draft vocabulary** to frequent ids, specials and ids seen,
+  2.5-3.2x per draft and lossless (GGUF, Flash).
+- **Roll back by replay** with double-buffered recurrent state instead of
+  per-token copies, -33 % per verified token (Flash).
+- **Price drafts with a cost model** and stop a chain once no longer chain can
+  win, +5-6 % (Flash).
+- **Measure step costs at run time**, +1.6-2.5 % at shallow depth. It lost up to
+  0.9 % at depth, so use it only where it wins (Flash).
+- **Couple drafter and target sampling** with shared Gumbel noise, an exact
+  sample with more accepted drafts at high temperature, +1.6-4.8 % (Flash).
+- **Calibrate acceptance at the mode's own temperature.** Head confidence is badly
+  overconfident at high temperature (Flash).
+- **Defer rollback with low-rank factors** so verify starts from one state, +29 %
+  (NPU).
+
+## Serving and prefix cache
+
+- **Restore the longest kept prefix and prefill only the rest**, about 15x on a
+  follow-up turn (GGUF).
+- **Share snapshots of common prefixes and persist them**, about 50x for a new
+  session on a known preamble (GGUF).
+- **Share KV pages between checkpoints by content**, so a checkpoint costs one
+  recurrent state plus its new rows.
+- **Evict by cost** (recency, hits, class and learned replay time per freed byte)
+  instead of LRU, and gate disk writes by the prefill time they save.
+- **Drop checkpoints that would add a prefill piece**, -19 % on the turn that
+  crosses one (Flash).
+- **Continue live.** A prompt that extends the engine's tokens needs no reset,
+  restore or re-prefill, -56 % to first content on agentic turns (Flash).
+- **Key images by a pixel hash**, so an image no longer bypasses the cache, 3.5x
+  (GGUF).
+- **Avoid per-request deep copies and quadratic validation of large requests**
+  under the engine lock.
+- **Enforce tool calls structurally** by seeding the assistant turn with the
+  call's opening tags, and take argument types from the schema.
+- **Apply no repetition penalty to tool calls**, because the call format repeats
+  tokens by construction.
+- **Pick special tokens by token type, not by name shape.** Otherwise they are
+  split by BPE and the model misbehaves.
+
+## Rejected
+
+Kernels and quantization:
+- **NPU as a matmul offload.** It cannot consume int4, and the cores outrun it.
+- **AVX-VNNI with one sub-block per scale multiply.** The saved scale step
+  returns as a widen and multiply.
+- **Register blocking of the GEMM accumulators**, -41 %, because the unpack hoist
+  already uses the registers.
+- **Tree reduction in the GEMM.** Within noise, and it loses precision.
+- **Activation sparsity.** Few matrices tolerate it, and scattered reads are slower
+  than sequential ones until sparsity is very high.
+- **Entropy coding or lossless repacking of weights.** Quantized weights are
+  already within 3-15 % of their entropy.
+- **More registers, retiled iGPU attention, more slot kinds.** They spill or show
+  no gain.
+
+Device placement:
+- **LRU weight cache for dense decode.** A dense model scans its weights
+  cyclically, so the cache always evicts what comes next.
+- **Large pages for shared expert buffers.** A real gain on the expert pass, but
+  the NPU's allocations cannot use them, and a separate copy costs too much RAM.
+- **The iGPU as the main compute device of a dense model.** It shares DRAM with
+  the cores and is several times slower than a discrete GPU.
+- **iGPU share of attention next to the cores.** It competes with them (Image).
+- **Norms inside NPU convolution graphs**, 3-4x slower than on the cores.
+- **Weight-side dequantization on SHAVE.** Far slower than DPU dequantization.
+- **SwiGLU as a SHAVE kernel.** Stock elementwise chains already stay in CMX.
+
+Scheduling:
+- **Longer spins, `UMWAIT`, or shorter spin windows.** `UMWAIT` lost 1.5-2.4 %,
+  and windows short enough to save CPU pay the wake-up on most dispatches.
+- **Host attention on a side pool beside the experts.** Oversubscription cost up
+  to 45 %.
+- **Preparing the next sub-chunk's attention early.** It delays the NPU's next
+  job, 4-6 % slower.
+- **Rebalancing or adding NPU attention jobs at depth.** Gathering the extra blocks
+  on the host costs what the iGPU saves.
+- **Queuing the next wave after experts are sent.** The GPU becomes the wait.
+- **Compiler option sweeps.** Noise.
+- **Recurrence reformulations** (unrolled loops, transpose-free inverse, other
+  chunk sizes). Slower or less accurate.
+
+Speculation:
+- **Tree drafting and sibling verification.** At most 1-3 %, about the cost of the
+  extra position.
+- **Drafters with fewer routed experts.** Acceptance falls more than step time.
+- **Block verification of long copy runs.** Such runs are too rare in agentic output.
+- **Retuning cost vectors from a single run.** Tune only with interleaved rounds in
+  every mode.
+- **EAGLE-3, T-MAC, FastMTP.** No drafter for this target, no gain at 4 bits on
+  AVX2, or training required.
+
+Accuracy shortcuts:
+- **Static int8 activations in decode graphs.** Wrong tokens.
+- **Skipping far blocks by softmax mass.** Attention is too diffuse at block
+  granularity.
+- **Int4 transformer weights.** No faster on the NPU, with 3-4x the error (Image).
+- **Int4 MLP weights in a dense text encoder.** Only short prompts (64-row
+  jobs, bound by reading the weights) got faster, -17 %; long ones not at
+  all, and the int8-only iGPU share is lost. The denoiser's velocity error
+  doubled and the free-running image lost about 5 dB (H3). Dense matrices
+  stay int8 as in a MoE whose experts alone are int4 (Flash).
+- **Block cache across diffusion steps.** Visible changes on some prompts (Image).
+- **Block-sparse attention for many references.** About 1.4x at best (Image).
+- **Resampled step schedules.** They redraw the image and look harsh (Image).
+- **Int8 attention for a model with massive activations.** It doubled one
+  step's velocity error, for 5 % of a job whose attention hides behind the
+  NPU (Image, H3).
+- **Per-row activations everywhere.** Per-row inputs of the out and gate /
+  up projections raised the velocity error 1.8x over calibrated ranges,
+  and per-row QKV gained nothing (Image, H3).
+
+## To re-measure on the current discrete GPU
+
+These were decided by a card with less VRAM, a slower bus and slower integer
+and half-precision math. None of the reasons can be assumed to hold.
+
+- **Hot experts in VRAM.** Rejected when too little VRAM was left to cover
+  enough reads. Most experts of a small MoE fit now, which makes the choice of
+  experts the central placement question.
+- **Streaming weights for decode.** Rejected because the bus was slower than
+  DRAM. An MoE reads only its active experts per token.
+- **Whole GPU layers.** Correct, but slower than the row split while only a
+  third of a dense model fit.
+- **The whole lm_head on the GPU.** It lost to a split with the cores by a small
+  margin (Flash).
+- **Packed dot products as the decode GEMV.** The fastest kernel, dropped
+  because decode was bound by what did not fit VRAM. The integer activation
+  also costs accuracy, which still has to be weighed.
+- **Keeping prefill off the discrete GPU** (Flash). The NPU and iGPU must now
+  come within 10 % of it.
+- **GPU scale hoist, accumulator and tile shapes** of the GEMMs and the
+  attention on the discrete GPU.
+- **Cooperative matrices and half-precision arithmetic.** Not available before,
+  and untried.
+
+#!/usr/bin/env python3
+"""Summarize a samply profile of `cli` by CPU time, with our own frames symbolized.
+
+samply symbolizes system DLLs (PDB) but not a mingw-built `cli.exe`, whose
+debug info is DWARF. This script resolves those frames with binutils
+`addr2line` (inline chains included, each frame tagged with its source file
+and line), then prints, per time window, the CPU time by thread kind, by leaf
+frame and by inclusive function. Optionally it writes collapsed stacks (one
+`frame;frame;... weight` line per stack) for flame-graph tools.
+
+Build a binary that carries symbols, in its own target directory so the
+shipped `target/deploy` is not touched:
+
+    CARGO_PROFILE_DEPLOY_DEBUG=line-tables-only CARGO_PROFILE_DEPLOY_STRIP=false \
+    CARGO_TARGET_DIR=<prof-target> cargo build --profile deploy -p cli --features vulkan
+
+Record (samply asks for elevation once on Windows; ETW needs it):
+
+    samply record -s --unstable-presymbolicate -o run.json.gz -- <prof-target>/deploy/cli.exe MODEL --serve ...
+
+`--unstable-presymbolicate` writes `run.json.syms.json` beside the profile;
+without it system frames show as `lib.dll` only.
+
+Then:
+
+    python scripts/samply_summary.py run.json.gz [--exe <prof-target>/deploy/cli.exe]
+        [--window NAME=START:END]... [--marks FILE] [--top N] [--folded OUT.txt]
+
+Windows: `--window decode=12.5:40` is seconds since the profile's start;
+`--marks FILE` takes lines `NAME START END` in Unix epoch seconds (what a
+client script can print around its requests). Windows sharing a NAME are
+summed (overlaps counted once), and the wall time and cores busy are printed
+for each NAME. A sample inside windows of several NAMEs counts in each.
+Without any window the whole profile is one window.
+
+CPU time is each sample's `threadCPUDelta` (converted to microseconds from the
+profile's declared unit), so idle samples weigh nothing. Every own frame is
+looked up one byte before its address: a caller's is a return address, and a
+sample's is the instruction after the one executing (checked on the
+disassembly: a `pause` spin samples on the instruction after the `pause`). A
+leaf sampled on a function's first instruction keeps its own address. A hot
+leaf whose instruction reads memory (e.g. `vpxor (mem), ...`) usually means
+that load stalls. Thread kinds and inclusive times are per function and source
+file; leaves and folded stacks keep the line.
+
+The addr2line results are cached beside the profile, keyed by the binary's
+size and modification time; a rebuilt binary invalidates the cache.
+"""
+import argparse
+import bisect
+import collections
+import gzip
+import json
+import os
+import re
+import struct
+import subprocess
+import sys
+
+CACHE_HEAD = '# samply_summary addr2line v3 exe '
+LOC = re.compile(r'(.*):(\d+|\?)(?: \(discriminator \d+\))?')
+CLOSURE = re.compile(r'\{closure#\d+\}( @.*)?')
+# threadCPUDelta units -> microseconds
+UNITS = {'µs': 1.0, 'μs': 1.0, 'us': 1.0, 'ns': 1e-3, 'ms': 1e3}
+
+
+def load_json(path):
+    op = gzip.open if path.endswith('.gz') else open
+    with op(path, 'rt', encoding='utf-8') as f:
+        return json.load(f)
+
+
+def pe_image_base(path):
+    """ImageBase from a PE file's optional header (PE32+ or PE32)."""
+    with open(path, 'rb') as f:
+        mz = f.read(0x40)
+        if len(mz) < 0x40 or mz[:2] != b'MZ':
+            raise ValueError(f'{path}: not a PE file')
+        off = struct.unpack_from('<I', mz, 0x3C)[0]
+        f.seek(off)
+        h = f.read(24 + 32)  # signature + COFF header, optional header through ImageBase
+    if len(h) < 56 or h[:4] != b'PE\0\0':
+        raise ValueError(f'{path}: not a PE file')
+    magic = struct.unpack_from('<H', h, 24)[0]
+    if magic == 0x20B:
+        return struct.unpack_from('<Q', h, 24 + 24)[0]
+    if magic == 0x10B:
+        return struct.unpack_from('<I', h, 24 + 28)[0]
+    raise ValueError(f'{path}: unknown optional header magic {magic:#x}')
+
+
+def exe_ident(exe):
+    st = os.stat(exe)
+    return f'{st.st_size} {st.st_mtime_ns}'
+
+
+def symbolize(exe, addr2line, addrs, cache_path):
+    """lookup rva -> [(function, 'file:line'), ...] innermost first, cached on disk.
+
+    `addrs` are the addresses to look up as given (callers already moved back
+    into their call instruction)."""
+    ident = exe_ident(exe) if exe and os.path.exists(exe) else None
+    names = {}
+    unverified = False
+    if cache_path and os.path.exists(cache_path):
+        with open(cache_path, encoding='utf-8') as f:
+            head = f.readline().rstrip('\n')
+            cached = head[len(CACHE_HEAD):] if head.startswith(CACHE_HEAD) else None
+            if cached is not None and (ident is None or cached == ident):
+                unverified = ident is None
+                for line in f:
+                    a, _, n = line.rstrip('\n').partition('\t')
+                    names[int(a)] = [tuple(x.split('\x02', 1)) for x in n.split('\x01')] if n else []
+    todo = sorted(a for a in addrs if a not in names)
+    if todo:
+        if ident is None:
+            sys.exit(f'binary {exe!r} not found: pass --exe')
+        base = pe_image_base(exe)
+        back = {base + a: a for a in todo}
+        inp = ''.join(f'{base + a:#x}\n' for a in todo)
+        try:
+            out = subprocess.run([addr2line, '-a', '-i', '-f', '-C', '-e', exe], input=inp,
+                                 capture_output=True, text=True, encoding='utf-8',
+                                 errors='replace', check=True).stdout
+        except FileNotFoundError:
+            sys.exit(f'{addr2line} not found: pass --addr2line (binutils / mingw-w64)')
+        cur = None
+        fn = None
+        for line in out.split('\n'):
+            line = line.rstrip('\r')
+            if re.fullmatch(r'0x[0-9a-fA-F]+', line):
+                cur = back.get(int(line, 16))
+                if cur is not None:
+                    names[cur] = []
+                fn = None
+                continue
+            if cur is None or not line:
+                continue
+            # addr2line -f -i prints function / file:line pairs, innermost first.
+            if fn is None:
+                fn = line
+            else:
+                m = LOC.fullmatch(line)
+                where = re.split(r'[\\/]', m[1])[-1] + ':' + m[2] if m else line
+                names[cur].append((fn, where))
+                fn = None
+        if cache_path:
+            with open(cache_path, 'w', encoding='utf-8', newline='\n') as f:
+                f.write(CACHE_HEAD + ident + '\n')
+                for a, n in names.items():
+                    f.write(f'{a}\t' + '\x01'.join(f'{x}\x02{w}' for x, w in n) + '\n')
+    elif unverified:
+        print(f'warning: {exe!r} not found; using the addr2line cache unverified', file=sys.stderr)
+    return names
+
+
+def short(n):
+    n = re.sub(r'::h[0-9a-f]{16}', '', n)
+    n = re.sub(r'\{closure_env#\d+\}', '', n)
+    for _ in range(3):
+        n = re.sub(r'<[^<>]*>', '<>', n)
+    return n
+
+
+# Frames that say nothing about where the time goes: runtime glue, intrinsics.
+NOISE = re.compile(r'^(std::|core::|alloc::|<std::|<alloc::|<core::|__|call_once|catch_unwind|'
+                   r'do_call|spawn_unchecked|\{closure#\d+\}<>|_mm|copy_nonoverlapping|atomic_|'
+                   r'fold<|sum<|map_fold|\?\?|<>::new::thread_start|\?)')
+
+
+def sample_times(s):
+    if 'time' in s:
+        return s['time']
+    out, acc = [], 0.0
+    for d in s['timeDeltas']:
+        acc += d
+        out.append(acc)
+    return out
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
+    ap.add_argument('profile')
+    ap.add_argument('--exe', help='the profiled binary with DWARF (default: its path in the profile)')
+    ap.add_argument('--addr2line', default='addr2line')
+    ap.add_argument('--process', default='cli',
+                    help='process name to keep, with or without .exe (default cli)')
+    ap.add_argument('--window', action='append', default=[], metavar='NAME=START:END')
+    ap.add_argument('--marks', help='file of "NAME START END" lines, Unix epoch seconds')
+    ap.add_argument('--top', type=int, default=30)
+    ap.add_argument('--folded', help='write collapsed stacks (CPU us) to this file')
+    a = ap.parse_args()
+    if hasattr(sys.stdout, 'reconfigure'):
+        sys.stdout.reconfigure(encoding='utf-8')
+
+    p = load_json(a.profile)
+    stem = re.sub(r'\.json(\.gz)?$', '', a.profile)
+    syms_path = stem + '.json.syms.json'
+    syms = load_json(syms_path) if os.path.exists(syms_path) else {'string_table': [], 'data': []}
+    meta = p['meta']
+    t0 = meta['startTime']  # ms since the epoch
+    libs = p['libs']
+    shared_strings = (p.get('shared') or {}).get('stringArray')
+
+    def strings(t):
+        s = t.get('stringArray')
+        if s is None:
+            s = shared_strings
+        if s is None:
+            sys.exit('profile has no stringArray (per thread or shared)')
+        return s
+
+    want = a.process.lower()
+
+    def name_matches(n):
+        n = (n or '').lower()
+        return n == want or n == want + '.exe'
+
+    windows = []  # (name, start ms, end ms) relative to the profile's start
+    for w in a.window:
+        m = re.fullmatch(r'([^=]+)=([\d.eE+]+):([\d.eE+]+)', w)
+        if not m:
+            sys.exit(f'bad --window {w!r}: NAME=START:END in seconds')
+        windows.append((m[1], float(m[2]) * 1e3, float(m[3]) * 1e3))
+    if a.marks:
+        with open(a.marks, encoding='utf-8-sig') as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) == 3:
+                    windows.append((parts[0], float(parts[1]) * 1e3 - t0, float(parts[2]) * 1e3 - t0))
+    if not windows:
+        windows.append(('all', float('-inf'), float('inf')))
+    order = list(dict.fromkeys(n for n, _, _ in windows))
+
+    # the profile's span, so a window reaching past it counts only the recorded part
+    end = meta.get('profilingEndTime')
+    if not end:
+        end = 0.0
+        for t in p['threads']:
+            ts = sample_times(t['samples'])
+            end = max(end, ts[-1] if ts else 0.0, t.get('unregisterTime') or 0.0)
+    span = (meta.get('profilingStartTime', 0.0), end)
+    per_name = collections.defaultdict(list)
+    for n, s, e in windows:
+        s, e = max(s, span[0]), min(e, span[1])
+        if e > s:
+            per_name[n].append((s, e))
+    wall = collections.Counter()
+    for n, iv in per_name.items():  # union of each name's intervals
+        iv.sort()
+        cs, ce = iv[0]
+        for s, e in iv[1:]:
+            if s > ce:
+                wall[n] += (ce - cs) / 1e3
+                cs, ce = s, e
+            else:
+                ce = max(ce, e)
+        wall[n] += (ce - cs) / 1e3
+
+    def windows_of(tm):
+        return {n for n, s, e in windows if s <= tm < e}
+
+    st = syms['string_table']
+    libsym = {}  # debug name -> (starts, ends or None, names)
+    for d in syms['data']:
+        tab = sorted((x['rva'], x.get('size'), st[x['symbol']]) for x in d['symbol_table'])
+        libsym[d['debug_name']] = ([r for r, _, _ in tab],
+                                   [r + z if z else None for r, z, _ in tab],
+                                   [n for _, _, n in tab])
+
+    threads = [t for t in p['threads'] if name_matches(t.get('processName'))]
+    if not threads:
+        sys.exit(f'no threads of a process named {a.process}')
+    cand = [i for i, l in enumerate(libs) if name_matches(l.get('name'))]
+    paths = {libs[i].get('path') for i in cand}
+    if a.exe:
+        exe = a.exe
+        sym_libs = set(cand)
+        if len(paths) > 1:
+            print(f'warning: {len(paths)} different {a.process} binaries in the profile; '
+                  f'all symbolized with {exe}', file=sys.stderr)
+    else:
+        exe = libs[cand[0]].get('path') if cand else None
+        sym_libs = {i for i in cand if libs[i].get('path') == exe}
+        if len(paths) > 1:
+            print(f'warning: {len(paths)} different {a.process} binaries in the profile; '
+                  f'only {exe} symbolized (pass --exe to choose)', file=sys.stderr)
+
+    def own_lib(t, fi):
+        r = t['funcTable']['resource'][t['frameTable']['func'][fi]]
+        if r is None or r < 0:
+            return False
+        return t['resourceTable']['lib'][r] in sym_libs
+
+    addrs = set()
+    for t in threads:
+        ft, stk = t['frameTable'], t['stackTable']
+        leaf = {stk['frame'][x] for x in t['samples']['stack'] if x is not None}
+        caller = {stk['frame'][y] for y in stk['prefix'] if y is not None}
+        for fi in leaf | caller:
+            if own_lib(t, fi):
+                addrs.add(max(ft['address'][fi] - 1, 0))
+        for fi in leaf:
+            if own_lib(t, fi):
+                addrs.add(ft['address'][fi])
+    names = symbolize(exe, a.addr2line, addrs, stem + '.addr2line.cache') if addrs else {}
+
+    def lookup(addr, leaf):
+        """Symbolized frames for a frame's address. Callers: one byte back, inside
+        the call. Leaves: the sample's address is the instruction after the one
+        executing, so one byte back too, unless that byte is in another function
+        (the sample sits on a function's first instruction)."""
+        got = names.get(max(addr - 1, 0))
+        if leaf:
+            at = names.get(addr)
+            if at and (not got or got[-1][0] != at[-1][0]):
+                return at
+        return got
+
+    def frames(t, i, leaf):
+        """Frames for frame index i, innermost first, as (label, function, own)."""
+        ft, fn, rt = t['frameTable'], t['funcTable'], t['resourceTable']
+        f = ft['func'][i]
+        r = fn['resource'][f]
+        addr = ft['address'][i]
+        li = rt['lib'][r] if r is not None and r >= 0 else None
+        if li is None:
+            n = strings(t)[fn['name'][f]]
+            return ((n, n, False),)
+        lib = libs[li]
+        if li in sym_libs:
+            got = lookup(addr, leaf)
+            if got:
+                # label with the line; function key with the file only (bare
+                # names such as {closure#0} or worker are not unique)
+                return tuple((f'{s} @{w}', f'{s} @{w.rsplit(":", 1)[0]}', True)
+                             for s, w in ((short(x), w) for x, w in got))
+            n = f'{lib["name"]}+{addr:#x}'
+            return ((n, n, False),)
+        tab = libsym.get(lib.get('debugName'))
+        if tab:
+            k = bisect.bisect_right(tab[0], addr) - 1
+            if k >= 0 and (tab[1][k] is None or addr < tab[1][k]):
+                n = lib['name'] + '!' + tab[2][k]
+                return ((n, n, False),)
+        return ((lib['name'], lib['name'], False),)
+
+    unit = (meta.get('sampleUnits') or {}).get('threadCPUDelta', 'µs')
+    scale = UNITS.get(unit)
+    tot = collections.Counter()
+    self_t = collections.defaultdict(collections.Counter)
+    incl_t = collections.defaultdict(collections.Counter)
+    kind_t = collections.defaultdict(collections.Counter)
+    folded = collections.Counter()
+    nthreads = collections.Counter()
+    for t in threads:
+        s = t['samples']
+        stk = t['stackTable']
+        fcache = {}
+        cchain = {}  # stack index -> its frames as callers, leaf first
+        info = {}  # sample stack index -> (leaf label, kind, inclusive functions, folded key)
+
+        def frames_of(fi, leaf):
+            k = (fi, leaf)
+            if k not in fcache:
+                fcache[k] = frames(t, fi, leaf)
+            return fcache[k]
+
+        def caller_chain(y):
+            path = []
+            while y is not None and y not in cchain:
+                path.append(y)
+                y = stk['prefix'][y]
+            tail = cchain[y] if y is not None else ()
+            for z in reversed(path):
+                tail = frames_of(stk['frame'][z], False) + tail
+                cchain[z] = tail
+            return tail
+
+        def stack_info(x):
+            chain = frames_of(stk['frame'][x], True) + caller_chain(stk['prefix'][x])
+            # thread kind: the outermost own function that is not glue or a bare closure
+            kind = next((fn for _, fn, own in reversed(chain)
+                         if own and not NOISE.match(fn) and not CLOSURE.fullmatch(fn)), chain[-1][0])
+            incl = frozenset(fn for _, fn, own in chain if own and not NOISE.match(fn))
+            fold = ';'.join(lb.replace(';', ',') for lb, _, _ in reversed(chain)) if a.folded else None
+            return chain[0][0], kind, incl, fold
+
+        cpu_d = s.get('threadCPUDelta')
+        if cpu_d is not None and scale is None:
+            sys.exit(f'unsupported threadCPUDelta unit {unit!r}')
+        weights = s.get('weight')
+        times = sample_times(s)
+        seen = set()
+        for k in range(s['length']):
+            if cpu_d is not None:
+                cpu = (cpu_d[k] or 0) * scale
+            else:  # no CPU deltas recorded: count samples x interval
+                cpu = meta.get('interval', 1.0) * 1e3 * (weights[k] if weights else 1)
+            x = s['stack'][k]
+            if cpu <= 0 or x is None:
+                continue
+            ws = windows_of(times[k])
+            if not ws:
+                continue
+            seen |= ws
+            if x not in info:
+                info[x] = stack_info(x)
+            leaf, kind, incl, fold = info[x]
+            for w in ws:
+                tot[w] += cpu
+                self_t[w][leaf] += cpu
+                for n in incl:
+                    incl_t[w][n] += cpu
+                kind_t[w][kind] += cpu
+            if fold is not None:
+                folded[fold] += cpu
+        for w in seen:
+            nthreads[w] += 1
+
+    for w in order:
+        T = tot[w]
+        if not T:
+            continue
+        head = f'\n===== {w}: CPU {T / 1e6:.1f} s'
+        if wall[w]:
+            head += f' over {wall[w]:.1f} s wall = {T / 1e6 / wall[w]:.1f} cores busy'
+        print(head + f', {nthreads[w]} threads')
+        print('  -- by thread kind:')
+        for k, v in kind_t[w].most_common(12):
+            print(f'   {v / T * 100:5.1f}%  {k}')
+        print('  -- self (leaf frame):')
+        for k, v in self_t[w].most_common(a.top):
+            print(f'   {v / T * 100:5.1f}%  {k[:200]}')
+        print('  -- inclusive (own functions):')
+        for shown, (k, v) in enumerate(incl_t[w].most_common()):
+            if shown >= 2 * a.top or v / T < 0.005:
+                break
+            print(f'   {v / T * 100:5.1f}%  {k[:200]}')
+    if a.folded:
+        with open(a.folded, 'w', encoding='utf-8', newline='\n') as f:
+            for k, v in folded.most_common():
+                f.write(f'{k} {int(v)}\n')
+
+
+if __name__ == '__main__':
+    main()
+
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+// One-position GEMV of an int8 matrix (per-row scale) and an f32 activation
+// for the Flash-Next decode's dense layers on a discrete GPU
+// (`gpu/gemv.rs`): y[yoff + r] = rs[r] * sum_i w[r][i] x[xoff + i].
+// `lpr` lanes take a row (16 weights each per step), a subgroup 32 / lpr
+// row groups of NR, a workgroup 8 subgroups (256 threads: full occupancy on Pascal,
+// where 32-thread workgroups left half the warps idle at 9-78 GB/s).
+//
+// Each lane-group takes NR rows that share the activation loads.
+//
+// Grid: x = ceil(n / (8 * 32 / lpr * NR)), with ks = 8 ceil(n / (32 / lpr * NR)).
+
+// Up to NP positions per dispatch (`np`, a push constant; `Gemv::run_chain_n`):
+// each weight load is used for every position, whose input region is
+// XS floats after the previous one's and output region YS floats. The
+// NR * NP sums are reduced by a reduce-scatter (the same pairs as one
+// reduction per sum, so the same result): kernel alone at 8 positions
+// [10240][320] 172 -> 121 us, [320][10240] 128 -> 90, [10240][2560] 714
+// -> 559; with fewer sums than the row's lanes (2 positions at 32 lanes,
+// and the [320][10240] at 4) the scatter now runs until a lane holds one
+// sum and the plain reduction does the rest, where each sum was reduced
+// on its own (per position, two barriers): 2 / 4 positions [320][10240]
+// 42 / 66 -> 38 / 55 us, [10240][320] 54 -> 46, [16384][2560] 347 / 624
+// -> 315 / 540. Every position's input in shared memory (and each weight
+// converted once) gained only on short rows and cost the long ones
+// registers: [10240][320] 124 -> 94, [10240][2560] 559 -> 594.
+
+#define NR 4u
+// `gemv_i8_1.spv` is this kernel built with -DNP1, for runs of one
+// position (the loop over 8 cost a one-position decode step 36 -> 42 ms);
+// `gemv_i8_2.spv` / `_4.spv` with -DNP2 / -DNP4 for runs of 2 / 3-4 (verify
+// steps: 8 positions' registers and reduce-scatter cost a step of 2 the
+// hyper-connection GEMVs at 1.6-1.9x their one-position time).
+#ifdef NP1
+#define NP 1u
+#elif defined(NP2)
+#define NP 2u
+#elif defined(NP4)
+#define NP 4u
+#else
+#define NP 8u
+#endif
+#define XS 65536u
+#define YS 262144u
+#define PER 16u
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer Weights { uvec4 w4[]; };
+layout(set = 0, binding = 1, std430) readonly buffer Xin { vec4 x4[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer Yout { float yout[]; };
+layout(set = 0, binding = 3, std430) readonly buffer Scale { float rs[]; };
+// the input region again, for the SiLU epilogue (`act`; rows past `xoff`
+// + k, never read by this dispatch)
+layout(set = 0, binding = 4, std430) writeonly buffer Xout { float xout[]; };
+layout(set = 0, binding = 8, std140) uniform Params {
+    uint n;
+    uint k;
+    uint xoff;      // in floats, a multiple of 16
+    uint yoff;
+    uint lpr;       // lanes per row: a power of two <= 32
+    uint ks;        // 1, or 8: the subgroups split k (few rows, long rows)
+    // != 0: also xout[actdst + p XS + r] = silu(acta y) of every output y
+    // (`gemv_act.glsl` mode 0, the step it replaces: `Gemv::set_silu`)
+    uint act;
+    float acta;
+    uint actdst;
+};
+layout(push_constant) uniform Pc { uint np; };
+
+shared float part[8][32 * NR];
+#ifndef NP1
+// k-split partial sums at lpr >= 4: (32 / lpr) row groups x NR x NP
+shared float pall[8][8u * NR * NP];
+#endif
+
+float sigm(float v) { return 1.0 / (1.0 + exp(-v)); }
+
+// position p's output row `row`
+void put(uint p, uint row, float v) {
+    yout[yoff + p * YS + row] = v;
+    if (act != 0u) {
+        float t = acta * v;
+        xout[actdst + p * XS + row] = t * sigm(t);
+    }
+}
+
+vec4 b4(uint u) {
+    return vec4(ivec4(int(u << 24u) >> 24, int(u << 16u) >> 24, int(u << 8u) >> 24, int(u) >> 24));
+}
+#define DOT dot(b4(q.x), x0) + dot(b4(q.y), x1) + dot(b4(q.z), x2) + dot(b4(q.w), x3)
+
+void main() {
+    uint lane = gl_SubgroupInvocationID;
+    uint sl = lane & (lpr - 1u);
+    uint rpw = 32u / lpr;
+    uint sg = gl_SubgroupID;
+    uint grp = ks == 1u ? gl_WorkGroupID.x * 8u + sg : gl_WorkGroupID.x;
+    uint row0 = (grp * rpw + lane / lpr) * NR;
+    uint i0 = ks == 1u ? sl : sg * lpr + sl;
+    uint nq = k / PER;
+    uint xb = xoff / 4u;
+    float acc[NR * NP];
+    [[unroll]] for (uint r = 0u; r < NR * NP; r++) { acc[r] = 0.0; }
+    if (row0 < n) {
+        for (uint i = i0; i < nq; i += lpr * ks) {
+#ifdef NP1
+            vec4 x0 = x4[xb + 4u * i + 0u];
+            vec4 x1 = x4[xb + 4u * i + 1u];
+            vec4 x2 = x4[xb + 4u * i + 2u];
+            vec4 x3 = x4[xb + 4u * i + 3u];
+            for (uint r = 0u; r < NR; r++) {
+                if (row0 + r < n) {
+                    uvec4 q = w4[(row0 + r) * nq + i];
+                    acc[r] += DOT;
+                }
+            }
+#else
+            uvec4 qs[NR];
+            [[unroll]] for (uint r = 0u; r < NR; r++) {
+                qs[r] = row0 + r < n ? w4[(row0 + r) * nq + i] : uvec4(0u);
+            }
+            [[unroll]] for (uint p = 0u; p < NP; p++) {
+                if (p >= np) { continue; }
+                uint xp = xb + p * (XS / 4u) + 4u * i;
+                vec4 x0 = x4[xp + 0u];
+                vec4 x1 = x4[xp + 1u];
+                vec4 x2 = x4[xp + 2u];
+                vec4 x3 = x4[xp + 3u];
+                [[unroll]] for (uint r = 0u; r < NR; r++) {
+                    uvec4 q = qs[r];
+                    acc[p * NR + r] += DOT;
+                }
+            }
+#endif
+        }
+    }
+#ifndef NP1
+    if (ks == 1u || lpr >= 4u) {
+        // reduce-scatter over the row's lpr lanes: each step halves the
+        // values a lane holds, 31 shuffles in all where one reduction per
+        // value took NR * NP log2(lpr) (up to 160 at 8 positions); with
+        // fewer values than lanes (NR NP < lpr) the steps left once a lane
+        // holds one value add it up as one reduction does. The same pairs
+        // as one reduction per value, so the same sums.
+        uint idx = 0u;
+        [[unroll]] for (uint s = 0u; s < 5u; s++) {
+            uint o = lpr >> (s + 1u);
+            if (o == 0u) { break; }
+            uint h = (NR * NP) >> (s + 1u);
+            if (h == 0u) {
+                acc[0] += subgroupShuffleXor(acc[0], o);
+                continue;
+            }
+            bool up = (sl & o) != 0u;
+            [[unroll]] for (uint j = 0u; j < h; j++) {
+                float a = up ? acc[j] : acc[j + h];
+                acc[j] = (up ? acc[j + h] : acc[j]) + subgroupShuffleXor(a, o);
+            }
+            if (up) { idx += h; }
+        }
+        // values per lane, and whether this lane writes them (with fewer
+        // values than lanes, the lanes of a value all hold its sum)
+        uint cnt = max((NR * NP) / lpr, 1u);
+        bool wr = NR * NP >= lpr || (sl & (lpr / (NR * NP) - 1u)) == 0u;
+        if (ks == 1u) {
+            [[unroll]] for (uint j = 0u; j < NR * NP; j++) {
+                if (j >= cnt || !wr) { break; }
+                uint p = (idx + j) / NR, r = (idx + j) % NR;
+                if (p < np && row0 + r < n) { put(p, row0 + r, acc[j] * rs[row0 + r]); }
+            }
+            return;
+        }
+        // the subgroups' partial sums of every (row group, position, row)
+        [[unroll]] for (uint j = 0u; j < NR * NP; j++) {
+            if (j >= cnt || !wr) { break; }
+            pall[sg][(lane / lpr) * NR * NP + idx + j] = acc[j];
+        }
+        barrier();
+        for (uint j = gl_LocalInvocationID.x; j < rpw * NR * NP; j += 256u) {
+            uint g0 = j / (NR * NP), e = j % (NR * NP);
+            uint p = e / NR, row = gl_WorkGroupID.x * rpw * NR + g0 * NR + e % NR;
+            if (p < np && row < n) {
+                float a = 0.0;
+                for (uint g = 0u; g < 8u; g++) { a += pall[g][j]; }
+                put(p, row, a * rs[row]);
+            }
+        }
+        return;
+    }
+#endif
+    [[unroll]] for (uint p = 0u; p < NP; p++) {
+        if (p >= np) { continue; }
+        [[unroll]] for (uint r = 0u; r < NR; r++) {
+            float a = acc[p * NR + r];
+            for (uint o = lpr / 2u; o > 0u; o >>= 1u) { a += subgroupShuffleXor(a, o); }
+            if (ks == 1u) {
+                if (sl == 0u && row0 + r < n) { put(p, row0 + r, a * rs[row0 + r]); }
+            } else if (sl == 0u) {
+                part[sg][(lane / lpr) * NR + r] = a;
+            }
+        }
+        if (ks != 1u) {
+            barrier();
+            uint j = gl_LocalInvocationID.x;
+            uint row = gl_WorkGroupID.x * rpw * NR + j;
+            if (j < rpw * NR && row < n) {
+                float a = 0.0;
+                for (uint g = 0u; g < 8u; g++) { a += part[g][j]; }
+                put(p, row, a * rs[row]);
+            }
+            barrier();
+        }
+    }
+}
+
+#version 450
+// Prefill attention of the Qwen3.8-Flash-Next NPU engine on the scan device
+// (the iGPU, `offload::FlashAttn`): 24 query heads of 256 over 2 KV heads,
+// each query over its own key list; every earlier position while the
+// indexer selects all complete blocks (at most 512), else its 512 selected
+// blocks of 4 keys plus the incomplete tail block. One pass, an online
+// softmax over tiles of 256 keys.
+// A workgroup is one (query, KV head, half of its 12 query heads), so a key
+// and value row is read once for G = 6 heads. Per tile:
+// - scores: each invocation scores 2 keys of one block for the 12 heads
+//   (the queries in shared memory: every invocation reads the same
+//   element, a broadcast, used for both keys);
+// - the tile's max and sum per head as two-level reductions over shared
+//   memory (8 G invocations, then G);
+// - P V: each invocation accumulates 2 dims of every head over the tile's
+//   values (consecutive invocations read consecutive 4 bytes of a value
+//   row; a shared vec4 of 4 keys' weights per head and 4 keys).
+// iGPU, 256 queries at 2048 keys (`flash_attention_bench`): 28 ms (34.7 with
+// 512 selected blocks). The first form (64 invocations, one key per
+// invocation, a serial softmax per head) ran 107 ms; this one with G = 12
+// 40.7 (SIMD8, 768 B of spills); G = 4 32.8; 4 keys per invocation 27.9 /
+// 43.1 (G = 6); 256 invocations with G = 12 (one dim each in P V, 49 KB of
+// shared memory) 95.
+// Keys come in blocks of 4 consecutive positions (the selection's blocks
+// and the tail both start at a multiple of 4), so a pair or quad of keys
+// is one index lookup. Keys past `pos` get weight 0 and read row `pos`.
+//   q    [n][24][256] f16
+//   k, v [cap][2][256] f16 (the layer's cache; positions [0, p0 + n) set)
+//   sel  [n][513] u32: count (0xffffffff = every position from kmin, else
+//        the number of listed blocks, at most 512), then the listed
+//        blocks, ascending; the incomplete tail block always follows
+//   o    [n][24][256] f16 out
+//   lse  [n][24] f32 out: max + ln(sum) of the scaled scores, for merging
+//        with the keys before kmin / outside the list (the NPU's blocks)
+//   p    p0, n, scale (f32 bits), kmin
+#extension GL_EXT_scalar_block_layout : enable
+#define HD4 64u
+#ifndef G
+#define G 6u
+#endif
+#define NI 128u
+#define TK 256u
+layout(local_size_x = 128) in;
+layout(set = 0, binding = 0, std430) readonly buffer Qb { uvec2 q2[]; };
+layout(set = 0, binding = 1, std430) readonly buffer Kb { uvec2 k2[]; };
+layout(set = 0, binding = 2, std430) readonly buffer Vb { uint v1[]; };
+layout(set = 0, binding = 3, std430) readonly buffer Sb { uint sel[]; };
+layout(set = 0, binding = 4, std430) writeonly buffer Ob { uint o1[]; };
+layout(set = 0, binding = 5, std430) writeonly buffer Lb { float lse[]; };
+layout(set = 0, binding = 8, std430) uniform Params { uint p[16]; };
+
+shared vec4 qs[G * HD4];
+shared vec2 sc2[G * NI];
+shared float red[G * NI];
+shared float red2[G * 8u];
+shared float mxs[G];
+shared float fac[G];
+
+vec4 half4(uvec2 u) {
+    return vec4(unpackHalf2x16(u.x), unpackHalf2x16(u.y));
+}
+
+void main() {
+    uint p0 = p[0];
+    float scale = uintBitsToFloat(p[2]);
+    uint t = gl_WorkGroupID.x;
+    uint kh = gl_WorkGroupID.y;
+    uint i = gl_LocalInvocationID.x;
+    uint pos = p0 + t;
+    uint qrow = t * 24u + kh * 12u + gl_WorkGroupID.z * G;
+    for (uint r = i; r < G * HD4; r += NI) {
+        qs[r] = half4(q2[(qrow + r / HD4) * HD4 + r % HD4]) * scale;
+    }
+    uint sb = t * 513u;
+    uint raw = sel[sb];
+    bool dense = raw == 0xffffffffu;
+    uint kmin = p[3];
+    uint nsel = dense ? 0u : raw;
+    uint nb = (pos + 1u) / 4u;
+    uint ns4 = nsel * 4u;
+    uint nk = dense ? pos + 1u - kmin : ns4 + (pos + 1u - nb * 4u);
+    vec2 acc[G];
+    for (uint h = 0u; h < G; h++) {
+        acc[h] = vec2(0.0);
+    }
+    float l = 0.0;
+    if (i < G) {
+        mxs[i] = -1e30;
+    }
+    barrier();
+    for (uint base = 0u; base < nk; base += TK) {
+        uint j = base + 2u * i;
+        float s0[G];
+        float s1[G];
+        for (uint h = 0u; h < G; h++) {
+            s0[h] = -1e30;
+            s1[h] = -1e30;
+        }
+        if (j < nk) {
+            uint u = dense ? kmin + j : (j < ns4 ? sel[sb + 1u + j / 4u] * 4u + (j & 3u) : nb * 4u + (j - ns4));
+            uint kr0 = (u * 2u + kh) * HD4;
+            uint kr1 = (min(u + 1u, pos) * 2u + kh) * HD4;
+            for (uint h = 0u; h < G; h++) {
+                s0[h] = 0.0;
+                s1[h] = 0.0;
+            }
+            for (uint d = 0u; d < HD4; d++) {
+                vec4 ka = half4(k2[kr0 + d]);
+                vec4 kb = half4(k2[kr1 + d]);
+                for (uint h = 0u; h < G; h++) {
+                    vec4 qv = qs[h * HD4 + d];
+                    s0[h] += dot(qv, ka);
+                    s1[h] += dot(qv, kb);
+                }
+            }
+            if (j + 1u >= nk) {
+                for (uint h = 0u; h < G; h++) {
+                    s1[h] = -1e30;
+                }
+            }
+        }
+        for (uint h = 0u; h < G; h++) {
+            red[h * NI + i] = max(s0[h], s1[h]);
+        }
+        barrier();
+        if (i < G * 8u) {
+            uint h = i / 8u;
+            uint r0 = h * NI + (i % 8u) * 16u;
+            float v = -1e30;
+            for (uint x = 0u; x < 16u; x++) {
+                v = max(v, red[r0 + x]);
+            }
+            red2[i] = v;
+        }
+        barrier();
+        if (i < G) {
+            float m0 = mxs[i];
+            float v = m0;
+            for (uint x = 0u; x < 8u; x++) {
+                v = max(v, red2[i * 8u + x]);
+            }
+            fac[i] = exp(m0 - v);
+            mxs[i] = v;
+        }
+        barrier();
+        for (uint h = 0u; h < G; h++) {
+            float m = mxs[h];
+            vec2 e = vec2(exp(s0[h] - m), exp(s1[h] - m));
+            sc2[h * NI + i] = e;
+            red[h * NI + i] = e.x + e.y;
+        }
+        barrier();
+        if (i < G * 8u) {
+            uint r0 = (i / 8u) * NI + (i % 8u) * 16u;
+            float v = 0.0;
+            for (uint x = 0u; x < 16u; x++) {
+                v += red[r0 + x];
+            }
+            red2[i] = v;
+        }
+        barrier();
+        if (i < G) {
+            float v = 0.0;
+            for (uint x = 0u; x < 8u; x++) {
+                v += red2[i * 8u + x];
+            }
+            l = l * fac[i] + v;
+        }
+        for (uint h = 0u; h < G; h++) {
+            acc[h] *= fac[h];
+        }
+        uint cnt = min(TK, nk - base);
+        for (uint jj = 0u; jj < cnt; jj += 4u) {
+            uint j2 = base + jj;
+            uint u = dense ? kmin + j2 : (j2 < ns4 ? sel[sb + 1u + j2 / 4u] * 4u : nb * 4u + (j2 - ns4));
+            vec2 v0 = unpackHalf2x16(v1[(u * 2u + kh) * 128u + i]);
+            vec2 va = unpackHalf2x16(v1[(min(u + 1u, pos) * 2u + kh) * 128u + i]);
+            vec2 vb = unpackHalf2x16(v1[(min(u + 2u, pos) * 2u + kh) * 128u + i]);
+            vec2 vc = unpackHalf2x16(v1[(min(u + 3u, pos) * 2u + kh) * 128u + i]);
+            uint si = jj / 2u;
+            for (uint h = 0u; h < G; h++) {
+                vec4 w = vec4(sc2[h * NI + si], sc2[h * NI + si + 1u]);
+                acc[h] += w.x * v0 + w.y * va + w.z * vb + w.w * vc;
+            }
+        }
+        barrier();
+    }
+    if (i < G) {
+        fac[i] = 1.0 / l;
+        lse[qrow + i] = mxs[i] + log(l);
+    }
+    barrier();
+    for (uint h = 0u; h < G; h++) {
+        o1[(qrow + h) * 128u + i] = packHalf2x16(acc[h] * fac[h]);
+    }
+}

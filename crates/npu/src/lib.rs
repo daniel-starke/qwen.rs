@@ -9,12 +9,19 @@
 //! - [`ir`]: a small in-memory IR writer for microbenchmark graphs.
 //! - [`shave`]: kernel compiler, assembler and linker for ACT-SHAVE kernels.
 //! - [`flash`]: Qwen3.8-Flash-Next's host-side pieces (n-gram hash and table).
+//!
+//! **Dormant.** Built with the workspace and kept so the path can come back, but run
+//! by nothing: `qcli` does not use it and no other crate depends on it. Its sizes,
+//! tunings and device shares are those of the previous discrete card (a GTX 1060)
+//! and of models built for the NPU, not of the GPU engines in `chat`.
 
 pub mod engine;
 pub mod farcpu;
+pub mod filemap;
 pub mod flash;
 pub mod ir;
 pub mod mlp;
+pub mod npufile;
 pub mod shave;
 pub mod vis;
 pub mod ze;

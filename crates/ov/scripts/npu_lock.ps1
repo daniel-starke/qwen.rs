@@ -1,9 +1,9 @@
 # Run a command while holding the machine-wide NPU lock (the named mutex
 # `Global\qwen-rs-npu`, the one `crates/ov/src/lock.rs` takes in the NPU
 # engine). Use it for anything that compiles for or runs on the NPU outside
-# `cli`, such as the Python experiments in this directory:
+# `qcli`, such as the Python experiments in `crates/npu/scripts`:
 #
-#   powershell -File crates/ov/scripts/npu_lock.ps1 python crates/ov/scripts/npu_compile.py 16 1024
+#   powershell -File crates/ov/scripts/npu_lock.ps1 python SCRIPT.py ARGS
 #
 # The kernel releases the mutex if this process dies, so a kill cannot leave
 # it stuck.

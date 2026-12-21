@@ -177,7 +177,7 @@ impl Api {
 			}
 		}
 		Err(format!(
-			"could not load the OpenVINO runtime ({LIB_NAME}); pass --ov-lib DIR or set OPENVINO_LIB:\n  {}",
+			"could not load the OpenVINO runtime ({LIB_NAME}); set OPENVINO_LIB:\n  {}",
 			errs.join("\n  ")
 		))
 	}

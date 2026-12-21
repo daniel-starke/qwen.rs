@@ -1,0 +1,44 @@
+[package]
+name = "chat"
+description = "Qwen4-35B-A3B, Qwen3.8-Flash-Next and Qwen3.8-27B on the discrete GPU."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish.workspace = true
+
+[dependencies]
+cardbuild = { path = "../cardbuild" }
+offload = { path = "../offload" }
+quant = { path = "../quant" }
+sampler = { path = "../sampler" }
+tokenizer = { path = "../tokenizer" }
+
+[dev-dependencies]
+imgio = { path = "../imgio" }
+vision = { path = "../vision" }
+
+[features]
+# the engine itself; without it only the model's description is read
+vulkan = ["offload/vulkan", "cardbuild/vulkan"]
+
+[[example]]
+name = "q4load"
+path = "examples/q4load/main.rs"
+required-features = ["vulkan"]
+
+[[example]]
+name = "q4layers"
+path = "examples/q4layers/main.rs"
+required-features = ["vulkan"]
+
+[[example]]
+name = "q35check"
+path = "examples/q35check/main.rs"
+required-features = ["vulkan"]
+
+[lints]
+workspace = true

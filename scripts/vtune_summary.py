@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Summarize a VTune result of `cli` with our own functions named.
+"""Summarize a VTune result of `qcli` with our own functions named.
 
-VTune names system DLLs from their PDBs, but a mingw-built `cli.exe` has none,
+VTune names system DLLs from their PDBs, but a mingw-built `qcli.exe` has none,
 so its functions show as `func@0x140527...`. This script runs `vtune -report`
 on the result and resolves those addresses against the executable's symbol
 table (binutils `nm -n -C`: the function whose start is the closest at or
@@ -10,7 +10,7 @@ below the address; needs a binary that is not stripped, e.g. the
 address can carry an unrelated name of the same code; read such a name as
 "the same machine code as".
 
-Capture (system-wide, from an elevated shell; never launch `cli` under VTune,
+Capture (system-wide, from an elevated shell; never launch `qcli` under VTune,
 its Level Zero interception loses the NPU): start the run, then
 
     vtune -collect xpu-offload -analyze-system -d 40 -knob profile-npu=true \
@@ -21,7 +21,7 @@ its Level Zero interception loses the NPU): start the run, then
 
 Then:
 
-    python scripts/vtune_summary.py RESULT --exe path/to/the/cli.exe [--top N]
+    python scripts/vtune_summary.py RESULT --exe path/to/the/qcli.exe [--top N]
         [--vtune path/to/vtune.exe] [--nm path/to/nm.exe] [--no-summary]
 
 Prints the summary report (elapsed time, GPU time, the hotspots while the GPU

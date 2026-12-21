@@ -85,7 +85,7 @@ pub fn kv_extend(dst: &mut Vec<u16>, src: &[f32]) {
 	}
 	dst.extend(
 		src.iter()
-			.map(|&x| crate::dequant::f32_to_fp16_subnormal(x.clamp(-HALF_MAX, HALF_MAX))),
+			.map(|&x| crate::fp16::f32_to_fp16_subnormal(x.clamp(-HALF_MAX, HALF_MAX))),
 	);
 }
 
@@ -100,7 +100,7 @@ pub fn f32_to_f16_slice(src: &[f32], dst: &mut [u16]) {
 		return;
 	}
 	for (d, &x) in dst.iter_mut().zip(src) {
-		*d = crate::dequant::f32_to_fp16_subnormal(x.clamp(-HALF_MAX, HALF_MAX));
+		*d = crate::fp16::f32_to_fp16_subnormal(x.clamp(-HALF_MAX, HALF_MAX));
 	}
 }
 
@@ -151,7 +151,7 @@ unsafe fn to_half_f16c(src: &[f32], dst: *mut u16) {
 		i += 8;
 	}
 	while i < n {
-		*dst.add(i) = crate::dequant::f32_to_fp16_subnormal(src[i].clamp(-HALF_MAX, HALF_MAX));
+		*dst.add(i) = crate::fp16::f32_to_fp16_subnormal(src[i].clamp(-HALF_MAX, HALF_MAX));
 		i += 1;
 	}
 }
@@ -173,8 +173,7 @@ pub fn attn_causal<T: KvElem>(
 }
 
 /// [`attn_causal`] for KV groups `groups` only (and their query heads); the
-/// rest of `out` is left untouched. The prefill path runs the other groups on
-/// the GPU at the same time (`offload::OffloadManager::attn_prefill`).
+/// rest of `out` is left untouched, so callers can split the groups.
 #[allow(clippy::too_many_arguments)]
 pub fn attn_causal_groups<T: KvElem>(
 	q: &[f32],

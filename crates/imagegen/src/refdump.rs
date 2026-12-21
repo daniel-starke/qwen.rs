@@ -2,7 +2,7 @@
 //! `scripts/h3refdump.py` (`NAME.f32` raw little-endian f32 +
 //! `manifest.json`), and the error measure of the gates.
 
-use npubuild::st::{parse_json, Json};
+use cardbuild::st::{parse_json, Json};
 use std::path::{Path, PathBuf};
 
 pub struct Dumps {

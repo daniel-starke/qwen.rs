@@ -3,9 +3,7 @@
 //!
 //! AVX2 through ggml's `v_expf` (as `ggml_v_silu` does); scalar
 //! `x / (1 + e^-x)` elsewhere and for the tail. ~10x the scalar `f32::exp`
-//! loops they replace, which were most of a decode token's elementwise time
-//! and too slow to run inline on a verify batch (see
-//! `model::forward::small_rows`).
+//! loops.
 
 #[inline]
 fn silu(x: f32) -> f32 {
@@ -47,7 +45,7 @@ pub fn silu_mul_assign(g: &[f32], x: &mut [f32]) {
 
 /// Causal conv1d over one token, then silu: `out[c] = silu(sum_f wt[f * C +
 /// c] * rows[f][c])` with `C = out.len()`. `wt` is the conv kernel
-/// **tap-major** (`[ksz][C]`, the transpose of the GGUF's `[C][ksz]`), so the
+/// **tap-major** (`[ksz][C]`, the transpose of the checkpoint's `[C][ksz]`), so the
 /// sum vectorizes across channels; `rows[f]` is the window row for tap `f`.
 pub fn conv_silu(rows: &[&[f32]], wt: &[f32], out: &mut [f32]) {
 	let c_n = out.len();

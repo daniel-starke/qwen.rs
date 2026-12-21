@@ -5,8 +5,7 @@
 //! keeps the model's state after prompt prefixes so a request prefills only
 //! what no kept state has consumed. Which states to keep, and where, is the
 //! whole problem once memory is short, and this crate decides it the same
-//! way for every backend (the GGUF model, the NPU engines, Flash-Next, and
-//! models to come): a backend hands in its state as **parts** and gets the
+//! way for every backend (the card engines and models to come): a backend hands in its state as **parts** and gets the
 //! same parts back.
 //!
 //! # A state as parts ([`Snap`], [`Layout`])
@@ -201,7 +200,8 @@ pub struct Config {
 	pub half_life: f64,
 	/// Weight of [`Class::Shared`] states.
 	pub shared_weight: f64,
-	/// Tokens between interval checkpoints; 0 = none.
+	/// Tokens between interval checkpoints; 0 = none. By default about what a
+	/// backend prefills in 2.5 s, at least 4096.
 	pub interval: usize,
 	/// The state is row parts alone (attention without recurrent layers):
 	/// any common prefix with a cached state is a hit, the rows cut back.
@@ -224,7 +224,14 @@ impl Config {
 			beta: env_f("QWEN_CACHE_BETA").unwrap_or(0.3),
 			half_life: env_f("QWEN_CACHE_HALF_LIFE").unwrap_or(64.0),
 			shared_weight: env_f("QWEN_CACHE_SHARED_WEIGHT").unwrap_or(2.0),
-			interval: env_f("QWEN_CACHE_INTERVAL").map_or(4096, |v| v as usize),
+			interval: env_f("QWEN_CACHE_INTERVAL").map_or_else(
+				|| {
+					((2.5 * prefill_tok_s) as usize)
+						.next_power_of_two()
+						.max(4096)
+				},
+				|v| v as usize,
+			),
 			rewindable: false,
 			prefill_tok_s,
 		}

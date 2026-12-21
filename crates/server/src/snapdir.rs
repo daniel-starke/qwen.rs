@@ -1,6 +1,6 @@
 //! The files `--prompt-cache-dir` held before the disk tier of
-//! `crates/prefixcache`: one state per file (`*.qwrs`: a GGUF `RunState`,
-//! `*.qwes`: an engine's snapshot), each recording the model it was made
+//! `crates/prefixcache`: one state per file (`*.qwes`: an engine's
+//! snapshot), each recording the model it was made
 //! with (`tag`) and its token run. Read once more at startup, so a restart
 //! after the upgrade does not pay their prefill again: [`import`] hands the
 //! states to the cache, which writes them as packs, and deletes a file once
@@ -12,13 +12,11 @@ use std::io::Write;
 use std::io::{BufReader, Read};
 use std::path::Path;
 
-use model::RunState;
-
 use crate::EngineSnap;
 
-/// A state the directory can hold: the GGUF `RunState`, or an engine's
-/// `EngineSnap`. Each kind has its own file extension, so one directory can
-/// serve both without either deleting the other's files as unreadable.
+/// A state the directory can hold (an engine's `EngineSnap`), by its file
+/// extension: files of other kinds are left alone, not deleted as
+/// unreadable.
 pub trait Persist: Send + Sync + Sized + 'static {
 	const EXT: &'static str;
 	/// (only the tests still write the old format)
@@ -26,20 +24,6 @@ pub trait Persist: Send + Sync + Sized + 'static {
 	fn write_to(&self, w: &mut impl Write, tag: &str, tokens: &[u32]) -> std::io::Result<()>;
 	fn read_header(r: &mut impl Read) -> std::io::Result<(String, Vec<u32>)>;
 	fn read_body(r: &mut impl Read) -> std::io::Result<Self>;
-}
-
-impl Persist for RunState {
-	const EXT: &'static str = "qwrs";
-	#[cfg(test)]
-	fn write_to(&self, w: &mut impl Write, tag: &str, tokens: &[u32]) -> std::io::Result<()> {
-		RunState::write_to(self, w, tag, tokens)
-	}
-	fn read_header(r: &mut impl Read) -> std::io::Result<(String, Vec<u32>)> {
-		RunState::read_header(r)
-	}
-	fn read_body(r: &mut impl Read) -> std::io::Result<Self> {
-		RunState::read_body(r)
-	}
 }
 
 const ENGINE_MAGIC: &[u8; 8] = b"QWENES01";
@@ -200,8 +184,6 @@ mod tests {
 		write("b.qwes", "b", &[1]);
 		let got = import::<EngineSnap>(&dir, "a", &|_| false);
 		assert_eq!(got, vec![(vec![7, 8, 9], snap.clone())]);
-		// a RunState import does not see the engine files
-		assert!(import::<RunState>(&dir, "a", &|_| false).is_empty());
 		// once the new store has it, the old file goes; another model's stays
 		assert!(import::<EngineSnap>(&dir, "a", &|t| t == [7, 8, 9]).is_empty());
 		assert!(!dir.join("a.qwes").exists() && dir.join("b.qwes").exists());

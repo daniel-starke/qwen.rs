@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Summarize a samply profile of `cli` by CPU time, with our own frames symbolized.
+"""Summarize a samply profile of `qcli` by CPU time, with our own frames symbolized.
 
-samply symbolizes system DLLs (PDB) but not a mingw-built `cli.exe`, whose
+samply symbolizes system DLLs (PDB) but not a mingw-built `qcli.exe`, whose
 debug info is DWARF. This script resolves those frames with binutils
 `addr2line` (inline chains included, each frame tagged with its source file
 and line), then prints, per time window, the CPU time by thread kind, by leaf
@@ -12,18 +12,18 @@ Build a binary that carries symbols, in its own target directory so the
 shipped `target/deploy` is not touched:
 
     CARGO_PROFILE_DEPLOY_DEBUG=line-tables-only CARGO_PROFILE_DEPLOY_STRIP=false \
-    CARGO_TARGET_DIR=<prof-target> cargo build --profile deploy -p cli --features vulkan
+    CARGO_TARGET_DIR=<prof-target> cargo build --profile deploy -p qcli --features vulkan
 
 Record (samply asks for elevation once on Windows; ETW needs it):
 
-    samply record -s --unstable-presymbolicate -o run.json.gz -- <prof-target>/deploy/cli.exe MODEL --serve ...
+    samply record -s --unstable-presymbolicate -o run.json.gz -- <prof-target>/deploy/qcli.exe MODEL --serve ...
 
 `--unstable-presymbolicate` writes `run.json.syms.json` beside the profile;
 without it system frames show as `lib.dll` only.
 
 Then:
 
-    python scripts/samply_summary.py run.json.gz [--exe <prof-target>/deploy/cli.exe]
+    python scripts/samply_summary.py run.json.gz [--exe <prof-target>/deploy/qcli.exe]
         [--window NAME=START:END]... [--marks FILE] [--top N] [--folded OUT.txt]
 
 Windows: `--window decode=12.5:40` is seconds since the profile's start;
@@ -183,8 +183,8 @@ def main():
     ap.add_argument('profile')
     ap.add_argument('--exe', help='the profiled binary with DWARF (default: its path in the profile)')
     ap.add_argument('--addr2line', default='addr2line')
-    ap.add_argument('--process', default='cli',
-                    help='process name to keep, with or without .exe (default cli)')
+    ap.add_argument('--process', default='qcli',
+                    help='process name to keep, with or without .exe (default qcli)')
     ap.add_argument('--window', action='append', default=[], metavar='NAME=START:END')
     ap.add_argument('--marks', help='file of "NAME START END" lines, Unix epoch seconds')
     ap.add_argument('--top', type=int, default=30)

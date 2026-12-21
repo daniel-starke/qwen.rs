@@ -7,7 +7,7 @@ slots and assigns the machine's registers.
 
 ```
 cargo build --release -p npu --example shave
-shave build KERNEL.sk OUT.elf [-DNAME=VALUE ...] [--asm OUT.s]
+shave build KERNEL.sk OUT.elf [-DNAME=VALUE ...] [--asm OUT.s] [--entry NAME] [--comment TEXT]
 ```
 
 `OUT.elf` is the linked kernel (`NPU.md` §3.9). `--asm` also writes the
@@ -15,7 +15,8 @@ assembly the compiler produced, and the tool prints the cycles per round of
 every run-time loop. Sources end in `.sk`, and the kernels in `shave/` are the
 models, namely `softmax_lse.sk`, `softmax_q8.sk` (u8 output, measured, not in a
 shipped graph), `gnorm.sk` (f32 path, stack arrays, strides),
-`trinv.sk` (run-time trip counts, one body compiled for two widths).
+`trinv.sk` (run-time trip counts, one body compiled for two widths),
+`hcmix.sk`, `l2n.sk` and `rowq.sk`.
 
 **What is C and what is not.** The syntax, the preprocessor directives, the
 types' meaning, the operators, pointer arithmetic, `restrict`, the control
@@ -190,8 +191,8 @@ variable inside loops).
 | `float4 v`, `int4 v` | `v[k]` | `CMU.CP.32` gives lane `k` as a `float` / `int` | 1 |
 
 `/` and `%`, unary `-`, `~` and `!` work on constants only (`0 - x` for a
-negation). There is no `int >>` (the SHAVE's arithmetic shift is not in the
-instruction table yet), so use `u32`. `half8 *` multiplies treat f16 subnormal
+negation). There is no scalar `int >>` (scalars have only the logical shift;
+`int4` vectors shift arithmetically), so use `u32`. `half8 *` multiplies treat f16 subnormal
 inputs as zero. A lane cannot be assigned.
 
 **Memory.** `p[k]` and `*p` with `k` a constant are a load as a value and a store
@@ -371,7 +372,7 @@ bound read from the tensor's data is such a loop.
    §5. Transcendentals are exact in it and within 6e-4 on the device.
 2. **On the NPU.** The kernel runs as the carrier op's ELF in a one-op graph
    (compiler patch 0008, `NPU_RS_KERNEL_DIR`). `scripts/sktest.py` does it
-   for the three kernels' carriers (`--kernel softmax|gnorm|trinv`), comparing the output
+   for the four kernels' carriers (`--kernel softmax|gnorm|trinv|rowq`), comparing the output
    against numpy and against another build, and the kernel's time from the
    profile.
 
@@ -437,7 +438,7 @@ passes.
 file      = { directive | constant | assert } function
 function  = [ "static" ] [ "inline" ] "void" NAME "(" type [ "*" ] NAME ")" block
 constant  = "const" type NAME "=" cexpr ";"      (u32 / int; float / half: a floating cexpr)
-assert    = "_Static_assert" "(" cexpr [ "," STRING ] ")" ";"
+assert    = ( "_Static_assert" | "static_assert" ) "(" cexpr [ "," STRING ] ")" ";"
 block     = "{" { stmt } "}"
 stmt      = block | decl ";" | simple ";" | assert | ";"
           | "if" "(" expr ")" stmt [ "else" stmt ]
@@ -446,7 +447,7 @@ stmt      = block | decl ";" | simple ";" | assert | ";"
           | "do" stmt "while" "(" expr ")" ";"
 decl      = [ "const" ] [ "register" ] type declarator { "," declarator }
 declarator= [ "*" ] [ "const" ] [ "restrict" ] NAME [ "[" cexpr "]" ] [ "=" expr ]
-type      = "void" | "u8" | "u32" | "unsigned" | "int" | "half" | "float"
+type      = "void" | "u8" | "char" | "u32" | "unsigned" | "int" | "half" | "float"
           | "half8" | "float4" | "int4"
 simples   = simple { "," simple }
 simple    = lvalue ( "=" | "+=" | "-=" | "*=" | "&=" | "|=" | "^=" | "<<=" | ">>=" ) expr

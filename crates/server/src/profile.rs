@@ -1,7 +1,7 @@
 //! Generation profiles: the sampling and decode settings a request gets
 //! when it does not name its own, per thinking mode and context depth.
 //!
-//! A profile is a text file (`cli MODEL --profile FILE`, `QWEN_PROFILE`, or
+//! A profile is a text file (`qcli MODEL --profile FILE`, `QWEN_PROFILE`, or
 //! `<model>.profile` beside the model file) of `key = value` lines in
 //! sections; `#` starts a comment:
 //!
@@ -16,18 +16,19 @@
 //!
 //! A mode section holds the sampling defaults (`temperature`, `top_p`,
 //! `top_k`, `min_p`, `presence_penalty`, `frequency_penalty`,
-//! `repetition_penalty`) and any `QWEN_*` decode knob read through
-//! `quant::knob` (draft counts, cut-offs, context-draft match lengths,
-//! Flash-Next's MTP cost model; `crates/cli/README.md`). For a request the sections
+//! `repetition_penalty`) and the `QWEN_*` decode knobs read per request
+//! (`quant::knob::KNOBS` marks them: draft counts, cut-offs, context-draft
+//! rules, coupled sampling; `crates/qcli/README.md`). For a request the sections
 //! that apply are layered by depth, a mode's section over `[@N]` at the same
 //! depth; values the request itself sets (`temperature`, ...) win over all
 //! of them, and a `QWEN_*` variable set in the shell wins over the file.
 //!
-//! `cli MODEL --tune-profile OUT` measures the decode knobs on this machine
+//! `qcli MODEL --tune-profile OUT` measures the decode knobs on this machine
 //! and writes such a file (`tune.rs`).
 //!
-//! **Built-in defaults** (no file) are the model cards' sampling sets, which
-//! are the same for Qwen3.8-27B and Qwen3.8-Flash-Next: thinking
+//! **Built-in defaults** (no file) are the model cards' sampling sets, from
+//! the chat family's descriptor (`tokenizer::chat::Format::sampling`; the
+//! same for Qwen3.8 and Qwen4 today): thinking
 //! temperature 1.0 / top-p 0.95 / top-k 20, no penalties; non-thinking
 //! 0.7 / 0.8 / 20 with `presence_penalty` 1.5. The penalty applies to the
 //! generated tokens only, and was checked against what agentic coding has
@@ -37,6 +38,7 @@
 
 use sampler::SampleParams;
 use std::path::{Path, PathBuf};
+use tokenizer::chat::Family;
 
 /// The sampling keys a mode section may set, in file order.
 pub const SAMPLING_KEYS: [&str; 7] = [
@@ -47,33 +49,6 @@ pub const SAMPLING_KEYS: [&str; 7] = [
 	"presence_penalty",
 	"frequency_penalty",
 	"repetition_penalty",
-];
-
-/// The decode knobs read per request through `quant::knob` (a profile
-/// may set others in `[load]` only).
-pub const KNOWN: [&str; 22] = [
-	"QWEN_MTP_N",
-	"QWEN_MTP_PMIN",
-	"QWEN_DFLASH_N",
-	"QWEN_DFLASH_PMIN",
-	"QWEN_SUFFIX_MIN",
-	"QWEN_SUFFIX_ENGINE_MIN",
-	"QWEN_SUFFIX_PLAIN_MIN",
-	"QWEN_SUFFIX_EV",
-	"QWEN_NPU_MTP_CTX",
-	"QWEN_FLASH_MTP_N",
-	"QWEN_FLASH_MTP_PMIN",
-	"QWEN_FLASH_MTP_PSCALE",
-	"QWEN_FLASH_MTP_COST",
-	"QWEN_FLASH_MTP_AUTO",
-	"QWEN_FLASH_MTP_CAL",
-	"QWEN_FLASH_MTP_EARLY",
-	"QWEN_FLASH_MTP_CTX",
-	"QWEN_FLASH_COUPLED",
-	"QWEN_FLASH_COUPLED_TAU",
-	"QWEN_FLASH_WAVES",
-	"QWEN_FLASH_WAVES_MIN",
-	"QWEN_FLASH_WAVE_PIPE",
 ];
 
 #[derive(Clone, Debug, PartialEq)]
@@ -93,6 +68,8 @@ pub struct Profile {
 	sections: Vec<Section>,
 	/// Where it was read from, for the startup line.
 	pub source: Option<PathBuf>,
+	/// The chat family of the model, whose sampling is the built-in one.
+	pub family: Family,
 }
 
 /// What a request gets from the profile.
@@ -104,12 +81,8 @@ pub struct Resolved {
 }
 
 /// The built-in sampling of a mode (the model cards').
-pub fn builtin_params(think: bool) -> SampleParams {
-	if think {
-		SampleParams::thinking()
-	} else {
-		SampleParams::instruct()
-	}
+pub fn builtin_params(family: Family, think: bool) -> SampleParams {
+	family.format().sampling(think)
 }
 
 /// `params` with the sampling key `k` set to `v`.
@@ -210,7 +183,7 @@ impl Profile {
 			}
 			if !k.starts_with("QWEN_") {
 				set_param(&mut SampleParams::default(), &k, &v).map_err(err)?;
-			} else if !KNOWN.contains(&k.as_str()) {
+			} else if !quant::knob::per_request(&k) {
 				return Err(err(format!(
 					"{k} is not read per request (put load-time variables in [load])"
 				)));
@@ -230,8 +203,8 @@ impl Profile {
 		Ok(p)
 	}
 
-	/// The profile file beside `model` (`X.gguf` / `X.npu` -> `X.profile`;
-	/// an OpenVINO export directory -> `DIR/qwen-rs.profile`), if it exists.
+	/// The profile file beside `model` (`X.card` -> `X.profile`;
+	/// a model directory -> `DIR/qwen-rs.profile`), if it exists.
 	pub fn beside(model: &str) -> Option<PathBuf> {
 		let m = Path::new(model);
 		let p = if m.is_dir() {
@@ -246,7 +219,7 @@ impl Profile {
 	/// tokens: the built-in sampling, then every section that applies, by
 	/// depth, a mode's over `[@N]` of the same depth.
 	pub fn resolve(&self, think: bool, depth: usize) -> Resolved {
-		let mut params = builtin_params(think);
+		let mut params = builtin_params(self.family, think);
 		let mut knobs: Vec<(String, String)> = Vec::new();
 		let mut secs: Vec<&Section> = self
 			.sections
@@ -287,17 +260,6 @@ impl Profile {
 		}
 		p.sections.retain(|s| !s.vals.is_empty());
 		p
-	}
-
-	/// The largest value any section gives the knob `name` (the `--mtp`
-	/// capacity a profile's `QWEN_MTP_N` needs).
-	pub fn max_knob(&self, name: &str) -> Option<usize> {
-		self.sections
-			.iter()
-			.flat_map(|s| &s.vals)
-			.filter(|(k, _)| k == name)
-			.filter_map(|(_, v)| v.parse().ok())
-			.max()
 	}
 
 	/// Append a section (for the tuner's writer).
@@ -373,28 +335,28 @@ mod tests {
 
 	const TEXT: &str = "# test\n\
 		[load]\n\
-		QWEN_FLASH_HEAD_SPLIT = 12\n\
+		QWEN_KV_VRAM = 12\n\
 		[think]\n\
 		temperature = 0.9\n\
-		QWEN_FLASH_MTP_N = 4\n\
+		QWEN_MTP_N = 4\n\
 		[nothink]\n\
 		presence_penalty = 1.5 # the card's\n\
 		[@32768]\n\
-		QWEN_FLASH_MTP_N = 5\n\
+		QWEN_MTP_N = 5\n\
 		QWEN_SUFFIX_ENGINE_MIN = 9\n\
 		[think@32768]\n\
-		QWEN_FLASH_MTP_N = 6\n";
+		QWEN_MTP_N = 6\n";
 
 	#[test]
 	fn layers_by_mode_and_depth() {
 		let p = Profile::parse(TEXT).unwrap();
-		assert_eq!(p.load, vec![("QWEN_FLASH_HEAD_SPLIT".into(), "12".into())]);
+		assert_eq!(p.load, vec![("QWEN_KV_VRAM".into(), "12".into())]);
 		let knob =
 			|r: &Resolved, k: &str| r.knobs.iter().find(|(x, _)| x == k).map(|(_, v)| v.clone());
 		let t0 = p.resolve(true, 100);
 		assert_eq!(t0.params.temperature, 0.9);
 		assert_eq!(t0.params.top_p, 0.95);
-		assert_eq!(knob(&t0, "QWEN_FLASH_MTP_N").as_deref(), Some("4"));
+		assert_eq!(knob(&t0, "QWEN_MTP_N").as_deref(), Some("4"));
 		let n0 = p.resolve(false, 100);
 		assert_eq!(
 			n0.params,
@@ -406,10 +368,10 @@ mod tests {
 		assert!(n0.knobs.is_empty());
 		// a mode's section beats [@N] at the same depth, both beat shallower
 		let t1 = p.resolve(true, 40000);
-		assert_eq!(knob(&t1, "QWEN_FLASH_MTP_N").as_deref(), Some("6"));
+		assert_eq!(knob(&t1, "QWEN_MTP_N").as_deref(), Some("6"));
 		assert_eq!(knob(&t1, "QWEN_SUFFIX_ENGINE_MIN").as_deref(), Some("9"));
 		let n1 = p.resolve(false, 40000);
-		assert_eq!(knob(&n1, "QWEN_FLASH_MTP_N").as_deref(), Some("5"));
+		assert_eq!(knob(&n1, "QWEN_MTP_N").as_deref(), Some("5"));
 	}
 
 	/// The shipped profiles parse and set only known knobs.
@@ -423,7 +385,7 @@ mod tests {
 				let prof = Profile::read(&p).unwrap();
 				for t in [false, true] {
 					for (k, _) in prof.resolve(t, 1 << 20).knobs {
-						assert!(KNOWN.contains(&k.as_str()), "{}: {k}", p.display());
+						assert!(quant::knob::per_request(&k), "{}: {k}", p.display());
 					}
 				}
 				n += 1;

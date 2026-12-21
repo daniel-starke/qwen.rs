@@ -11,8 +11,8 @@
 //! these sizes. MiniMax-H3-Image builds its [`Cond`]s at its own sizes.
 
 use crate::te::VisionRows;
+use cardbuild::st::{parse_json, Checkpoint, Json};
 use imgio::pil;
-use npubuild::st::{parse_json, Checkpoint, Json};
 use std::path::Path;
 
 /// Python's `round` (half to even).
@@ -102,49 +102,48 @@ fn pixel_bounds(dir: &Path) -> (usize, usize) {
 	)
 }
 
-/// The tower's attention on the cores, for the NPU tower.
-struct CoreAttn(vision::VisionConfig);
-
-impl npu::vis::VisAttn for CoreAttn {
-	fn attend(
-		&mut self,
-		_n: usize,
-		qkv: &[u8],
-		hw: &[(u32, u32)],
-		out: &mut [u8],
-	) -> Result<(), String> {
-		vision::tower::attend_f16(&self.0, hw, qkv, out);
-		Ok(())
-	}
-	fn name(&self) -> String {
-		"cores".into()
-	}
+/// Run the text encoder's vision tower (with its deepstack mergers) over
+/// the conditions on the cores, in f32 (the reference); `ck` is the text
+/// encoder's checkpoint.
+pub fn vision_rows(dir: &Path, ck: &Checkpoint, conds: &[Cond]) -> Result<VisionRows, String> {
+	let m = cardbuild::vis::model_deepstack(ck)?;
+	rows_by(
+		dir,
+		&m.cfg,
+		m.deepstack.len(),
+		conds,
+		&mut |patches, grid| Ok(vision::tower::forward_deep(&m, patches, grid)),
+	)
 }
 
-/// Run the text encoder's vision tower (with its deepstack mergers) over
-/// the conditions; `ck` is the text encoder's checkpoint. With `npu` (an
-/// `image.npu`'s `vision` set) the per-patch work runs on the NPU, the
-/// attention on the cores; else all of it on the cores.
-pub fn vision_rows(
+/// [`vision_rows`] with the tower on the discrete GPU; `pos_w` is its learned
+/// position grid.
+#[cfg(feature = "vulkan")]
+pub fn vision_rows_card(
 	dir: &Path,
 	ck: &Checkpoint,
 	conds: &[Cond],
-	mut npu: Option<&mut npu::vis::NpuVision>,
+	(tower, ndeep, pos_w): (&mut chat::vision::Tower, usize, &[f32]),
 ) -> Result<VisionRows, String> {
-	let m = match npu {
-		Some(_) => None,
-		None => Some(npubuild::vis::model_deepstack(ck)?),
-	};
-	let cfg = match &m {
-		Some(m) => m.cfg.clone(),
-		None => npubuild::vis::config_any(ck)?,
-	};
-	let ndeep = match (&m, npu.as_deref()) {
-		(Some(m), _) => m.deepstack.len(),
-		(None, Some(n)) => n.cfg.deep.len(),
-		_ => 0,
-	};
-	let c = &cfg;
+	let c = cardbuild::vis::config_any(ck)?;
+	rows_by(dir, &c, ndeep, conds, &mut |patches, grid| {
+		let pos = vision::tower::position_embedding(&c, pos_w, grid);
+		let hw = vision::patch_positions(grid, c.merge_size);
+		tower.encode_deep(patches, &pos, &hw)
+	})
+}
+
+/// A tower: an image's patches to its embeddings and each deepstack merger's.
+type Encode<'a> =
+	dyn FnMut(&[f32], &vision::Grid) -> Result<(Vec<f32>, Vec<Vec<f32>>), String> + 'a;
+
+fn rows_by(
+	dir: &Path,
+	c: &vision::VisionConfig,
+	ndeep: usize,
+	conds: &[Cond],
+	encode: &mut Encode,
+) -> Result<VisionRows, String> {
 	let per_token = (c.patch_size * c.merge_size).pow(2);
 	let (min_px, max_px) = pixel_bounds(dir);
 	let mut rows = VisionRows {
@@ -169,15 +168,7 @@ pub fn vision_rows(
 			c.mean,
 			c.std,
 		);
-		let (e, deep) = match (&m, npu.as_deref_mut()) {
-			(Some(m), _) => vision::tower::forward_deep(m, &patches, &grid),
-			(None, Some(n)) => {
-				let pos = vision::tower::position_embedding(c, &n.pos_w, &grid);
-				let hw = vision::patch_positions(&grid, c.merge_size);
-				n.encode_deep(&patches, &pos, &hw, &mut CoreAttn(c.clone()))?
-			}
-			_ => unreachable!(),
-		};
+		let (e, deep) = encode(&patches, &grid)?;
 		rows.embeds.extend(e);
 		for (d, f) in rows.deep.iter_mut().zip(deep) {
 			d.extend(f);

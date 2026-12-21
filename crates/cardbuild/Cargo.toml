@@ -1,0 +1,38 @@
+[package]
+name = "cardbuild"
+description = "Builds the models for the discrete GPU from their BF16 checkpoints, with their float references."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish.workspace = true
+
+# Builds every file a model for the discrete GPU (`qcli MODEL.card` with an
+# `arch` for the card) needs from the BF16 checkpoint: calibration on a float
+# reference forward, weights in the trellis code, the tokenizer, the
+# embedding, the n-gram table and the vision tower.
+[dependencies]
+quant = { path = "../quant" }
+offload = { path = "../offload" }
+tokenizer = { path = "../tokenizer" }
+vision = { path = "../vision" }
+
+[dev-dependencies]
+imgio = { path = "../imgio" }
+
+[features]
+vulkan = ["offload/vulkan"]
+
+# its checks run the card's forward (`qwen4::oncard`)
+[[example]]
+name = "nbcheck"
+required-features = ["vulkan"]
+
+[build-dependencies]
+miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
+
+[lints]
+workspace = true

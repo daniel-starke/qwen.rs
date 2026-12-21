@@ -68,10 +68,10 @@ package power budget are shared.
 
 The kernel compiler, the assembler and the linker are ours
 (`crates/npu/src/shave`, command line `cargo run --release -p npu --example
-shave -- build KERNEL.sk|KERNEL.s OUT.elf`), and building a kernel needs no
+shave -- build KERNEL.sk|KERNEL.s OUT.elf [--entry NAME] [--comment TEXT]`), and building a kernel needs no
 vendor tool. The kernels are written in the kernel language (`SHAVE-DSL.md`,
 `shave/softmax_lse.sk`, `gnorm.sk`, `trinv.sk`, `softmax_q8.sk`,
-`hcmix.sk`, `l2n.sk`). The compiler schedules the bundles, keeps the latencies and the
+`hcmix.sk`, `l2n.sk`, `rowq.sk`). The compiler schedules the bundles, keeps the latencies and the
 rules of §3.2 and assigns the registers, and `npu::shave::mach` runs the
 result on the host with the processor's timing. The encoding is in §3.10.
 Limits of the assembler and the linker:
@@ -84,7 +84,7 @@ Limits of the assembler and the linker:
   a number it is), and an ignored trailing operand (`VAU.DP4A v v v 4` is
   `VAU.DP4A v v v V_ACC0`).
 - It checks resource conflicts between cycles (`conflicts.tbl`) only among
-  the 106 forms the kernels and the kernel language use, and no latencies.
+  the forms the kernels and the kernel language use, and no latencies.
 - The linker takes objects, not archives, so a kernel cannot call into a
   library.
 
@@ -106,10 +106,14 @@ programming-language syntax, data formats) are not protected expression
 
 Rules that keep it so:
 
-- **Nothing of the vendor's in the tree.** There are no tool binaries, libraries,
-  headers, source, scripts that drive them, generated assembly, objects or
-  byte dumps of their output, error texts, internal names or version
-  strings, and no instructions for obtaining the tools.
+- **No artifacts of the vendor's SHAVE toolchain in the tree.** There are no
+  tool binaries, libraries, headers, source, scripts that drive them,
+  generated assembly, objects or byte dumps of their output, error texts,
+  internal names or version strings, and no instructions for obtaining the
+  tools. The rule covers that proprietary toolchain only: the public,
+  Apache-licensed `npu_compiler` and the NPU driver are documented as any
+  public dependency is (versions, pass names, its messages, how to build
+  it; `compiler-patches/README.md`, `scripts/vpuxc.ps1`).
 - Tests hold the toolchain against **its own recorded output**
   (`tests/shave.rs`, `isa.samples`) and against numerical references in
   the emulator (`tests/shave_dsl.rs`). The ground truth is the device
@@ -263,9 +267,9 @@ gives lanes `(1 | v2[0], v2[1], ~v1[2] | v2[2], v1[3] | v2[3])`.
 
 ### 3.7 Mnemonics
 
-The target has 1495 mnemonics, and there are no 256- or 512-bit forms. All
-1495 are in `src/shave/isa.tbl` with every operand list they take
-(`BRU.NOP` and `BRU.INC` are names of `NOP`), so
+The target has 1495 mnemonics, and there are no 256- or 512-bit forms. 1493
+are in `src/shave/isa.tbl` with every operand list they take; the other two,
+`BRU.NOP` and `BRU.INC`, are names of `NOP`, which the assembler encodes itself (`asm.rs`). So
 that file is the full list of what the table below summarizes. Named
 registers (`CMU.CPTI i1 C_CMU0`) are `T0`-`T31`, also called `B_IP_0` `B_LBEG`
 `B_LEND` `B_MREPS` `B_STATE` `B_RFB` `V_ACC00`-`V_ACC03` `V_ACC10`-`V_ACC13`

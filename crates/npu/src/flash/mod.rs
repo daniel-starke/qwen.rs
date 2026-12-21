@@ -6,6 +6,7 @@
 //! - [`engine`]: the model on the NPU (prefill graphs, expert jobs).
 //! - [`idx`]: a prefill attention layer's block indexer scores on the NPU.
 //! - [`gpudec`]: a decode step's dense layers on a discrete GPU.
+//! - [`mrope`]: the rotary positions of a sequence with images.
 //! - [`mtp`]: the MTP head (drafts for the verify steps) on the cores.
 
 pub mod cpuexp;
@@ -14,6 +15,7 @@ pub mod far;
 pub mod gpudec;
 pub mod idx;
 mod kvcol;
+pub mod mrope;
 pub mod mtp;
 pub mod ngram;
 
