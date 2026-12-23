@@ -1,4 +1,4 @@
-//! `qcli --mcp-stdio [URL]`: an MCP stdio transport in front of the server's
+//! `qcli --mcp-stdio [URL] [--api-key KEY]`: an MCP stdio transport in front of the server's
 //! Streamable HTTP endpoint (`URL/mcp`), for clients that only start
 //! commands. Each line on stdin is one JSON-RPC message, POSTed as is; a
 //! JSON answer is written to stdout as one line, an SSE answer as one line
@@ -15,6 +15,32 @@ struct Target {
 	addr: String,
 	host: String,
 	path: String,
+	/// For a server started with `--api-key`.
+	key: Option<String>,
+}
+
+/// The arguments after `--mcp-stdio`: `[URL] [--api-key KEY]`, in any order.
+fn options(args: &[String]) -> Result<Target, String> {
+	let (mut url, mut key) = (None, None);
+	let mut args = args.iter();
+	while let Some(a) = args.next() {
+		if a == "--api-key" {
+			let k = args
+				.next()
+				.ok_or("missing required argument for --api-key")?;
+			// (the server's rule for keys, which also fits a header)
+			server::ApiKeys::default().add(k)?;
+			key = Some(k.clone());
+		} else if url.is_none() && !a.starts_with('-') {
+			url = Some(a.as_str());
+		} else {
+			return Err(format!(
+				"--mcp-stdio wants [URL] [--api-key KEY], got {a:?}"
+			));
+		}
+	}
+	let t = target(url.unwrap_or("http://127.0.0.1:8080"))?;
+	Ok(Target { key, ..t })
 }
 
 fn target(url: &str) -> Result<Target, String> {
@@ -39,6 +65,7 @@ fn target(url: &str) -> Result<Target, String> {
 		addr,
 		host: hostport.to_string(),
 		path,
+		key: None,
 	})
 }
 
@@ -52,8 +79,12 @@ fn post(
 ) -> Result<Option<String>, String> {
 	let mut s = TcpStream::connect(&t.addr).map_err(|e| format!("{}: {e}", t.addr))?;
 	let sid = session.map_or(String::new(), |s| format!("Mcp-Session-Id: {s}\r\n"));
+	let auth = t
+		.key
+		.as_ref()
+		.map_or(String::new(), |k| format!("Authorization: Bearer {k}\r\n"));
 	let req = format!(
-		"POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nMCP-Protocol-Version: 2025-06-18\r\n{sid}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+		"POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nMCP-Protocol-Version: 2025-06-18\r\n{sid}{auth}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
 		t.path,
 		t.host,
 		body.len()
@@ -142,7 +173,8 @@ fn post(
 	if !sse {
 		let s = String::from_utf8_lossy(&data);
 		let s = s.trim();
-		if s.starts_with('{') {
+		// (a 401 is the server's, no JSON-RPC message)
+		if s.starts_with('{') && code != 401 {
 			out(s);
 		} else if code >= 400 {
 			return Err(format!("HTTP {code}: {s}"));
@@ -152,8 +184,8 @@ fn post(
 }
 
 /// Run the bridge until stdin closes; the exit code.
-pub fn main(url: &str) -> i32 {
-	let t = match target(url) {
+pub fn main(args: &[String]) -> i32 {
+	let t = match options(args) {
 		Ok(t) => Arc::new(t),
 		Err(e) => {
 			eprintln!("error: {e}");
@@ -215,5 +247,25 @@ mod tests {
 		assert_eq!(target("http://h:1/mcp").unwrap().path, "/mcp");
 		assert_eq!(target("http://h/x/").unwrap().path, "/x/mcp");
 		assert!(target("https://h").is_err());
+	}
+
+	#[test]
+	fn arguments() {
+		let of = |a: &[&str]| {
+			let a: Vec<String> = a.iter().map(|s| s.to_string()).collect();
+			options(&a).map(|t| (t.addr, t.key))
+		};
+		let k = Some("k".to_string());
+		assert_eq!(of(&[]), Ok(("127.0.0.1:8080".into(), None)));
+		assert_eq!(of(&["http://h:1"]), Ok(("h:1".into(), None)));
+		for a in [
+			["http://h:1", "--api-key", "k"],
+			["--api-key", "k", "http://h:1"],
+		] {
+			assert_eq!(of(&a), Ok(("h:1".into(), k.clone())));
+		}
+		assert!(of(&["--api-key"]).is_err());
+		assert!(of(&["--api-key", "a\r\nb"]).is_err());
+		assert!(of(&["http://h:1", "http://h:2"]).is_err());
 	}
 }

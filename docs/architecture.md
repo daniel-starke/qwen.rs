@@ -30,13 +30,14 @@ used.
 | crate | role |
 |---|---|
 | `quant` | Host-side support: the worker pool, f16 conversion, the f32 reference kernels of the float models (attention, activations), run-time knobs, timing, energy and CPU-time meters, progress lines, calibration fits, state snapshots and the recycling allocator. |
-| `offload` | The discrete GPU through raw `ash`: the device the engines, builds and image models run their kernels on (`card`) and the process' VRAM plan (`vram`). |
+| `offload` | The discrete GPU through raw `ash`: the device the engines, builds, image models and music run their kernels on (`card`) and the process' VRAM plan (`vram`). |
 | `tokenizer` | Byte-level BPE from a checkpoint's `tokenizer.json`, the streaming decoder, and the chat families: each one's descriptor (`tokenizer::chat`: its turn, think, call and image tokens, the tokens that end a reply, its thinking levels and the names requests and `--think` give them, where system messages go, the model cards' sampling) and its renderer (Qwen3.8's template, Qwen4's segments). |
 | `sampler` | Temperature, top-k, top-p, min-p, repetition / presence / frequency penalties (on the generated tokens only). |
 | `imgio` / `vision` | Image decoding and resampling, the preprocessing of the Qwen3-VL vision tower and its f32 reference, and the placeholder run of an image in a prompt. See [vision.md](vision.md). |
 | `server` | Thread-per-connection HTTP/1.1, a hand-written JSON codec, the two chat APIs, tool use, context drafts, profiles, MCP and the Images API. Each chat family is one implementation of a small trait (render a request, the prefixes other conversations share, take a reply apart); the code around it takes its tokens from the family's descriptor. No third-party runtime dependencies. See [server.md](server.md). |
 | `prefixcache` | The prefix cache of every engine, with states as parts, KV in shared pages, checkpoints, cost-based eviction and the disk tier. |
 | `imagegen` | Image generation: Qwen-Image-2.1 (`qimage`, [image.md](image.md)) and MiniMax-H3-Image (`h3`, [h3image.md](h3image.md)), each with its configs, f32 reference forward, card backend and its build, over shared parts at the root (the job interface, the Qwen3-VL text encoder, condition images, ops, the card's layers). |
+| `musicgen` | Music generation with ACE Music v1 Flash ([music.md](music.md)): the stages of its language model, which runs on `chat`'s engine for Qwen3.8-27B, its transformer and decoder with their kernels, the noise filter behind the decoder, loudness and sound files, what is played as a MIDI file, and its build. |
 | `chat` | The engines that need the discrete GPU alone. Qwen3.8-27B's is `qwen35` ([qwen38-27b.md](qwen38-27b.md)), the rest is that for Qwen4-35B-A3B and Flash-Next: its loader (the VRAM plan, the routed experts in RAM and VRAM and their exchange), the prefill, the decode and its drafts in sequences of up to 1048576 positions, with keys and values in RAM beyond 32768, and the states for the prefix cache. Both engines share the bookkeeping of calls that drafts can take back in part and of the MTP layer's pending positions (`pending`). |
 | `npu` | The NPU engines through Level Zero (the 27B's in `engine.rs`, Qwen3.8-Flash-Next's in `flash/`) and the SHAVE kernel toolchain (`crates/npu/NPU.md`, `crates/npu/SHAVE-DSL.md`). Kept in the tree and built with it, but `qcli` does not run them and no other crate depends on it. |
 | `cardbuild` | `qcli BF16_DIR --card-build OUT`: the chat models' builds for the discrete GPU (calibration and the trellis code, on the card, with the cores as the reference), picked by the checkpoint's configs; their float references and reference points. |
@@ -54,7 +55,7 @@ concrete code per engine.
 - **The card file.** A build writes a text file of `key = value` lines that
   names its parts (`cardbuild::cardfile`). Its contents say what it is, its
   name does not count: `arch = qwen4` or `arch = qwen35` is a chat model
-  (`model.card`), a `checkpoint` line is an image model (`image.card`),
+  (`model.card`), `arch = music` is ACE Music (`music.card`), a `checkpoint` line without an `arch` is an image model (`image.card`),
   anything else is refused with the reason. Each chat `Arch` declares the keys
   it needs and those it may have (`chat::config`); the parser checks the file
   against that declaration.
@@ -111,7 +112,9 @@ The checkpoint's architecture is `qwen35`, a hybrid model:
 `chat::qwen35` runs it with Qwen4-35B-A3B's kernels where the layers
 agree: every weight in VRAM in a trellis code of 4 bits, keys and values int8
 in pages that go to RAM when VRAM is full, drafts from the DFlash2 drafter or
-the MTP layer. See [qwen38-27b.md](qwen38-27b.md).
+the MTP layer. See [qwen38-27b.md](qwen38-27b.md). It also runs Loyal-6GB, a ternary
+model made from the 27B, straight from its GGUF: the loader puts the weights in the kernels' order on the
+card ([loyal.md](loyal.md)).
 
 All kernels are GLSL compiled offline to SPIR-V and embedded (each crate's
 `src/shaders/build.sh`, which also writes `spv.sha256`: a test fails when a

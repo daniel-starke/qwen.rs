@@ -4,15 +4,18 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::Mutex;
 
+use cardbuild::loyal::reference::Loyal;
 use cardbuild::qwen35::build::{CONFIG, HEAD};
-use cardbuild::qwen35::drafter;
+use cardbuild::qwen35::{drafter, looped};
 use cardbuild::qwen4::{layer, layer_path};
 use cardbuild::refm::Dims;
 use cardbuild::st::{parse_json, Checkpoint};
 use offload::card::{Buf, Card};
 use quant::ltime::span;
 
+use super::loyal;
 use crate::config::Config;
+use crate::embeds::Embeds;
 use crate::weights::Dense;
 
 /// Threads that read files.
@@ -40,15 +43,21 @@ pub struct Tables {
 
 pub struct Files {
 	pub card: Card,
-	/// the model's sizes
+	/// the model's sizes, its layers as often as they run
 	pub d: Dims,
 	/// the MTP layer last, if it drafts
 	pub layers: Vec<Layer>,
+	/// which of them runs at each of `d`'s layers
+	pub visits: Vec<usize>,
+	/// what is before those that run more than once (`cardbuild::qwen35::looped`), and which these are
+	pub looped: Option<(Dense, looped::Visits)>,
 	/// the DFlash2 drafter, if that does
 	pub dflash: Option<(drafter::Config, Dense)>,
 	pub tables: Option<Tables>,
 	pub head: Dense,
 	pub vocab: usize,
+	/// the GGUF that the layers and the head come from, if it is one
+	pub loyal: Option<Loyal>,
 }
 
 /// `w` `[..][W]` with the columns of every [`SWAP`] in the order of the activations.
@@ -114,6 +123,9 @@ fn file(card: &Card, p: &Path, format: &str, l: usize) -> Result<(Dense, Checkpo
 impl Files {
 	/// VRAM for all of them, and those of a delta-net's projections that are stored otherwise there.
 	pub fn open(c: &Config) -> Result<Files, String> {
+		if let Some(p) = c.gguf() {
+			return loyal::open(p, c.gpu.as_deref());
+		}
 		let _sp = span(|| "qwen35: files".into());
 		let p = c.weights.join(CONFIG);
 		let b = std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?;
@@ -122,14 +134,31 @@ impl Files {
 		let card = Card::new(c.gpu.as_deref())?;
 		let (head, f) = file(&card, &c.weights.join(HEAD), "qwen35-head", d.nl)?;
 		let vocab = f.shape("lm_head")?[0];
+		let looped = match &c.looped {
+			None => None,
+			Some(p) => {
+				let (all, f) = file(&card, p, "qwen35-loop", d.nl)?;
+				Some((all, looped::Visits::read(&f, d.nl)?))
+			}
+		};
+		let visits = match &looped {
+			None => (0..d.nl).collect(),
+			Some((_, v)) => v.layers(d.nl),
+		};
 		let mut s = Files {
 			card: card.clone(),
-			d,
+			d: Dims {
+				nl: visits.len(),
+				..d
+			},
 			layers: Vec::with_capacity(d.nl),
+			visits,
+			looped,
 			head,
 			vocab,
 			dflash: None,
 			tables: None,
+			loyal: None,
 		};
 		for l in 0..d.nl {
 			let (file, f) = file(&card, &layer_path(&c.weights, l), "qwen35-layer", l)?;
@@ -177,11 +206,28 @@ impl Files {
 		Ok(())
 	}
 
+	/// The token embeddings, read from the file `p` if they have one.
+	pub fn embeddings(&self, p: &Path) -> Result<Embeds, String> {
+		match &self.loyal {
+			Some(lo) => loyal::embeddings(lo),
+			None => Embeds::read(p, self.vocab, self.d.w, self.looped.is_none()),
+		}
+	}
+
 	/// Read everything.
 	pub fn load(&self) -> Result<(), String> {
 		let _sp = span(|| "qwen35: read".into());
-		let mut all: Vec<&Dense> = self.layers.iter().map(|l| &l.file).collect();
-		all.push(&self.head);
+		let mut all: Vec<&Dense> = match &self.loyal {
+			Some(lo) => {
+				loyal::load(self, lo)?;
+				Vec::new()
+			}
+			None => {
+				let l = self.layers.iter().map(|l| &l.file);
+				let more = self.looped.iter().map(|l| &l.0);
+				l.chain(more).chain([&self.head]).collect()
+			}
+		};
 		all.extend(self.dflash.iter().map(|d| &d.1));
 		// (the copies share a queue, which takes one thread at a time)
 		let (next, queue) = (AtomicUsize::new(0), Mutex::new(()));

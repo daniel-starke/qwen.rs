@@ -10,17 +10,52 @@
 
 use super::config::SchedCfg;
 
-/// The extra step of the default Turbo schedule: Turbo's last saved sigma
-/// is 0.41, and the jump from there to 0 smooths fine texture away (waxy
-/// skin, soft fur); one more step at 0.3 keeps the composition (1/16-scale
-/// RMS change 0.009 vs 0.06-0.15 for a resampled 12-25 step curve) and adds
-/// ~9 % high-frequency detail for one step's time. 0.2 / 0.1: harsher /
-/// weaker (`docs/image.md` "Steps").
+/// The sigmas Turbo saves.
+const TURBO: [f64; 8] = [
+	1.0, 0.978453, 0.95418, 0.926626, 0.89508, 0.845148, 0.704534, 0.414568,
+];
+
+/// A step after Turbo's saved ones: the last of them is at 0.41, and the jump from there to 0
+/// leaves a fine dot pattern and smooths texture away (waxy skin, soft fur), with float weights
+/// too; a step at 0.3 keeps the composition and removes both. 0.2 / 0.1: harsher / weaker
+/// (`docs/image.md` "Steps").
 pub const REFINE_SIGMA: f32 = 0.3;
+
+/// The saved step that the default Turbo schedule leaves out for it, 0.895: its neighbours are
+/// 0.03 and 0.05 away, and the image without it differs less from the one with all of them
+/// than float rounding makes it.
+const SPARE: usize = 4;
+
+/// Turbo in 7 steps, on request only: sigmas and [`Schedule::ahead`]. The first steps, in which
+/// the composition forms, are the default's; two steps that look ahead stand for its last three.
+/// Whole images hardly differ, but letters of a few pixels fray, now and then into others
+/// (`docs/image.md` "Steps").
+const FAST: [(f32, f32); 7] = [
+	(1.0, 0.0),
+	(0.978453, 0.0),
+	(0.95418, 0.0),
+	(0.926626, 0.0),
+	(0.845148, 0.0),
+	(0.69, 0.21),
+	(0.33, 0.3),
+];
+
+/// In 6, on request only: one step less where the composition forms, which moves it a little.
+const FASTER: [(f32, f32); 6] = [
+	(1.0, 0.0),
+	(0.978453, 0.0),
+	(0.95, 0.0),
+	(0.89, 0.0),
+	(0.69, 0.25),
+	(0.31, 0.3),
+];
 
 pub struct Schedule {
 	/// `n + 1` sigmas, the last 0.
 	pub sigmas: Vec<f32>,
+	/// What a step adds to its velocity of the difference to the one before it (a two-step
+	/// method); steps without an entry add nothing.
+	pub ahead: Vec<f32>,
 }
 
 impl Schedule {
@@ -61,14 +96,23 @@ impl Schedule {
 			}
 		}
 		s.push(0.0);
-		Schedule { sigmas: s }
+		Schedule::plain(s)
+	}
+
+	/// Euler steps over `sigmas`.
+	pub fn plain(sigmas: Vec<f32>) -> Schedule {
+		Schedule {
+			sigmas,
+			ahead: Vec::new(),
+		}
 	}
 
 	/// A job's schedule for `steps` (0 = the default). With `sample_sigmas`
-	/// (Turbo): the default is those sigmas plus one step at
-	/// [`REFINE_SIGMA`] inside the last interval (9 steps), `sample.len()`
-	/// gives them as saved, any other count resamples the saved curve
-	/// ([`Schedule::resample`]: changes the composition, harsher from ~12
+	/// (Turbo): the default is those sigmas with a step at [`REFINE_SIGMA`]
+	/// inside the last interval in place of the one numbered [`SPARE`] (8 steps),
+	/// `sample.len()` gives them as saved, one more the saved ones and that
+	/// step, 7 and 6 of Turbo's own [`FAST`] and [`FASTER`], any other count resamples the saved
+	/// curve ([`Schedule::resample`]: changes the composition, harsher from ~12
 	/// on). Without: `steps` (default 40) as [`Schedule::new`].
 	pub fn for_steps(
 		cfg: &SchedCfg,
@@ -81,10 +125,23 @@ impl Schedule {
 		};
 		let mut s = Schedule::new(cfg, sample, steps, image_tokens);
 		let n = v.len();
-		if steps == 0 || steps == n + 1 {
-			let last = s.sigmas[n - 1];
-			if REFINE_SIGMA < last {
+		let own: Option<&[(f32, f32)]> = match steps {
+			_ if v != TURBO => None,
+			7 => Some(&FAST),
+			6 => Some(&FASTER),
+			_ => None,
+		};
+		if let Some(own) = own {
+			Schedule {
+				sigmas: own.iter().map(|s| s.0).chain([0.0]).collect(),
+				ahead: own.iter().map(|s| s.1).collect(),
+			}
+		} else if steps == 0 || steps == n + 1 {
+			if REFINE_SIGMA < s.sigmas[n - 1] {
 				s.sigmas.insert(n, REFINE_SIGMA);
+				if steps == 0 && n > SPARE + 1 {
+					s.sigmas.remove(SPARE);
+				}
 			}
 			s
 		} else if steps == n {
@@ -107,7 +164,7 @@ impl Schedule {
 			})
 			.collect();
 		s.push(0.0);
-		Schedule { sigmas: s }
+		Schedule::plain(s)
 	}
 
 	pub fn steps(&self) -> usize {
@@ -121,11 +178,20 @@ impl Schedule {
 		ts / train_steps as f32
 	}
 
-	/// One Euler step: `x += (sigma[i+1] - sigma[i]) v`.
-	pub fn step(&self, i: usize, x: &mut [f32], v: &[f32]) {
+	/// Step `i` with its velocity `v` and that of the step before, `last` (empty at the first):
+	/// `x += (sigma[i+1] - sigma[i]) (v + ahead[i] (v - last))`.
+	pub fn step(&self, i: usize, x: &mut [f32], v: &[f32], last: &[f32]) {
 		let d = self.sigmas[i + 1] - self.sigmas[i];
-		for (a, &b) in x.iter_mut().zip(v) {
-			*a += d * b;
+		let r = self.ahead.get(i).copied().unwrap_or(0.0);
+		if r == 0.0 {
+			for (a, &b) in x.iter_mut().zip(v) {
+				*a += d * b;
+			}
+			return;
+		}
+		assert_eq!(last.len(), v.len(), "the velocity of the step before");
+		for ((a, &b), &l) in x.iter_mut().zip(v).zip(last) {
+			*a += d * (b + r * (b - l));
 		}
 	}
 }
@@ -133,10 +199,6 @@ impl Schedule {
 #[cfg(test)]
 mod tests {
 	use super::*;
-
-	const TURBO: [f64; 8] = [
-		1.0, 0.978453, 0.95418, 0.926626, 0.89508, 0.845148, 0.704534, 0.414568,
-	];
 
 	fn cfg() -> SchedCfg {
 		SchedCfg {
@@ -152,16 +214,46 @@ mod tests {
 	}
 
 	#[test]
-	fn turbo_default_adds_the_refinement_step() {
-		let s = Schedule::for_steps(&cfg(), Some(&TURBO), 0, 4096);
-		assert_eq!(s.steps(), 9);
-		assert_eq!(s.sigmas[7], 0.414568);
-		assert_eq!(s.sigmas[8], REFINE_SIGMA);
-		assert_eq!(s.sigmas[9], 0.0);
-		assert_eq!(
-			Schedule::for_steps(&cfg(), Some(&TURBO), 9, 4096).sigmas,
-			s.sigmas
-		);
+	fn turbo_default_refines_in_eight_steps() {
+		let of = |n| Schedule::for_steps(&cfg(), Some(&TURBO), n, 4096);
+		let mut nine = of(9).sigmas;
+		assert_eq!(nine.len(), 10);
+		assert_eq!(nine[7..], [0.414568, REFINE_SIGMA, 0.0]);
+		let s = of(0);
+		assert_eq!((s.steps(), s.ahead.len()), (8, 0));
+		assert_eq!(nine.remove(SPARE), 0.89508);
+		assert_eq!(s.sigmas, nine);
+	}
+
+	#[test]
+	fn fewer_steps_look_ahead_at_the_end() {
+		for steps in [7, 6] {
+			let s = Schedule::for_steps(&cfg(), Some(&TURBO), steps, 4096);
+			assert_eq!((s.steps(), s.ahead.len()), (steps, steps));
+			assert!(s.sigmas.windows(2).all(|w| w[0] > w[1]));
+			let ahead = s.ahead.iter().map(|a| *a > 0.0);
+			assert!(ahead.eq((0..steps).map(|i| i >= steps - 2)));
+		}
+	}
+
+	#[test]
+	fn a_step_looks_ahead_along_the_last_two_velocities() {
+		let s = Schedule {
+			sigmas: vec![1.0, 0.5, 0.0],
+			ahead: vec![0.0, 0.5],
+		};
+		let mut x = [1.0f32, 2.0];
+		s.step(0, &mut x, &[2.0, 0.0], &[]);
+		assert_eq!(x, [0.0, 2.0]);
+		s.step(1, &mut x, &[1.0, 2.0], &[2.0, 0.0]);
+		assert_eq!(x, [-0.25, 0.5]);
+	}
+
+	#[test]
+	fn other_saved_sigmas_get_a_refinement_step() {
+		let own = [1.0, 0.8, 0.5];
+		let s = Schedule::for_steps(&cfg(), Some(&own), 0, 4096);
+		assert_eq!(s.sigmas, [1.0, 0.8, 0.5, REFINE_SIGMA, 0.0]);
 	}
 
 	#[test]

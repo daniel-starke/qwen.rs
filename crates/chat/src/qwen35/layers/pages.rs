@@ -19,9 +19,30 @@ use super::*;
 
 /// Positions of a page.
 pub(super) const PG: usize = 4096;
-/// Pages whose sums a few queries' attention holds at once (`pl_att1.glsl`'s MANY / SEGS).
-const MANY: usize = 4;
-const SEGS: usize = MANY * PG / KEYS;
+/// Rows of values that lie in one block (`pages.glsl`).
+const BLOCK_OF_VALUES: usize = 64;
+/// Keys that a workgroup of a few queries' attention takes (`pl_att1.glsl`): so few that one page's
+/// are work for the whole card.
+pub(super) fn keys(d: &Dims) -> usize {
+	match d.hkv <= 2 {
+		true => 64,
+		false => 128,
+	}
+}
+
+/// Pages whose sums it holds at once: these are 1 KiB for each of a workgroup's queries.
+pub(super) fn many(d: &Dims) -> usize {
+	match d.hkv <= 2 {
+		true => 4,
+		false => 2,
+	}
+}
+
+/// Workgroups that take the keys of one key head in all of these pages.
+fn segments(d: &Dims) -> usize {
+	many(d) * PG / keys(d)
+}
+
 /// Query heads that a workgroup of a piece's attention takes (`pl_att.glsl`'s HT).
 const HEADS: usize = 2;
 /// Queries with a state: a piece's, whole tiles.
@@ -43,9 +64,10 @@ fn vals(d: &Dims) -> (usize, usize) {
 	(vals, 2 * vals)
 }
 
-/// Bytes of the sums of [`MANY`] pages a few queries' attention holds, and of their largest scores.
+/// Bytes of the sums of [`many`] pages a few queries' attention holds, and of their largest scores.
 fn sums(d: &Dims) -> (usize, usize) {
-	(2 * SEGS * FEW * d.hq * DA * 4, 2 * SEGS * FEW * d.hq * 8)
+	let rows = 2 * segments(d) * FEW * d.hq;
+	(rows * DA * 4, rows * 8)
 }
 
 /// Bytes of VRAM beside the pages, and beside them if some pages are in RAM.
@@ -189,6 +211,17 @@ impl Pages {
 			s.near.push(p.vram(page)?);
 		}
 		p.bufs.clear();
+		// (the attention multiplies the scales of rows that nobody wrote yet by 0, which must not be
+		// infinite: whatever was in this memory before)
+		let ring = s.ring.iter().flat_map(|r| [r.pages, r.tail]);
+		let all: Vec<Buf> = s
+			.near
+			.iter()
+			.copied()
+			.chain([s.stage])
+			.chain(ring)
+			.collect();
+		card.record_zero(&all)?.run()?;
 		s.reach(card, 1)?;
 		Ok(s)
 	}
@@ -261,8 +294,7 @@ impl Pages {
 		let mut new = false;
 		for g in self.near.len() / self.layers..pages.min(self.most) {
 			if self.far[g].is_none() {
-				let n = (self.layers * self.page) as u64;
-				self.far[g] = Some(card.buf(n, Mem::HostCached)?);
+				self.far[g] = Some(self.far_page(card)?);
 				new = true;
 			}
 		}
@@ -270,6 +302,17 @@ impl Pages {
 			self.point();
 		}
 		Ok(())
+	}
+
+	/// Room in RAM for a page of all layers, its scales 0 as those in VRAM.
+	fn far_page(&self, card: &Card) -> Result<Buf, String> {
+		let n = self.layers * self.page;
+		let b = card.buf(n as u64, Mem::HostCached)?;
+		let scales = vals(&self.d).1;
+		for page in b.slice::<u8>(n).chunks_exact_mut(self.page) {
+			page[scales..].fill(0);
+		}
+		Ok(b)
 	}
 
 	fn tables(&self, l: usize) -> [u64; TABLES] {
@@ -397,7 +440,7 @@ impl Layers {
 				continue;
 			}
 			if p.far[g].is_none() {
-				p.far[g] = Some(card.buf((p.layers * p.page) as u64, Mem::HostCached)?);
+				p.far[g] = Some(p.far_page(&card)?);
 			}
 			let to = p.far[g].expect("just made");
 			card.run_copy(&[(b, to, vec![(0, (l * p.page) as u64, p.page as u64)])])?;
@@ -419,12 +462,13 @@ impl Layers {
 				break;
 			};
 			let (g, l) = (i / p.layers, i % p.layers);
-			if let Some(f) = p.far[g] {
-				let c = [(f, b, vec![((l * p.page) as u64, 0, p.page as u64)])];
-				if let Err(e) = card.run_copy(&c) {
-					card.free(b);
-					return Err(e);
-				}
+			let done = match p.far[g] {
+				Some(f) => card.run_copy(&[(f, b, vec![((l * p.page) as u64, 0, p.page as u64)])]),
+				None => card.record_zero(&[b]).and_then(|j| j.run()),
+			};
+			if let Err(e) = done {
+				card.free(b);
+				return Err(e);
 			}
 			p.near.push(b);
 			if l + 1 == p.layers {
@@ -471,7 +515,7 @@ impl Layers {
 		let (heads, out) = (w.heads.addr, w.out.addr);
 		let tab = p.tables(l)[1 + c.ahead as usize];
 		let few = n <= FEW;
-		let most = if few { MANY } else { usize::MAX };
+		let most = if few { many(&self.dm) } else { usize::MAX };
 		let all = match c.ahead {
 			true => ahead(p.open, p.near(l), most),
 			false => rounds(p.used, p.near(l), most),
@@ -502,19 +546,10 @@ impl Layers {
 			let range = [r.from as u32, r.to as u32, last, n as u32];
 			let mut step: Vec<Disp> = join.take().into_iter().collect();
 			if few {
-				let k = (i % 2 * SEGS * FEW * hq) as u64;
+				let k = (i % 2 * segments(&self.dm) * FEW * hq) as u64;
 				let sums = [p.parts.addr + k * (DA * 4) as u64, p.heads.addr + k * 8];
-				let a = [
-					heads,
-					tab,
-					out,
-					sums[0],
-					sums[1],
-					p.state.addr,
-					pos,
-					self.count.addr,
-				];
-				let x = hkv * (r.to - r.from) * PG / KEYS;
+				let a = [heads, tab, out, sums[0], sums[1], p.state.addr, pos];
+				let x = hkv * (r.to - r.from) * PG / keys(&self.dm);
 				let rows = (n * hq / hkv).div_ceil(16);
 				step.push(self.d(Kernel::AttFew(rows), push(&a, &range), x, 1));
 				join = Some(self.d(Kernel::AttSum, push(&a, &range), hq, n));
@@ -541,6 +576,10 @@ impl Layers {
 		for l in 0..p.layers {
 			let (b, at) = p.at(l, g);
 			for (from, row) in [(0, DA), (vals, DA), (scales, 4), (scales + hkv * PG * 4, 4)] {
+				let n = match from == vals {
+					true => n.next_multiple_of(BLOCK_OF_VALUES),
+					false => n,
+				};
 				v.extend((0..hkv).map(|h| {
 					let at = at + from + (h * PG + i) * row;
 					(b, at as u64, (n * row) as u64)

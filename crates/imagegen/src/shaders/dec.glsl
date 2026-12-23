@@ -1,7 +1,7 @@
 #version 450
 #include "../../../chat/src/shaders/common.glsl"
 #include "../../../chat/src/shaders/trellis.glsl"
-// A matrix in the trellis code (`mul.glsl`'s TC, with TWO both codes) to f16 weights
+// A matrix in the trellis code (`mul.glsl`'s, with TWO both codes) to f16 weights
 // `o` [rows][K], its scales `rs` multiplied in.
 // Grid: x = K / 2048 (rounded up), y = rows.
 layout(local_size_x = 256) in;

@@ -22,7 +22,6 @@ pub mod model;
 pub mod ops;
 pub mod qimage;
 pub mod refdump;
-pub mod rng;
 pub mod te;
 
 /// VRAM that a job of the card backend asks a chat model in the same process for.
@@ -41,6 +40,8 @@ pub fn check_parts(parts: &str) -> Result<(), String> {
 		None => Ok(()),
 	}
 }
+
+pub use quant::rng;
 
 pub use job::{steps_done, ImageSrc, Options, Output, MAX_STEPS};
 #[cfg(feature = "vulkan")]

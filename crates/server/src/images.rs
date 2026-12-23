@@ -148,7 +148,7 @@ pub(crate) struct Done {
 	pub load_secs: Option<f64>,
 }
 
-fn random_seed() -> u64 {
+pub(crate) fn random_seed() -> u64 {
 	let t = std::time::SystemTime::now()
 		.duration_since(std::time::UNIX_EPOCH)
 		.map_or(0, |d| d.as_nanos() as u64);
@@ -670,6 +670,18 @@ pub(crate) fn out_path(
 			.map_or(0, |d| d.as_secs());
 		return Ok(Some(d.join(format!("qwen-image-{t}-{seed}.png"))));
 	};
+	let p = path_in(w, allowed)?;
+	let p = if p.extension().is_none() {
+		p.with_extension("png")
+	} else {
+		p
+	};
+	Ok(Some(p))
+}
+
+/// The file `w` (absolute, or relative to the first allowed directory) if it lies inside one of
+/// `allowed`.
+pub(crate) fn path_in(w: &str, allowed: &[PathBuf]) -> Result<PathBuf, String> {
 	let p = Path::new(w);
 	let p = if p.is_absolute() {
 		normalize(p)
@@ -694,12 +706,7 @@ pub(crate) fn out_path(
 			}
 		));
 	}
-	let p = if p.extension().is_none() {
-		p.with_extension("png")
-	} else {
-		p
-	};
-	Ok(Some(p))
+	Ok(p)
 }
 
 /// Qwen-Image's settings without a model or output directories (tests).

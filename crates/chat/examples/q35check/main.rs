@@ -21,8 +21,8 @@
 //! tokens one by one after them (`QWEN_CARD_SHARES`: by step).
 //!
 //! `drafts` feeds the text from position N on one by one, and then again in calls with wrong tokens that
-//! are taken back: the logits and the first drafts must be the same bit by bit; and it says what calls
-//! cost. `mtp` compares the MTP layer's logits of the first N positions with the float model's, `taken`
+//! are taken back: the logits and the first drafts must be the same bit by bit, also after a state saved
+//! right behind that; and it says what calls cost. `mtp` compares the MTP layer's logits of the first N positions with the float model's, `taken`
 //! counts the DFlash2 drafter's drafts that are the text's next tokens, as `nbcheck 27-check` does.
 //! `tower` compares the vision tower with the float one on images.
 
@@ -47,20 +47,25 @@ fn off(y: &[f32], want: &[f32], x: &[f32]) -> f64 {
 }
 
 fn layers(c: &Config, dir: &Path, t: &Text, sizes: &[usize], ls: &[usize]) -> Res<()> {
-	let d = dims_in(&c.weights)?;
+	let d = dims_in(dir)?;
 	let all: Vec<usize> = (0..d.nl).collect();
 	let ls = if ls.is_empty() { &all } else { ls };
 	let x = ls.iter().map(|&l| Ok((l, check::before(dir, &t.name, l)?)));
 	let x = x.collect::<Res<Vec<_>>>()?;
-	let sim = check::alone(&c.weights, &x)?;
+	// (a GGUF has no build to simulate: its own float model is the reference)
+	let sim = match c.gguf() {
+		Some(_) => Vec::new(),
+		None => check::alone(&c.weights, &x)?,
+	};
 	let mut e = Engine::load(c, t.ids.len())?;
 	let mut worst = [0f64; 2];
-	for ((l, x), sim) in x.iter().zip(&sim) {
+	for (i, (l, x)) in x.iter().enumerate() {
 		let y = e.one(*l, x, sizes)?;
 		let want = check::before(dir, &t.name, l + 1)?;
+		let sim = sim.get(i).unwrap_or(&want);
 		let v = [off(&y, &want, x), off(&y, sim, x)];
 		println!(
-			"layer {l:2} {:5} {:.4} off BF16 (simulated {:.4}), {:.5} off the simulation",
+			"layer {l:2} {:5} {:.4} off the reference (simulated {:.4}), {:.5} off the simulation",
 			if d.is_attn(*l) { "attn" } else { "delta" },
 			v[0],
 			off(sim, &want, x),
@@ -327,9 +332,11 @@ fn drafts(c: &Config, t: &Text, from: usize) -> Res<()> {
 	for at in from..end {
 		e.verify(&ids[at..at + 1])?;
 		want.push(e.last(1).to_vec());
-		let t = Instant::now();
-		first.push(e.first_draft(ids[at + 1])?.to_vec());
-		draft.push(ms(t));
+		if e.drafter().is_some() {
+			let t = Instant::now();
+			first.push(e.first_draft(ids[at + 1])?.to_vec());
+			draft.push(ms(t));
+		}
 	}
 	e.restore(&start)?;
 	let (mut at, mut turn, mut rows, mut other, mut looked) = (from, 0, 0, 0, 0);
@@ -353,11 +360,26 @@ fn drafts(c: &Config, t: &Text, from: usize) -> Res<()> {
 		at += keep;
 		turn += 1;
 		// (without drafts now and then: the MTP layer catches up later)
-		if turn % 3 > 0 {
+		if turn % 3 > 0 && e.drafter().is_some() {
 			looked += 1;
 			other += (e.first_draft(ids[at])? != &first[at - 1 - from][..]) as usize;
 		}
 	}
+	// a state saved right after a call was taken back in part
+	e.restore(&start)?;
+	let mut feed = ids[from..from + FEW].to_vec();
+	feed[2..].fill(ids[from]);
+	e.verify(&feed)?;
+	e.commit(2)?;
+	let state = e.snapshot()?;
+	e.reset()?;
+	e.restore(&state)?;
+	e.verify(&ids[from + 2..from + 3])?;
+	same(
+		"saved after taking back",
+		&[e.last(1).to_vec()],
+		&want[2..3],
+	)?;
 	println!(
 		"{turn} calls: {rows} of {} rows differ, {other} of {looked} first drafts",
 		at - from

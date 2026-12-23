@@ -8,9 +8,11 @@ The **first argument selects the backend by what it is**:
 | Argument | Backend |
 |---|---|
 | `<model.card>` (text file of `key = path` lines) | the engine on the discrete GPU (`crates/chat`) its `arch` names: `qwen4` (Qwen4-35B-A3B, Qwen3.8-Flash-Next), `qwen35` (Qwen3.8-27B) |
+| `<loyal-6gb.gguf>` | the same engine as Qwen3.8-27B's, with the ternary weights read from the GGUF (`docs/loyal.md`); no other GGUF |
 | `<bf16-checkpoint-dir>` + `--card-build OUT` | build a model's files for the discrete GPU (no inference) |
 | `<image.card>` + `--txt2img` / `--serve` | image generation (`crates/imagegen`), either one image or an images-only server |
-| `--mcp-stdio [URL]` (no model) | stdio bridge to a server's MCP endpoint |
+| `<music.card>` + `--txt2music` / `--retake` / `--score` / `--serve` | music generation (`crates/musicgen`), either one song or a server of music alone |
+| `--mcp-stdio [URL] [--api-key KEY]` (no model) | stdio bridge to a server's MCP endpoint |
 | `--version` / `-V` (no model) | print `qwen.rs <version>` |
 
 `--image` / image blocks use the tower the `model.card` names (`vision =
@@ -64,6 +66,7 @@ where per-request JSON wins).
 | Flag | Default | Meaning |
 |---|---|---|
 | `--host H` | 127.0.0.1 | Bind address for `--serve`. |
+| `--api-key KEY` | none | Repeatable. Requests need one of the given keys, as `x-api-key: KEY` or `Authorization: Bearer KEY`, else they get a 401; each key opens every route. `/health` and `/.well-known/opencode` need none. |
 | `--client-ignore PREFIX=FIELD[,FIELD...]` | `*=temperature` | Repeatable. Drop these top-level request fields from clients whose `User-Agent` starts with `PREFIX` (`*` = every client), so the profile's values apply. Giving the flag replaces the default, and `off` clears it. |
 | `--stream-ms N` | 500 | A streamed reply's text and reasoning go out at most once per `N` ms, each delta with everything since the last; the first delta, a switch from reasoning to text and the end go out at once. `0` sends one delta per token. |
 | `--record-requests DIR` | none | Make the server write every POST to `DIR` as it arrives (`{unix ms}-{n}.req` with the request line, the headers without the API key, and the body). `cargo run --release -p server --example replay -- DIR [HOST:PORT]` posts them to a running server again, one after the other without the original gaps, and prints each one's time to first content and total. |
@@ -82,6 +85,13 @@ name; default the first discrete GPU). `arch = qwen35` (Qwen3.8-27B) has no
 `ngram` and may name `dflash` (the DFlash2 drafter). Unknown keys are an
 error.
 
+A GGUF of Loyal-6GB takes the place of a `model.card` and has everything but a
+drafter:
+
+| Flag | Default | Effect |
+|---|---|---|
+| `--dflash FILE` | `dflash.safetensors` beside the GGUF, if there is one | The DFlash2 drafter to draft with: the `dflash.safetensors` of a Qwen3.8-27B build. Refused with a `model.card`, which names its own. `QWEN_DRAFTER=none` loads none. |
+
 ## Image generation (model argument `<image.card>`, or `--image-model`)
 
 Qwen-Image-2.1 (`docs/image.md`) or MiniMax-H3-Image (`docs/h3image.md`) on the
@@ -92,13 +102,32 @@ to 16 references.
 
 | Flag | Default | Effect |
 |---|---|---|
-| `--txt2img PROMPT -o FILE.png` | none | One image without a server. `--image FILE` (repeatable) makes it an edit. The other options are `--size WxH` (multiples of 32), `--resolution N` (edit inputs and an unsized target at N^2 pixels, default 1024), `--seed N`, `--steps N` (0 = default 9, the 8 distilled steps plus one refinement step, 8 = the saved schedule, range 1-50), `--noise FILE.f32`. |
+| `--txt2img PROMPT -o FILE.png` | none | One image without a server. `--image FILE` (repeatable) makes it an edit. The other options are `--size WxH` (multiples of 32), `--resolution N` (edit inputs and an unsized target at N^2 pixels, default 1024), `--seed N`, `--steps N` (0 = default, 8 steps of which the last one is for fine texture; 8 = the saved schedule, 9 = that and the texture step, 7 and 6 = faster drafts that fray small text, range 1-50), `--noise FILE.f32`. |
 | `--serve [PORT]` | 8080 | With an `<image.card>` first, it serves the image routes only (`POST /mcp`, `/v1/images/generations`, `/v1/images/edits`). |
 | `--card-build OUT` | none | Build an image model's files for the discrete GPU from its checkpoint directory: the text encoder and the transformer in a trellis code of 8 bits a weight, the vision tower, `OUT/image.card` (Qwen-Image ~40 min, 14 GB; MiniMax-H3-Image ~2 h). Continues after the last whole layer. `--card-parts te,dit` builds only one of the two; another name fails before any work. |
 | `--image-model image.card` | none | With any other `--serve`, it serves the image routes next to chat. The model loads on the first image job and chat waits while one runs. |
 | `--image-out-dir DIR` | none | Repeatable. Where MCP clients may write besides their roots. The first takes files without an `output_path`. |
 | `--image-idle SECS` | 300 | Drop the image model after this long without a job. |
-| `--mcp-stdio [URL]` | `http://127.0.0.1:8080` | First argument, no model. One JSON-RPC message per stdin line is POSTed to `URL/mcp`, with answers (and SSE events) one per stdout line. |
+| `--mcp-stdio [URL]` | `http://127.0.0.1:8080` | First argument, no model. One JSON-RPC message per stdin line is POSTed to `URL/mcp`, with answers (and SSE events) one per stdout line. `--api-key KEY` for a server that needs one. |
+
+## Music generation (model argument `<music.card>`, or `--music-model`)
+
+ACE Music v1 Flash (acemusic.ai, `docs/music.md`) on the discrete GPU (feature `vulkan`).
+
+| Flag | Default | Effect |
+|---|---|---|
+| `--txt2music DESCRIPTION -o FILE` | none | One song without a server, as `.flac` or `.wav`, its score (`.abc`) and what a retake needs (`.song`) beside it; `-o FILE.abc` writes the score alone, `-o FILE.mid` that and its MIDI file. Description and lyrics have at most 4096 characters together. |
+| `--lyrics FILE\|TEXT` | none | The words, under marks such as `[Verse 1]`; without words the piece is instrumental. |
+| `--duration S`, `--bpm N`, `--key K`, `--metre N`, `--language CODE` | the model's choice | Values of the plan: seconds (up to 600), tempo, key (`C minor`, `F# major`, `Bb`), beats of a bar, language of the words. |
+| `--score FILE.abc`, `--no-score` | the model writes one | A score to follow, or none. `--score FILE.abc -o FILE.mid` makes a MIDI file of it without the model. |
+| `--midi` | off | What is played as a MIDI file (`.mid`) beside the sound and in time with it: melodies, chords, bass and drums with their loudness, tempo, metre, key and section markers. |
+| `--print-text` | off | The plan, the score and the transformer's two texts on stdout before the music is made (otherwise the plan on stderr at the end). |
+| `--seed N`, `--steps N` | random, 14 | Random numbers; evaluations of the transformer. |
+| `--noise-filter off\|balanced\|strong` | `balanced` | How much of the decoder's synthetic noise on voices is taken out: `strong` for a voice that still sounds noisy, `off` for the decoder's sound. |
+| `--retake FILE.song --from S -o FILE` | none | Keep the first S seconds of a song and go on from there. |
+| `--serve [PORT]` | 8080 | With a `<music.card>` first, it serves music alone (`POST /mcp`). |
+| `--music-model music.card` | none | With any other `--serve`, the MCP tool `generate_music` next to chat. Loaded for each job, chat waits while one runs; writes into the client's roots and `--image-out-dir`. |
+| `--card-build OUT` | none | On the checkpoint's directory: the language model in a trellis code of 4 bits a weight and `OUT/music.card` (85 s). |
 
 ## `--card-build` (model argument `<bf16-checkpoint-dir>`)
 
@@ -106,7 +135,7 @@ Build a chat model's files for the discrete GPU from its BF16 checkpoint
 (`crates/cardbuild`), with no Python: Qwen4-35B-A3B (~20 min), Qwen3.8-Flash-Next
 (71 min) and Qwen3.8-27B (36 min). A step is skipped when its output already
 exists, and a build continues after the last whole layer. On an image model's
-checkpoint the same flag builds its `image.card` (above).
+checkpoint the same flag builds its `image.card`, on ACE Music's its `music.card` (above).
 
 ```
 qcli.exe <bf16-checkpoint-dir> --card-build OUT [--card-steps a,b,..] [--card-no-gpu] [--card-drafter DFLASH2_DIR]

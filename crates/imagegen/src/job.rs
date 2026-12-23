@@ -26,9 +26,10 @@ pub struct Options {
 	pub width: usize,
 	pub height: usize,
 	pub seed: u64,
-	/// Denoising steps, 0 = the model's default (Qwen-Image Turbo: its 8
-	/// saved sigmas plus a refinement step = 9; 8 = as saved; others
-	/// resample the curve; without saved sigmas 40,
+	/// Denoising steps, 0 = the model's default (Qwen-Image Turbo: 8, a
+	/// refinement step in place of one of its 8 saved sigmas; 8 = as saved;
+	/// 9 = those and the refinement step; 7 and 6 = drafts; others resample the curve; without
+	/// saved sigmas 40,
 	/// [`crate::qimage::sched::Schedule::for_steps`]). A model with a fixed
 	/// count refuses any other.
 	pub steps: usize,

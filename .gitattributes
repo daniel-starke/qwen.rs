@@ -1,3 +1,4 @@
 # LF on every platform: the tests compare fixtures byte for byte.
 * text=auto eol=lf
 crates/cardbuild/calib/*.txt -text
+crates/musicgen/calib/* -text

@@ -134,6 +134,44 @@ impl Dims {
 		Ok(d)
 	}
 
+	/// A `config.json` of these sizes that [`Dims::from_config`] reads (with an MTP layer, which
+	/// it takes for granted).
+	pub fn config_json(&self) -> String {
+		let kind = |l| match self.is_attn(l) {
+			true => "\"full_attention\"",
+			false => "\"linear_attention\"",
+		};
+		let types: Vec<&str> = (0..self.nl).map(kind).collect();
+		let rope = format!(
+			"{{\"rope_theta\": {THETA:.1}, \"partial_rotary_factor\": {}, \"mrope_interleaved\": true, \"mrope_section\": [{}, {}, {}]}}",
+			RD as f64 / DA as f64,
+			MROPE[0],
+			MROPE[1],
+			MROPE[2]
+		);
+		let n = [
+			("hidden_size", self.w),
+			("intermediate_size", self.ff),
+			("num_hidden_layers", self.nl),
+			("linear_num_value_heads", self.h),
+			("num_attention_heads", self.hq),
+			("num_key_value_heads", self.hkv),
+			("full_attention_interval", self.every),
+			("linear_num_key_heads", HK),
+			("linear_key_head_dim", D),
+			("linear_value_head_dim", D),
+			("linear_conv_kernel_dim", CONV),
+			("head_dim", DA),
+			("mtp_num_hidden_layers", 1),
+		];
+		let n: Vec<String> = n.iter().map(|(k, v)| format!("\"{k}\": {v}")).collect();
+		format!(
+			"{{\"text_config\": {{{}, \"rms_norm_eps\": {EPS:e}, \"hidden_act\": \"silu\", \"output_gate_type\": \"swish\", \"attn_output_gate\": true, \"tie_word_embeddings\": false, \"rope_parameters\": {rope}, \"layer_types\": [{}]}}}}\n",
+			n.join(", "),
+			types.join(", ")
+		)
+	}
+
 	/// Whether layer `l` of the main model is an attention layer.
 	pub fn is_attn(&self, l: usize) -> bool {
 		l % self.every == self.every - 1
@@ -619,6 +657,13 @@ pub fn final_norm(ck: &Checkpoint, x: &[f32]) -> Result<Vec<f32>, String> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn a_config_of_the_sizes_reads_back() {
+		let d = config(|s| s).unwrap();
+		let j = crate::st::parse_json(d.config_json().as_bytes()).unwrap();
+		assert_eq!(Dims::from_config(&j), Ok(d));
+	}
 
 	/// The text part of Qwen3.8-27B's `config.json`, with `edit` applied to its text.
 	fn config(edit: impl Fn(String) -> String) -> Result<Dims, String> {

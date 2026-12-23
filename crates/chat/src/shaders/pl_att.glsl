@@ -4,7 +4,8 @@
 #pragma use_vulkan_memory_model
 #include "common.glsl"
 #include "dims.glsl"
-// The attention of a piece's queries over all keys up to their own position, HK heads of them,
+// The attention of a piece's queries over all keys up to their own position (with -DFULL over all there
+// are), HK heads of them,
 // on `pl_heads.glsl`'s rows, over the pages `from` to `to`: `o` [n][HQ][256] f32. A call begins where
 // the one for the pages before ended: `o` has the sums so far, `st` [n][HQ] the largest score and the
 // sum of the weights. With `last` the sums become the means. A workgroup takes 16 queries of HT
@@ -70,7 +71,11 @@ void main() {
     }
     // the tile that this subgroup finishes: of head `mj`, the `mg`th of the keys
     uint mj = sg / GT, mg = sg % GT;
+#ifdef FULL
+    uint end = min(nk, to * PG);
+#else
     uint end = min(min(nk, q0 + 16u), to * PG);
+#endif
     for (uint t0 = from * PG; t0 < end; t0 += 16u * GT) {
         uint64_t page = tab.v[t0 / PG];
         B1 k = B1(page), v = B1(page + VALS);
@@ -103,8 +108,12 @@ void main() {
             t = t + z;
         }
         [[unroll]] for (uint e = 0u; e < 8u; e++) {
+#ifdef FULL
+            bool on = t0 + mg * 16u + own[e] % 16u < nk;
+#else
             // keys behind a query's own position
             bool on = t0 + mg * 16u + own[e] % 16u <= q0 + own[e] / 16u;
+#endif
             t[e] = on ? t[e] * ks[mg * 16u + own[e] % 16u] : -1e30;
         }
         coopMatStore(t, tot, sg * 256u, 16u, RM);
@@ -147,7 +156,7 @@ void main() {
                 [[unroll]] for (uint j = 0u; j < HT; j++) { coopMatLoad(w[j], pv, (j * GT + g) * 256u, 16u, RM); }
                 [[unroll]] for (uint d = 0u; d < 4u; d++) {
                     IM b;
-                    coopMatLoad(b, v.v, (r0 + g * 16u) * 256u + c0 + d * 16u, 256u, RM);
+                    coopMatLoad(b, v.v, values_at(r0 / 16u + g, c0 + d * 16u), 64u, CM);
                     BM c = BM(b);
                     [[unroll]] for (uint j = 0u; j < HT; j++) {
                         acc[j * 4u + d] = coopMatMulAdd(w[j], c, acc[j * 4u + d]);

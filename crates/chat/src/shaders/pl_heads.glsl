@@ -7,7 +7,7 @@
 // (normalized, rotated, divided by 16) to `q`, f16, keys (normalized, rotated) and values to the
 // pages of `tab` (`pages.glsl`), int8 with a scale per row, and to a second
 // place if `also` has one for the page. The query projection `qg` has a query and a gate row per head,
-// [n][HQ][2][256]. `pos`: the first position.
+// [n][HQ][2][256]. `pos`: the first position. With -DTEXT a position's three coordinates are its number.
 // Grid: x = HQ + 2 HK heads, y = positions.
 layout(local_size_x = 64) in;
 layout(constant_id = 0) const uint HK = 4;
@@ -27,11 +27,15 @@ void store(uint p, uint h, bool values, vec4 a) {
     float s = max(max(ss[0], ss[1]), 1e-20) / 127.0;
     uint64_t page = tab.v[p / PG];
     uint r = h * PG + p % PG, i = LANE;
-    uint c = pack32(i8vec4(roundEven(a / s)));
+    i8vec4 c = i8vec4(roundEven(a / s));
     [[unroll]] for (uint j = 0u; j < 2u; j++) {
         if (j == 1u) { page = also.v[p / PG]; }
         if (page != 0ul) {
-            U1(page + (values ? VALS : 0u)).v[r * 64u + i] = c;
+            if (values) {
+                [[unroll]] for (uint e = 0u; e < 4u; e++) { B1(page + VALS).v[value_at(r, i * 4u + e)] = c[e]; }
+            } else {
+                U1(page).v[r * 64u + i] = pack32(c);
+            }
             if (i == 0u) { F1(page + SCALES).v[(values ? ROWS : 0u) + r] = s; }
         }
     }
@@ -54,7 +58,11 @@ void main() {
     if (i < 16u) {
         uint o = i ^ 8u;
         vec4 b = (key ? k.v[at + o] * kn.v[o] : qg.v[at + o] * qn.v[o]) * r;
+#ifdef TEXT
+        a = rope(lo, hi, uvec3(p), i, a, b);
+#else
         a = rope(lo, hi, turn(lo, p), i, a, b);
+#endif
     }
     if (key) {
         store(p, h - HQ, false, a);

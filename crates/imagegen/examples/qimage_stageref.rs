@@ -186,7 +186,7 @@ fn record(a: &[String]) -> Result<(), String> {
 		})?;
 		err?;
 		wf32(&r.join(format!("v{i}.f32")), &v)?;
-		sched.step(i, &mut x, &v);
+		sched.step(i, &mut x, &v, &[]);
 		eprintln!("step {i}: {:.1} s", t.elapsed().as_secs_f64());
 	}
 	wf32(&r.join("latents.f32"), &x)?;
@@ -338,7 +338,7 @@ fn card(r: &Path, model: &Path, meta: &Meta, free: bool) -> Result<(), String> {
 		d.prefix(&e.hidden, &lay, &[])?;
 		for i in 0..n {
 			let v = d.velocity(i, &x)?;
-			sched.step(i, &mut x, &v);
+			sched.step(i, &mut x, &v, &[]);
 		}
 		d.end();
 		let img = cv.decode(&vae, &x, h, w)?;

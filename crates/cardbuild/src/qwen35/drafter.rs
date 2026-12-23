@@ -22,7 +22,7 @@ use super::build::{self, Cal, Format};
 use super::*;
 use crate::st::{parse_json, Json};
 
-pub const FILE: &str = "dflash.safetensors";
+pub const FILE: &str = crate::cardfile::DFLASH;
 
 /// Positions between two calibration blocks.
 const STRIDE: usize = 16;

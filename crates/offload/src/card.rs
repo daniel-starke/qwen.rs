@@ -55,7 +55,7 @@ impl Buf {
 /// A timeline semaphore.
 pub type Timeline = vk::Semaphore;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Pipe {
 	pipe: vk::Pipeline,
 }
@@ -90,6 +90,8 @@ pub struct Device {
 	/// the heap of the card's memory
 	heap: usize,
 	period: f64,
+	/// workgroups a dispatch may have in x, y and z
+	groups: [u32; 3],
 	dsl: vk::DescriptorSetLayout,
 	layout: vk::PipelineLayout,
 	dpool: vk::DescriptorPool,
@@ -227,10 +229,8 @@ impl Card {
 		})?;
 		let name_of = |p| name_of(&inst, p);
 		let name = name_of(pd);
-		let period = inst
-			.get_physical_device_properties(pd)
-			.limits
-			.timestamp_period as f64;
+		let limits = inst.get_physical_device_properties(pd).limits;
+		let period = limits.timestamp_period as f64;
 		let fams = inst.get_physical_device_queue_family_properties(pd);
 		let fam = |want: vk::QueueFlags, not: vk::QueueFlags| {
 			fams.iter()
@@ -407,6 +407,7 @@ impl Card {
 			mp,
 			heap,
 			period,
+			groups: limits.max_compute_work_group_count,
 			dsl,
 			layout,
 			dpool,
@@ -768,8 +769,8 @@ impl Card {
 	/// [`Card::record_steps`] with barriers that only order the steps (the
 	/// drain again with `marks`, whose timestamps need it). Chains of small
 	/// steps take ~2 us less a step; large steps that overlap slow each other.
-	pub fn record_chain(&self, steps: &[&[Disp]], marks: bool) -> Result<Job, String> {
-		self.record_by(steps, 1, marks, marks)
+	pub fn record_chain(&self, steps: &[&[Disp]], reps: usize, marks: bool) -> Result<Job, String> {
+		self.record_by(steps, reps, marks, marks)
 	}
 
 	fn record_by(
@@ -779,6 +780,16 @@ impl Card {
 		marks: bool,
 		drain: bool,
 	) -> Result<Job, String> {
+		// (the card takes a larger count modulo 65536 and says nothing)
+		for d in steps.iter().copied().flatten() {
+			let over = d.grid.iter().zip(self.groups).any(|(&g, m)| g > m);
+			if d.args.is_none() && over {
+				return Err(format!(
+					"a dispatch of {:?} workgroups, the card takes {:?}",
+					d.grid, self.groups
+				));
+			}
+		}
 		let nq = if marks { steps.len() * reps } else { 0 };
 		self.job(true, nq as u32, |cmd, qp, sets| unsafe {
 			for d in steps.iter().copied().flatten() {
@@ -1135,6 +1146,9 @@ impl Job {
 				.map_err(|r| {
 					// (the driver ends the jobs of a device it gives up, so the
 					// fence says nothing)
+					if let Some(w) = &self.card.watch {
+						w.report(&self.card.dev, self.card.queue(self.compute).q);
+					}
 					self.card.lost.store(true, Relaxed);
 					format!("{}: a job was cut off: {r}", self.card.name)
 				})?;

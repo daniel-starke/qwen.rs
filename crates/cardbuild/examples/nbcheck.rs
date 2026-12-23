@@ -535,6 +535,81 @@ fn main() -> Result<(), String> {
 				.collect::<Result<Vec<_>, String>>()?;
 			q::write_ref(&ck, a[2].as_ref(), &texts, &mut |m| eprintln!("{m}"))?;
 		}
+		// loyal-ref GGUF REF NAME=IDS.txt[,SCORED.txt]...: Loyal-6GB's reference points
+		#[cfg(feature = "vulkan")]
+		"loyal-ref" => {
+			use cardbuild::qwen35 as q;
+			let lo = cardbuild::loyal::reference::Loyal::open(a[1].as_ref())?;
+			let texts = a[3..]
+				.iter()
+				.map(|t| {
+					let (n, f) = t.split_once('=').ok_or("NAME=IDS.txt[,SCORED.txt]")?;
+					let (i, s) = f.split_once(',').map_or((f, None), |p| (p.0, Some(p.1)));
+					q::Text::read(n, i.as_ref(), s.map(|s| s.as_ref()))
+				})
+				.collect::<Result<Vec<_>, String>>()?;
+			let t0 = std::time::Instant::now();
+			cardbuild::loyal::reference::write_ref(&lo, a[2].as_ref(), &texts, &mut |m| {
+				eprintln!("{:6.0} s  {m}", t0.elapsed().as_secs_f64())
+			})?;
+		}
+		// ref-nll REF TEXT: the mean loss of a set of reference points' next tokens, and how often its
+		// top choice is the text's
+		#[cfg(feature = "vulkan")]
+		"ref-nll" => {
+			use cardbuild::qwen35 as q;
+			let dir: &std::path::Path = a[1].as_ref();
+			let t = q::Text::open(dir, &a[2])?;
+			let head = q::Head::read(dir)?.floats();
+			let h = std::fs::read(dir.join(&a[2]).join("H.f32")).map_err(|e| e.to_string())?;
+			let h: Vec<f32> = h
+				.chunks_exact(4)
+				.map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+				.collect();
+			let w = refm::Dims::from_config(&st::parse_json(
+				&std::fs::read(dir.join("config.json")).map_err(|e| e.to_string())?,
+			)?)?
+			.w;
+			let v = head.len() / w;
+			let (mut nll, mut hit, mut n) = (0f64, 0usize, 0usize);
+			for p0 in (0..t.ids.len() - 1).step_by(256) {
+				let m = 256.min(t.ids.len() - 1 - p0);
+				let l = la::linear(&h[p0 * w..][..m * w], m, w, &head, v);
+				for i in 0..m {
+					let r = &l[i * v..][..v];
+					let mx = r.iter().cloned().fold(f32::NEG_INFINITY, f32::max) as f64;
+					let z = r.iter().map(|&x| (x as f64 - mx).exp()).sum::<f64>().ln() + mx;
+					let next = t.ids[p0 + i + 1] as usize;
+					nll += z - r[next] as f64;
+					hit += (r[next] as f64 == mx) as usize;
+					n += 1;
+				}
+			}
+			println!(
+				"{}: loss {:.4} a token, top-1 {:.2} % over {n}",
+				a[2],
+				nll / n as f64,
+				100.0 * hit as f64 / n as f64
+			);
+		}
+		// loyal-check GGUF REF TEXT[,TEXT...] ALONE [base=REF27]: int8 inputs (a scale per row, per
+		// block) against Loyal-6GB's reference points; with base, those against the 27B's
+		#[cfg(feature = "vulkan")]
+		"loyal-check" => {
+			use cardbuild::qwen35::Act;
+			let lo = cardbuild::loyal::reference::Loyal::open(a[1].as_ref())?;
+			let texts: Vec<&str> = a[3].split(',').collect();
+			let base = a[5..].iter().find_map(|s| s.strip_prefix("base="));
+			let say = &mut |m: &str| println!("{m}");
+			cardbuild::loyal::reference::check(
+				&lo,
+				a[2].as_ref(),
+				(&texts, &a[4]),
+				&[Act::Row, Act::Block],
+				base.map(std::path::Path::new),
+				say,
+			)?;
+		}
 		// 27-tf REF TEXT DIR: them against `qwen35_ref.py`'s DIR
 		#[cfg(feature = "vulkan")]
 		"27-tf" => {

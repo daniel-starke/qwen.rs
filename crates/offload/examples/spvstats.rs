@@ -7,8 +7,12 @@
 //!
 //! ```text
 //! cargo run --release -p offload --features vulkan --example spvstats -- \
-//!     [--bind ssss] [--device NAME] FILE.spv [FILE.spv ...]
+//!     [--bind ssss] [--device NAME] [--spec A,B,..] [--ir] FILE.spv [FILE.spv ...]
 //! ```
+//!
+//! `--spec` sets specialization constants 0, 1, ... (u32 values), `--ir`
+//! prints the driver's internal representations of the pipeline, if it
+//! offers any.
 //!
 //! `--bind` gives the descriptor type of bindings 0, 1, ... of set 0 (`s`
 //! storage buffer, `u` uniform buffer; default `ssssssss`): the pipeline
@@ -28,11 +32,22 @@ fn main() {
 	let mut bind = "ssssssss".to_string();
 	let mut want_dev: Option<String> = None;
 	let mut files = Vec::new();
+	let mut spec: Vec<u32> = Vec::new();
+	let mut ir = false;
 	let mut args = std::env::args().skip(1);
 	while let Some(a) = args.next() {
 		match a.as_str() {
 			"--bind" => bind = args.next().expect("--bind TYPES"),
 			"--device" => want_dev = Some(args.next().expect("--device NAME").to_lowercase()),
+			"--spec" => {
+				spec = args
+					.next()
+					.expect("--spec A,B,..")
+					.split(',')
+					.map(|v| v.parse().expect("--spec: u32 values"))
+					.collect()
+			}
+			"--ir" => ir = true,
 			_ => files.push(a),
 		}
 	}
@@ -143,6 +158,20 @@ fn main() {
 			)
 			.expect("pipeline layout");
 		let main = c"main";
+		let entries: Vec<vk::SpecializationMapEntry> = (0..spec.len())
+			.map(|i| vk::SpecializationMapEntry {
+				constant_id: i as u32,
+				offset: 4 * i as u32,
+				size: 4,
+			})
+			.collect();
+		let si = vk::SpecializationInfo {
+			map_entry_count: entries.len() as u32,
+			p_map_entries: entries.as_ptr(),
+			data_size: 4 * spec.len(),
+			p_data: spec.as_ptr() as *const std::ffi::c_void,
+			..Default::default()
+		};
 		for f in &files {
 			let bytes = std::fs::read(f).unwrap_or_else(|e| panic!("{f}: {e}"));
 			let words: Vec<u32> = bytes
@@ -160,11 +189,21 @@ fn main() {
 				)
 				.expect("shader module");
 			let ci = vk::ComputePipelineCreateInfo {
-				flags: vk::PipelineCreateFlags::CAPTURE_STATISTICS_KHR,
+				flags: vk::PipelineCreateFlags::CAPTURE_STATISTICS_KHR
+					| if ir {
+						vk::PipelineCreateFlags::CAPTURE_INTERNAL_REPRESENTATIONS_KHR
+					} else {
+						vk::PipelineCreateFlags::empty()
+					},
 				stage: vk::PipelineShaderStageCreateInfo {
 					stage: vk::ShaderStageFlags::COMPUTE,
 					module: sm,
 					p_name: main.as_ptr(),
+					p_specialization_info: if spec.is_empty() {
+						std::ptr::null()
+					} else {
+						&si
+					},
 					..Default::default()
 				},
 				layout: pl,
@@ -208,6 +247,41 @@ fn main() {
 						_ => format!("{}", s.value.f64),
 					};
 					println!("      {:<32} {v}", cstr(&s.name));
+				}
+				if ir {
+					let info = vk::PipelineExecutableInfoKHR {
+						pipeline: pipe,
+						executable_index: i as u32,
+						..Default::default()
+					};
+					let mut n = 0u32;
+					let f = pep
+						.fp()
+						.get_pipeline_executable_internal_representations_khr;
+					let res = f(device.handle(), &info, &mut n, std::ptr::null_mut());
+					println!("  internal representations: {n} ({res:?})");
+					let mut reps = vec![
+						vk::PipelineExecutableInternalRepresentationKHR::default();
+						n as usize
+					];
+					let _ = f(device.handle(), &info, &mut n, reps.as_mut_ptr());
+					let mut bufs: Vec<Vec<u8>> =
+						reps.iter().map(|r| vec![0u8; r.data_size]).collect();
+					for (r, b) in reps.iter_mut().zip(bufs.iter_mut()) {
+						r.p_data = b.as_mut_ptr() as *mut std::ffi::c_void;
+					}
+					let _ = f(device.handle(), &info, &mut n, reps.as_mut_ptr());
+					for (r, b) in reps.iter().zip(&bufs) {
+						println!(
+							"  -- {} ({}): {} bytes",
+							cstr(&r.name),
+							cstr(&r.description),
+							b.len()
+						);
+						if r.is_text != 0 {
+							println!("{}", String::from_utf8_lossy(b).trim_end_matches('\0'));
+						}
+					}
 				}
 			}
 			device.destroy_pipeline(pipe, None);

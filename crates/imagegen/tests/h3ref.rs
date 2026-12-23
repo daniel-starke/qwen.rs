@@ -537,9 +537,7 @@ fn card() {
 	let refs = references(&d);
 	if let Some(r) = refs.first() {
 		let (chw, ph, pw) = reference_pixels(&c, r);
-		let (mo, _, _) = vae
-			.encode_moments_by(&chw, ph, pw, &mut |t| oc.vae.encode_tile(&vae, t))
-			.unwrap();
+		let (mo, _, _) = oc.vae.encode(&vae, &chw, ph, pw).unwrap();
 		if let Ok(w) = d.get("ref0_moments") {
 			r_enc = check("card vae encoder moments", &mo, &w);
 		}

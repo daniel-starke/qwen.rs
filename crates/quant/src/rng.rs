@@ -1,5 +1,5 @@
-//! The initial noise, drawn as PyTorch's CPU `torch.randn(..., generator=
-//! torch.Generator("cpu").manual_seed(seed))` draws it, so a seed gives the
+//! Random numbers as PyTorch's CPU `torch.randn(..., generator=
+//! torch.Generator("cpu").manual_seed(seed))` draws them, so a seed gives the
 //! same image here as in diffusers / ComfyUI (up to the last bit of the
 //! transcendental functions: torch uses SLEEF's 1-ULP `logf` / `sinf` /
 //! `cosf` on AVX2).

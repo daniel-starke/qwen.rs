@@ -97,6 +97,56 @@ impl Dense {
 		Ok(d)
 	}
 
+	/// Room for tensors (name, type, shape, bytes) that are made from those of the file `path`, for
+	/// [`Dense::put`] and kernels to fill.
+	pub(crate) fn made(
+		card: &Card,
+		path: &Path,
+		all: Vec<(String, &str, Vec<usize>, usize)>,
+	) -> Result<Dense, String> {
+		let place = |n: usize| n.next_multiple_of(256);
+		let len = all.iter().map(|t| place(t.3)).sum();
+		let buf = card.buf(len as u64, Mem::Vram)?;
+		let mut at = 0;
+		let tensors = all.into_iter().map(|(n, dtype, shape, bytes)| {
+			let t = Tensor {
+				addr: buf.addr + at as u64,
+				shape,
+				dtype: dtype.to_string(),
+			};
+			at += place(bytes);
+			(n, t)
+		});
+		Ok(Dense {
+			card: card.clone(),
+			buf,
+			tensors: tensors.collect(),
+			path: path.to_path_buf(),
+			code: Code::Int4,
+			at: 0,
+			len,
+		})
+	}
+
+	/// The bytes of these tensors of [`Dense::made`].
+	pub(crate) fn put(&self, all: &[(&str, Vec<u8>)]) -> Result<(), String> {
+		let n: usize = all.iter().map(|t| t.1.len()).sum();
+		let staged = self.card.buf(n.max(1) as u64, Mem::HostWc)?;
+		let go = || {
+			let (mut at, mut parts) = (0, Vec::new());
+			for (name, b) in all {
+				staged.slice::<u8>(n)[at..][..b.len()].copy_from_slice(b);
+				let to = self.tensor(name)?.addr - self.buf.addr;
+				parts.push((at as u64, to, b.len() as u64));
+				at += b.len();
+			}
+			self.card.run_copy(&[(staged, self.buf, parts)])
+		};
+		let r = go();
+		self.card.free(staged);
+		r.map(|_| ())
+	}
+
 	pub fn tensor(&self, name: &str) -> Result<&Tensor, String> {
 		let t = self.tensors.get(name);
 		t.ok_or_else(|| format!("{}: no {name}", self.path.display()))

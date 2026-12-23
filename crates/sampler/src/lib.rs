@@ -83,6 +83,7 @@ impl SampleParams {
 
 /// A minimal, fast PRNG (xoshiro256** seeded via SplitMix64). Sufficient for
 /// sampling; not cryptographically secure.
+#[derive(Clone)]
 pub struct Rng {
 	s: [u64; 4],
 }

@@ -89,7 +89,7 @@ impl Layers {
 		s.extend(self.hc(&l.mixer_hc, w.big.addr, w.mixed.addr, w.part.addr, n));
 		s.push(vec![self.act(PLAIN, [w.mixed.addr, 0, 0], n)]);
 		let sides = self.sides();
-		s.push(self.key_rows(m, sides, n).into());
+		s.push(self.key_rows(m, sides, n));
 		let (rows, old) = self.heads(m, kv, sides, n, slot, false);
 		s.extend([rows, vec![old]]);
 		s

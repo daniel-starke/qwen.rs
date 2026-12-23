@@ -4,6 +4,7 @@ members = [
     "crates/imgio",
     "crates/vision",
     "crates/quant",
+    "crates/gguf",
     "crates/offload",
     "crates/tokenizer",
     "crates/sampler",
@@ -14,11 +15,12 @@ members = [
     "crates/cardbuild",
     "crates/chat",
     "crates/imagegen",
+    "crates/musicgen",
     "crates/qcli",
 ]
 
 [workspace.package]
-version = "2.0.0"
+version = "2.1.0"
 edition = "2021"
 license = "MIT"
 authors = ["Daniel Starke"]

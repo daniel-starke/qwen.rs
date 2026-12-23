@@ -34,8 +34,11 @@ layout(push_constant) uniform Pc { H2 k; H1 v; H1 qq; U1 uni; U1 cnt; F1 o; F1 i
 #define BM coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
 #define FM coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
 
-// queries' rows [R][256]; probabilities [256 keys][R]
-shared float16_t qs[R * 256u];
+// queries' rows, R of 256, in tiles of 16 rows x 16 elements. Each lies in one piece: the lanes that
+// load it are in each other's way where its rows lie apart. Values from one tile to the next (with
+// a gap, for the stores' banks); probabilities [256 keys][R]
+const uint TS = 272u;
+shared float16_t qs[NT * 16u * TS];
 shared float16_t p[256u * R];
 shared uint ent[64];
 // the part's entries; per subgroup and column a maximum or sum; per column
@@ -48,7 +51,7 @@ void main() {
     uint y0 = tile * T, qn = min(T, n - y0), p0 = pos.v[0] + y0;
     for (uint j = i; j < R * 256u; j += 512u) {
         uint c = j / 256u, q = c / HG;
-        qs[j] = q < qn ? qq.v[((y0 + q) * 2u + g) * HG * 256u + c % HG * 256u + j % 256u] : float16_t(0.0);
+        qs[(c / 16u * 16u + j % 256u / 16u) * TS + c % 16u * 16u + j % 16u] = q < qn ? qq.v[((y0 + q) * 2u + g) * HG * 256u + c % HG * 256u + j % 256u] : float16_t(0.0);
     }
     if (i < R) { mx[i] = -1e30; sm[i] = 0.0; }
     AM ia;
@@ -90,7 +93,7 @@ void main() {
                 }
                 [[unroll]] for (uint t = 0u; t < NT; t++) {
                     BM b;
-                    coopMatLoad(b, qs, t * 16u * 256u + d * 16u, 256u, CM);
+                    coopMatLoad(b, qs, (t * 16u + d) * TS, 16u, CM);
                     sc[t] = coopMatMulAdd(a, b, sc[t]);
                 }
             }

@@ -1,7 +1,9 @@
 //! Post recorded requests (`qcli ... --serve --record-requests DIR`) to a
 //! running server again, one after the other, without the original gaps:
 //!
-//! `cargo run --release -p server --example replay -- DIR [HOST:PORT] [--only N,M,..] [--rounds R] [--out OUT]`
+//! `cargo run --release -p server --example replay -- DIR [HOST:PORT] [--only N,M,..] [--rounds R] [--out OUT] [--api-key KEY]`
+//!
+//! `--api-key KEY`: for a server that needs one (recorded requests have none).
 //!
 //! `--out OUT`: each response as received (headers and body) to
 //! `OUT/NAME.resp` (the last round's), to compare two servers' text.
@@ -22,6 +24,7 @@ fn main() {
 	let mut only: Option<Vec<usize>> = None;
 	let mut rounds = 1usize;
 	let mut out: Option<String> = None;
+	let mut key: Option<String> = None;
 	let mut i = 0;
 	while i < args.len() {
 		match args[i].as_str() {
@@ -37,13 +40,17 @@ fn main() {
 				i += 1;
 				out = Some(args[i].clone());
 			}
+			"--api-key" => {
+				i += 1;
+				key = Some(args[i].clone());
+			}
 			a if dir.is_none() => dir = Some(a.to_string()),
 			a => addr = a.to_string(),
 		}
 		i += 1;
 	}
 	let Some(dir) = dir else {
-		eprintln!("usage: replay DIR [HOST:PORT] [--only N,M,..] [--rounds R] [--out OUT]");
+		eprintln!("usage: replay DIR [HOST:PORT] [--only N,M,..] [--rounds R] [--out OUT] [--api-key KEY]");
 		std::process::exit(2);
 	};
 	let mut files: Vec<_> = std::fs::read_dir(&dir)
@@ -59,7 +66,7 @@ fn main() {
 				continue;
 			}
 			let raw = std::fs::read(p).expect("read request");
-			let (first, total, got) = post(&addr, &raw);
+			let (first, total, got) = post(&addr, key.as_deref(), &raw);
 			let bytes = got.len();
 			if let Some(o) = &out {
 				let name = p.file_stem().unwrap().to_string_lossy();
@@ -80,7 +87,7 @@ fn main() {
 
 /// Post one recorded request; (ms to first content, ms in all, the
 /// response).
-fn post(addr: &str, raw: &[u8]) -> (f64, f64, Vec<u8>) {
+fn post(addr: &str, key: Option<&str>, raw: &[u8]) -> (f64, f64, Vec<u8>) {
 	let split = raw
 		.windows(2)
 		.position(|w| w == b"\n\n")
@@ -97,6 +104,9 @@ fn post(addr: &str, raw: &[u8]) -> (f64, f64, Vec<u8>) {
 		}
 		req.push_str(l);
 		req.push_str("\r\n");
+	}
+	if let Some(k) = key {
+		req.push_str(&format!("x-api-key: {k}\r\n"));
 	}
 	req.push_str(&format!(
 		"host: {addr}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",

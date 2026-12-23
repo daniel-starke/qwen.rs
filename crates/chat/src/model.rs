@@ -13,6 +13,8 @@ use crate::config::{Arch, Config};
 
 /// Qwen3.8-27B's prefill, about, tokens a second.
 const QWEN35_RATE: f64 = 1500.0;
+/// Loyal-6GB's.
+const LOYAL_RATE: f64 = 2000.0;
 
 /// The model of a card file.
 #[derive(Debug, Clone)]
@@ -35,6 +37,20 @@ impl Model {
 	/// The model of the card file at `path`, and its weights' `config.json`.
 	pub fn open(path: &str) -> Result<Model, String> {
 		let config = Config::parse(path)?;
+		if let Some(p) = config.gguf() {
+			let er = |e: String| format!("{path}: {e}");
+			let g = gguf::parse_file(p).map_err(|e| er(e.to_string()))?;
+			cardbuild::loyal::Map::of(&g).map_err(er)?;
+			let trained = cardbuild::loyal::trained(&g).map_err(er)?;
+			return Ok(Model {
+				path: path.to_string(),
+				config,
+				name: cardbuild::LOYAL_NAME,
+				chat: Family::Qwen38,
+				trained,
+				rate: LOYAL_RATE,
+			});
+		}
 		let p = config.weights.join(CONFIG);
 		let er = |e: String| format!("{}: {e}", p.display());
 		let text = std::fs::read_to_string(&p).map_err(|e| er(e.to_string()))?;

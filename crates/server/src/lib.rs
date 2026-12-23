@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
+mod auth;
 mod chatfmt;
 mod config;
 mod family;
@@ -27,6 +28,7 @@ mod http;
 pub mod images;
 mod json;
 mod mcp;
+pub mod music;
 mod openai;
 mod opencode;
 pub mod profile;
@@ -38,6 +40,7 @@ mod tools;
 mod tune;
 mod wire;
 
+pub use auth::ApiKeys;
 pub use config::*;
 use generate::*;
 pub use http::*;
@@ -740,6 +743,7 @@ world"
 		let r = Route {
 			loaded: None,
 			images: Some(&g),
+			music: None,
 		};
 		let mut out: Vec<u8> = Vec::new();
 		handle_request_h("GET", "/v1/models", &[], None, b"", r, &mut out).unwrap();
@@ -1601,6 +1605,7 @@ world"
 			Route {
 				loaded: Some(&l),
 				images: None,
+				music: None,
 			},
 			&mut out,
 		)
@@ -1652,6 +1657,38 @@ world"
 		assert!(body.get("config").unwrap().get("mcp").is_none());
 	}
 
+	/// With keys set the configuration takes the key from the user's
+	/// variable, which the login's credential must not replace.
+	#[test]
+	fn opencode_well_known_with_keys() {
+		let (mut l, _) = engine_server("x", 4096);
+		let doc = |l: &Loaded| {
+			let d = opencode::well_known_json(l, "h:1", [true, false]);
+			assert!(!d.contains("secret"), "{d}");
+			Json::parse(d.as_bytes()).unwrap()
+		};
+		let at = |j: &Json, path: &[&str]| {
+			let v = path.iter().try_fold(j, |j, k| j.get(k));
+			v.and_then(|v| v.as_str()).map(str::to_string)
+		};
+		let env = ["auth", "env"];
+		let key = ["config", "provider", "qwen-rs", "options", "apiKey"];
+		let mcp = ["config", "mcp", "qwen-image", "headers", "Authorization"];
+		let open = doc(&l);
+		assert_eq!(at(&open, &env).as_deref(), Some("QWEN_RS_API_KEY"));
+		assert_eq!(at(&open, &mcp), None);
+		let mut cfg = ServerConfig::default();
+		cfg.api_keys.add("secret").unwrap();
+		l.cfg = Arc::new(cfg);
+		let keyed = doc(&l);
+		assert_eq!(at(&keyed, &env).as_deref(), Some("QWEN_RS_LOGIN"));
+		assert_eq!(at(&keyed, &key).as_deref(), Some("{env:QWEN_RS_API_KEY}"));
+		assert_eq!(
+			at(&keyed, &mcp).as_deref(),
+			Some("Bearer {env:QWEN_RS_API_KEY}")
+		);
+	}
+
 	#[test]
 	fn opencode_well_known_without_host() {
 		let (l, _) = engine_server("x", 4096);
@@ -1666,6 +1703,7 @@ world"
 			Route {
 				loaded: Some(&l),
 				images: None,
+				music: None,
 			},
 			&mut out,
 		)

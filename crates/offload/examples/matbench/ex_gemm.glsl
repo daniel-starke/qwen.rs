@@ -51,8 +51,12 @@ layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Ex
 layout(set = 0, binding = 0, std430) readonly buffer At { uvec2 at[]; };
 layout(set = 0, binding = 1, std430) readonly buffer X { WT x[]; };
 layout(set = 0, binding = 1, std430) readonly buffer XU { uvec4 xu[]; };
-// two steps' activations, 16 bytes each: [16 BT rows][64 elements]
-shared uvec4 bs[512];
+// two steps' activations, each tile of 16 rows x 32 elements in one piece (a load takes longer
+// where its rows lie apart); 16 bytes from one tile to the next, of a step
+const uint TS = 34u, NS = 8u * TS;
+shared uvec4 bs[2u * NS];
+// where 16 bytes i = [16 BT rows][4] go
+#define TO(i) ((((i) >> 6u) * 2u + (((i) & 3u) >> 1u)) * TS + (((i) >> 2u) & 15u) * 2u + ((i) & 1u))
 layout(set = 0, binding = 2, std430) writeonly buffer O { float16_t o[]; };
 layout(set = 0, binding = 3, std430) readonly buffer Rs { float rs[]; };
 layout(set = 0, binding = 4, std430) readonly buffer Ts { float ts[]; };
@@ -112,7 +116,7 @@ void main() {
     uint lane = gl_LocalInvocationIndex, nl = gl_WorkGroupSize.x;
     // chunk 0 into buffer 0: 16 BT positions x 4 uvec4
     for (uint i = lane; i < 64u * BT; i += nl) {
-        bs[i] = xu[(x0 + (i >> 2u) * K) / 16u + (i & 3u)];
+        bs[TO(i)] = xu[(x0 + (i >> 2u) * K) / 16u + (i & 3u)];
     }
     barrier();
 #endif
@@ -125,7 +129,7 @@ void main() {
             coopMatLoad(bo[j], x, x0 + j * 16u * K + ke + 32u, K, CM);
         }
 #else
-        uint cur = ((k >> 6u) & 1u) * 256u, oth = 256u - cur;
+        uint cur = (k & 64u) != 0u ? NS : 0u, oth = NS - cur;
         uint kn = min(k + 64u, K - 64u);
         uvec4 tmp[2];
         [[unroll]] for (uint m = 0u; m < 2u; m++) {
@@ -133,8 +137,8 @@ void main() {
             if (i < 64u * BT) { tmp[m] = xu[(x0 + (i >> 2u) * K + kn) / 16u + (i & 3u)]; }
         }
         [[unroll]] for (uint j = 0u; j < BT; j++) {
-            coopMatLoad(be[j], bs, cur + j * 64u, 4u, CM);
-            coopMatLoad(bo[j], bs, cur + j * 64u + 2u, 4u, CM);
+            coopMatLoad(be[j], bs, cur + j * 2u * TS, 2u, CM);
+            coopMatLoad(bo[j], bs, cur + (j * 2u + 1u) * TS, 2u, CM);
         }
 #endif
         [[unroll]] for (uint i = 0u; i < 4u; i++) {
@@ -171,7 +175,7 @@ void main() {
 #ifndef XF
         [[unroll]] for (uint m = 0u; m < 2u; m++) {
             uint i = lane + m * nl;
-            if (i < 64u * BT) { bs[oth + i] = tmp[m]; }
+            if (i < 64u * BT) { bs[oth + TO(i)] = tmp[m]; }
         }
         barrier();
 #endif

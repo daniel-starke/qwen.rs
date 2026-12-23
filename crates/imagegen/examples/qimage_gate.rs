@@ -1,10 +1,12 @@
 //! The image gate: draws the frozen jobs of `crates/imagegen/gate/jobs.txt`.
 //!
 //! ```text
-//! qimage_gate MODEL OUT [--refs DIR] [--only NAME,..] [--bf16]
+//! qimage_gate MODEL OUT [--refs DIR] [--only NAME,..] [--steps N] [--seeds N] [--jobs FILE] [--bf16]
 //! ```
 //!
-//! Writes `OUT/NAME.png` per job and `OUT/times.txt`. The edits' condition images
+//! Writes `OUT/NAME.png` per job and `OUT/times.txt`; with `--seeds N` `OUT/NAME-I.png` for N
+//! other seeds instead, to judge what one image does not show. `--jobs` draws the jobs of
+//! another file of that form. The edits' condition images
 //! are those of `DIR`, the reference's images, so that every model edits the same
 //! ones; without it those of `OUT`. `--bf16` rounds every matrix' input and result and
 //! the residual to bf16, as a program that computes in bf16 does: the float noise that
@@ -22,11 +24,18 @@ fn run() -> Result<(), String> {
 		let i = a.iter().position(|x| x == k);
 		i.and_then(|i| a.get(i + 1))
 	};
-	let usage = "qimage_gate MODEL OUT [--refs DIR] [--only NAME,..] [--bf16]";
+	let usage = "qimage_gate MODEL OUT [--refs DIR] [--only NAME,..] [--steps N] [--seeds N] \
+		[--jobs FILE] [--bf16]";
 	let (model, out) = (a.first().ok_or(usage)?, a.get(1).ok_or(usage)?);
 	let out = PathBuf::from(out);
 	let refs = of("--refs").map_or(out.clone(), PathBuf::from);
 	let only: Option<Vec<&str>> = of("--only").map(|v| v.split(',').collect());
+	let steps = of("--steps").map_or(Ok(0), |v| v.parse().map_err(|_| usage))?;
+	let seeds = of("--seeds").map_or(Ok(0u64), |v| v.parse().map_err(|_| usage))?;
+	let jobs = match of("--jobs") {
+		Some(f) => std::fs::read_to_string(f).map_err(|e| format!("{f}: {e}"))?,
+		None => JOBS.into(),
+	};
 	std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
 	let m = imagegen::ImageModel::load(model.as_ref(), |_, _, _| {})?;
 	let h3 = m.kind() == imagegen::Kind::H3;
@@ -39,7 +48,7 @@ fn run() -> Result<(), String> {
 		m.round_to_bf16()?;
 	}
 	let mut times = String::new();
-	let lines = JOBS
+	let lines = jobs
 		.lines()
 		.filter(|l| !l.starts_with('#') && !l.is_empty());
 	for (i, l) in lines.enumerate() {
@@ -65,29 +74,34 @@ fn run() -> Result<(), String> {
 				imgio::load_rgba(&refs.join(format!("{last}.png")).to_string_lossy())?;
 			(w, h) = (lw, lh);
 		}
-		let o = Options {
-			prompt: prompt.into(),
-			width: w,
-			height: h,
-			seed: 5000 + i as u64,
-			images: images
-				.split(',')
-				.map(str::trim)
-				.filter(|n| !n.is_empty())
-				.map(|n| ImageSrc::Path(refs.join(format!("{n}.png"))))
-				.collect(),
-			..Options::default()
-		};
-		let r = m.generate(&o, |_, _, _| {})?;
-		let p = out.join(format!("{name}.png"));
-		imgio::save_png_rgba(&p.to_string_lossy(), r.width, r.height, &r.rgba)?;
-		let s = r.secs;
-		let t = format!(
-			"{name} {}x{} text {:.2} vae-encoder {:.2} transformer {:.2} vae {:.2}",
-			r.width, r.height, s[0], s[1], s[2], s[3]
-		);
-		println!("{t}");
-		times += &(t + "\n");
+		for k in 0..seeds.max(1) {
+			let (seed, file) = match seeds {
+				0 => (5000 + i as u64, name.to_string()),
+				_ => (6000 + 100 * i as u64 + k, format!("{name}-{k}")),
+			};
+			let o = Options {
+				prompt: prompt.into(),
+				width: w,
+				height: h,
+				seed,
+				steps,
+				images: names
+					.iter()
+					.map(|n| ImageSrc::Path(refs.join(format!("{n}.png"))))
+					.collect(),
+				..Options::default()
+			};
+			let r = m.generate(&o, |_, _, _| {})?;
+			let p = out.join(format!("{file}.png"));
+			imgio::save_png_rgba(&p.to_string_lossy(), r.width, r.height, &r.rgba)?;
+			let s = r.secs;
+			let t = format!(
+				"{file} {}x{} text {:.2} vae-encoder {:.2} transformer {:.2} vae {:.2}",
+				r.width, r.height, s[0], s[1], s[2], s[3]
+			);
+			println!("{t}");
+			times += &(t + "\n");
+		}
 	}
 	std::fs::write(out.join("times.txt"), times).map_err(|e| e.to_string())
 }

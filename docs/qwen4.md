@@ -65,14 +65,14 @@ runs today.
 ## Speed
 
 `qcli --generate`, a request for a Python module with tests after a prompt of source code of the given length,
-600 greedy tokens, the profile below, in two interleaved rounds. Tokens/J count the whole package and the card:
+600 greedy tokens, the profile below, in two or three interleaved rounds. Tokens/J count the whole package and the card:
 
 | Prompt | Prefill | Decode without drafts | Decode with drafts | Tokens a call |
 |---|---|---|---|---|
-| 66 tokens | (too short to time) | 155 to 160 tokens/s, 0.81 to 0.84 tokens/J | **238 to 247**, 1.08 to 1.16 | 2.3 to 2.4 |
-| 19102 tokens | 7380 to 7480 tokens/s, 24 to 25 tokens/J | 153 to 155, 0.77 | **229 to 230**, 1.04 to 1.06 | 2.3 |
-| 80842 tokens | 7280 to 7340, 23 | 150 to 151, 0.76 | **224**, 1.03 to 1.06 | 2.3 |
-| 271646 tokens | 6930 to 6950, 22 | 138 to 141, 0.72 to 0.73 | **194 to 199**, 0.94 | 2.3 |
+| 66 tokens | (too short to time) | 157 to 159 tokens/s, 0.92 to 0.93 tokens/J | **252 to 263**, 1.27 to 1.37 | 2.3 |
+| 19101 tokens | 8070 to 8080 tokens/s, 27 tokens/J | 161, 0.88 | **250**, 1.24 to 1.27 | 2.3 |
+| 80840 tokens | 7990, 25 | 152 to 153, 0.80 to 0.84 | **252 to 254**, 1.25 to 1.28 | 2.6 |
+| 283754 tokens (prefill: 375258) | 7350, 23 | 140 to 142, 0.78 to 0.79 | **207**, 1.07 to 1.08 | 2.2 |
 
 **The profile** (`profiles/qwen4-35b-a3b.profile`, `qcli model.card --tune-profile OUT`, 4 minutes) sets the drafts by
 thinking mode and depth from a coding agent's conversation of short replies: without thinking 5 MTP drafts at most
@@ -222,9 +222,10 @@ layer: "Drafts". This section is about everything but the routed experts.
   streams, MoE inputs and outputs lie side by side, and calls go through them in turns, so
   the other work buffers stay small. State and buffers for 3220 positions take 710 MiB, the
   routed experts' included.
-- **Two sets of matrix kernels.** From 9 positions on cooperative matrices with int8
-  activations, up to 8 positions products that read each weight once, with f32
-  activations. All other kernels are shared, and calls of any size continue each other's state.
+- **Two sets of matrix kernels.** From 9 positions on cooperative matrices, up to 8 positions packed dot
+  products that read each weight once. The activations are int8 with a scale per row in both; the
+  hyper-connections and the router take floats. Matrices of a layer that read the same input are
+  one dispatch for a few positions. All other kernels are shared, and calls of any size continue each other's state.
 - **A recorded job can run again**: the position in the sequence is in a buffer.
 
 Checked on the long text. All 41 layers are within the limits for one layer, with either
@@ -277,16 +278,16 @@ build computed on the host:
 
 | Mean KL, top-1 | Card, one position a call | Host |
 |---|---|---|
-| **code (`long`)** | **0.0230, 95.9 %** | **0.0222, 95.9 %** |
-| chat | 0.0168, 95.6 % | 0.0166, 95.6 % |
-| multilingual | 0.0589, 90.2 % | 0.0565, 90.3 % |
+| **code (`long`)** | **0.0196, 95.6 %** | **0.0222, 95.9 %** |
+| chat | 0.0179, 95.5 % | 0.0166, 95.6 % |
+| multilingual | 0.0595, 90.3 % | 0.0565, 90.3 % |
 
 **The decode path passes the accuracy gate**, which is on code.
 
 | Rates | |
 |---|---|
-| decode without drafts, greedy code in a chat | 160 to 162 tokens/s, 0.86 tokens/J, 0.1 cores busy |
-| one token | 5.9 ms on the card in ~820 dependent steps, ~0.35 ms between two jobs |
+| decode without drafts, greedy code in a chat | 157 to 159 tokens/s, 0.93 tokens/J, 0.1 cores busy |
+| one token | 5.8 ms on the card in ~820 dependent steps, ~0.35 ms between two jobs |
 
 **Less VRAM costs speed, not accuracy.** The output is the same byte for byte wherever the experts are, also
 beside an application that takes 8 GB. One token at a time, on code:
@@ -309,10 +310,10 @@ A prompt goes through the model in pieces of up to 4096 positions, layer by laye
 in calls of up to 1024, then the routed experts of the whole piece at once, so that an expert is read once
 for all its positions.
 
-- **The card makes the lists itself**: which position takes which expert, the tiles of 64, 32 and 16
+- **The card makes the lists itself**: which position takes which expert, the tiles of 128, 64, 32 and 16
   rows (an expert's rows padded to 32 from 512 positions on), the grids of the dispatches. A tile's
   workgroup stages its activations in shared memory for its four subgroups, as do the dense
-  products of 32 and 64 positions (int8, and the hyper-connections' f16 ones in tiles of 32). So the host sends all layers ahead and waits only for the end.
+  products (int8 ones in tiles of 128 positions, the hyper-connections' f16 ones of 64, fewer where a piece is short). So the host sends all layers ahead and waits only for the end.
 - **Missing experts pass through slots** borrowed from the experts unused for longest. From 320
   tokens on, the transfer queue uploads all that a layer lacks while the layer before computes, into
   two sets of slots in turns. With fewer tokens a kernel copies those the layer's router
@@ -341,14 +342,14 @@ Prompts cut from the deep text, each from another place, with the n-gram rows in
 | Tokens | Uploaded ahead | Fetched by the card | 48 a layer ahead, the rest fetched | 8 positions a call |
 |---|---|---|---|---|
 | 16 | 94 ms | 34 ms | | **32 ms** |
-| 64 | 91 ms | **54 ms** | | 119 ms |
+| 64 | 97 ms | **56 ms** | | 91 ms |
 | 128 | 91 ms | 69 ms | **69 ms** | 244 ms |
 | 192 | 93 ms | 87 ms | **82 ms** | 371 ms |
 | 256 | 93 ms | 96 ms | **84 ms** | 472 ms |
 | 384 | **98 ms** | 132 ms | | 713 ms |
-| 512 | **105 ms** | 142 ms | | 954 ms |
+| 512 | **105 ms** | 159 ms | | 661 ms |
 | 1024 | **152 ms** | 239 ms | | 2000 ms |
-| 2048 | **269 ms**, 7620 tokens/s | 383 ms | | 3953 ms |
+| 2048 | **239 ms**, 8560 tokens/s | 374 ms | | 2618 ms |
 
 (bold: what the engine does.)
 
@@ -414,19 +415,19 @@ position there itself. Prefill and decode then read them in different ways, beca
   used since it was there last and takes the others. The host has no part in it. Simulated on the deep text, a query misses 1 to 4
   blocks; with 2048 slots 9 to 19, with 1024 19 to 40.
 
-A text of 1048576 tokens of source code and documentation (`full`), in pieces of 4096, with 64 tokens one by one at
+The deep text repeated up to 1048576 tokens, in pieces of 4096, with 64 tokens one by one at
 each length. The context is laid out for all of it from the start, which leaves 8.25 GiB for experts:
 
 | Positions | Prefill, last piece | One token on the card |
 |---|---|---|
-| 4096 | 7040 tokens/s | 8.8 ms |
-| 32768 | 7210 tokens/s | 9.5 ms |
-| 131072 | 6860 tokens/s | 9.0 ms |
-| 262144 | 6520 tokens/s | 9.5 ms |
-| 524288 | 5930 tokens/s | 9.9 ms |
-| 1048576 | 4220 tokens/s | 10.6 ms |
+| 4096 | 7940 tokens/s | 6.4 ms |
+| 32768 | 7970 tokens/s | 6.4 ms |
+| 131072 | 7620 tokens/s | 6.5 ms |
+| 262144 | 7240 tokens/s | 6.8 ms |
+| 524288 | 6460 tokens/s | 6.9 ms |
+| 1048576 | 4440 tokens/s | 7.6 ms |
 
-All of it takes 192 s. In a context of 262144 positions, which leaves more room for experts, prefill is 4 to 5 %
+All of it takes 176 s. In a context of 262144 positions, which leaves more room for experts, prefill is 4 to 5 %
 faster at the same depth (on the deep text). The first token after a prefill, when the cache is empty, takes 1.2 to 3.2 ms longer.
 
 **The bus limits prefill towards the full context.** From about 600000 positions on (computed), the keys and values of a layer and
@@ -437,7 +438,7 @@ the missing experts of four layers take longer to upload than those layers compu
 shared memory, which are the experts, keys and values in RAM. The process has 51 GiB of RAM in use. When Windows lowers its
 grant during the run, the engine gives slots back.
 
-With `qcli`, a prompt of 19101 tokens takes 2.56 s (7400 to 7460 tokens/s, 24 to 25 tokens/J), and 600 greedy tokens follow at
+With `qcli`, a prompt of 19101 tokens takes 2.36 s (8070 to 8080 tokens/s, 27 tokens/J), and 600 greedy tokens follow at
 157 tokens/s, 229 with drafts. After a prompt of 1033747 tokens the 155 tokens of the answer come at 84 tokens/s. It had to quote two
 sentences hidden at 7 % and 62 % of the prompt and to name the file that defines a certain structure. All three were right.
 
@@ -488,8 +489,8 @@ q4layers OUT/model.card REF far 262144 4096 engine      # the error by depth
 
 Several positions in one call cost little more than one, because most of a call's time is reading weights
 and waiting between steps. So a call verifies guesses at the next tokens (`Engine::verify`,
-`engine/drafts.rs`): on the card 1 position takes 5.9 ms, 2 take 7.0, 4 take 8.7 and 8 take 14.0 at 4096 positions of
-context; a further position adds 0.9 to 1.2 ms, of which ~0.55 ms are the routed experts it adds. Guesses come from the
+`engine/drafts.rs`): on the card 1 position takes 5.8 ms, 2 take 6.6, 4 take 8.0 and 8 take 10.9 at 4096 positions of
+context; a further position adds ~0.7 ms, of which ~0.55 ms are the routed experts it adds. Guesses come from the
 context, where the last tokens occurred before, or from the model's MTP layer. Drafting is on when
 `model.card` names that layer; `QWEN_MTP_N=0` and `QWEN_SUFFIX=0` turn the two kinds off.
 
@@ -497,12 +498,12 @@ context, where the last tokens occurred before, or from the model's MTP layer. D
 
 | | Without drafts | With drafts | Tokens a call | Tokens/J |
 |---|---|---|---|---|
-| code | 160 to 162 tokens/s | **250 to 251** | 2.3 | 0.86 to 1.18 |
-| code after a prompt of 19101 tokens | 157 | **229** | 2.3 | 0.84 to 1.08 |
-| arithmetic with explanations | 162 | **224** | 2.3 | 0.86 to 1.04 |
-| prose, English | 161 to 162 | **197 to 198** | 1.6 | 0.85 to 0.98 |
-| prose, German | 162 to 163 | **171 to 173** | 1.6 | 0.86 to 0.88 |
-| a file printed again with a change | 158 | **510 to 512** | 7.7 | 0.85 to 2.2 |
+| code | 157 to 159 tokens/s | **252 to 263** | 2.3 | 0.93 to 1.32 |
+| code after a prompt of 19101 tokens | 161 | **250** | 2.3 | 0.88 to 1.26 |
+| arithmetic with explanations | 165 to 166 | **249 to 252** | 2.5 | 0.89 to 1.24 |
+| prose, English | 165 to 167 | **198 to 199** | 1.5 | 0.91 to 1.02 |
+| prose, German | 163 to 166 | **176 to 177** | 1.6 | 0.89 to 0.94 |
+| a file printed again with a change | 161 to 162 | **622** | 7.7 | 0.88 to 2.5 |
 
 **Drafts change the speed, not the text.** Greedy output is the same byte for byte, sampled output with the same
 seed too. A position's logits are the same bit by bit in a call of any size and after wrong guesses,
@@ -743,7 +744,7 @@ not always, hence the ranges. Power is the whole board's.
 
 | | Cooperative matrix, int8 activation | Cooperative matrix, f16 activation | dp4a, int8 activation |
 |---|---|---|---|
-| ceiling without memory traffic | 205 | 104 | 38 |
+| ceiling without memory traffic | 174 | 50 (100 with sums in f16) | 35 |
 | int4 expert, gate and up, 64 tokens | 38 | 28 | 23 |
 | ... 128 tokens | 59 | 33 | 23 |
 | ... 512 tokens | 72 | 38 | 24 |
@@ -753,8 +754,8 @@ not always, hence the ranges. Power is the whole board's.
 
 Cooperative matrices win everywhere, on energy too. The int8 form is the
 fastest. The f16 form takes the activation as it is, without the rounding
-error of int8, and still beats dp4a by a fifth to a half. Both stay far below
-their ceilings, so loading the operands is what limits them. At 16 tokens an
+error of int8, and still beats dp4a by a fifth to a half, at up to three quarters of its ceiling. The
+int8 form stays far below its own, so loading the operands is what limits it. At 16 tokens an
 expert the rate falls to 9-10 TMAC/s: prefill pieces must be large enough to
 give an expert many tokens.
 
@@ -1169,13 +1170,14 @@ n-gram part runs on one core.
   times 86 s, so a build with the search about 26 and 60 minutes. The experts' search grows fastest.
 
 **Accuracy of the build**, run from its own files on the host and in the engine on the card (mean KL divergence and
-top-1 agreement with BF16; prefill with int8 activations in pieces of 4096, decode one position a call):
+top-1 agreement with BF16; prefill in pieces of 4096, decode in calls of up to 8 positions, which give the same bits as one; the
+host decodes with float inputs for the dense matrices, the card with int8 ones):
 
 | Text | Prefill, host | Prefill, card | Decode, host | Decode, card |
 |---|---|---|---|---|
-| **code (`long`)** | **0.0238, 96.1 %** | **0.0236, 95.8 %** | **0.0222, 95.9 %** | **0.0230, 95.9 %** |
-| chat | 0.0175, 95.7 % | 0.0186, 95.4 % | 0.0166, 95.6 % | 0.0168, 95.6 % |
-| multilingual | 0.0587, 90.2 % | 0.0593, 89.9 % | 0.0565, 90.3 % | 0.0589, 90.2 % |
+| **code (`long`)** | **0.0238, 96.1 %** | **0.0237, 95.8 %** | **0.0222, 95.9 %** | **0.0196, 95.6 %** |
+| chat | 0.0175, 95.7 % | 0.0186, 95.4 % | 0.0166, 95.6 % | 0.0179, 95.5 % |
+| multilingual | 0.0587, 90.2 % | 0.0593, 89.9 % | 0.0565, 90.3 % | 0.0595, 90.3 % |
 
 Code passes the gate in both phases, and so would chat; multilingual text misses it, with a third less KL than int4.
 All 41 layers are within their limits. The MTP layer on the reference's streams has 0.0025 on code, so nearly all of
@@ -1444,7 +1446,7 @@ which is as accurate and faster (below, and [flash-next.md](flash-next.md) "Prec
   in the code, or none.
 
 **Qwen4-35B-A3B keeps int8.** A whole build with the dense matrices, the MTP layer's and the output head in the code (4 bits for the
-attention queries and the delta-net's `z`, 8 for the others), in the engine against the build with int8, both with the same experts:
+attention queries and the delta-net's `z`, 8 for the others), in the engine against the build with int8, both with the same experts and with float inputs in calls of a few positions:
 
 | | int8 | Trellis code |
 |---|---|---|

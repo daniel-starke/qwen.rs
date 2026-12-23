@@ -4,11 +4,12 @@
 use crate::*;
 
 /// What a connection's thread serves: the settings, the chat engine if
-/// any, image generation if configured.
+/// any, image and music generation if configured.
 pub(crate) struct Service {
 	cfg: Arc<ServerConfig>,
 	loaded: Option<Arc<Loaded>>,
 	images: Option<Arc<images::Images>>,
+	music: Option<music::Music>,
 }
 
 pub(crate) fn handle_conn(stream: TcpStream, srv: &Service) {
@@ -47,6 +48,10 @@ pub(crate) fn handle_conn(stream: TcpStream, srv: &Service) {
 		.find(|(k, _)| k == "content-length")
 		.and_then(|(_, v)| v.parse::<usize>().ok())
 		.unwrap_or(0);
+	if !srv.cfg.api_keys.allow(method, path, &headers) {
+		refuse(&mut buf, method, path, cl);
+		return;
+	}
 	let mut body = vec![0u8; cl];
 	if cl > 0 && buf.read_exact(&mut body).is_err() {
 		return;
@@ -69,8 +74,29 @@ pub(crate) fn handle_conn(stream: TcpStream, srv: &Service) {
 	let r = Route {
 		loaded: srv.loaded.as_deref(),
 		images: srv.images.as_deref(),
+		music: srv.music.as_ref(),
 	};
 	let _ = handle_request_h(method, path, &headers, local, &body, r, w);
+}
+
+/// Answer a request without a valid key ([`ServerConfig::api_keys`]) whose
+/// body has `len` bytes. The body is read first and dropped: closing the
+/// connection on unread bytes resets it, and the client may not see the
+/// answer. How much and how long is limited, as anyone can send one.
+fn refuse(buf: &mut BufReader<TcpStream>, method: &str, path: &str, len: usize) {
+	const MAX_BODY: u64 = 64 << 20;
+	const PATIENCE: std::time::Duration = std::time::Duration::from_secs(10);
+	let from = buf
+		.get_ref()
+		.peer_addr()
+		.map_or(String::new(), |a| format!(" from {a}"));
+	quant::progress::line(&format!(
+		"401: {method:?} {path:?}{from} without a valid API key"
+	));
+	let _ = buf.get_ref().set_read_timeout(Some(PATIENCE));
+	let body = &mut buf.by_ref().take(MAX_BODY.min(len as u64));
+	let _ = std::io::copy(body, &mut std::io::sink());
+	let _ = write_unauthorized(buf.get_mut());
 }
 
 /// A recorded request ([`ServerConfig::record_dir`]): `METHOD PATH`, the
@@ -175,15 +201,17 @@ pub(crate) fn handle_request(
 	let r = Route {
 		loaded,
 		images: None,
+		music: None,
 	};
 	handle_request_h(method, path, &[], None, body, r, w)
 }
 
-/// What a request may reach: the chat engine, image generation.
+/// What a request may reach: the chat engine, image and music generation.
 #[derive(Clone, Copy)]
 pub(crate) struct Route<'a> {
 	pub(crate) loaded: Option<&'a Loaded>,
 	pub(crate) images: Option<&'a images::Images>,
+	pub(crate) music: Option<&'a music::Music>,
 }
 
 /// [`handle_request`] with the request's headers (lower-case names) and the
@@ -200,6 +228,7 @@ pub(crate) fn handle_request_h(
 	let Route {
 		loaded,
 		images: img,
+		music,
 	} = r;
 	// Route on the path alone. Claude Code posts to `/v1/messages?beta=true`,
 	// and matching the raw request target meant that 404'd, which the client
@@ -233,14 +262,14 @@ pub(crate) fn handle_request_h(
 					.map(|(_, v)| v.clone())
 					.or_else(|| local.map(|a| a.to_string()))
 					.unwrap_or_else(|| "127.0.0.1".to_string());
-				let body = opencode::well_known_json(l, &host, img.is_some());
+				let body = opencode::well_known_json(l, &host, [img.is_some(), music.is_some()]);
 				respond_json(w, 200, "OK", &body)
 			}
 			None => write_error(w, 503, "model not loaded"),
 		},
-		(_, "/mcp") => match img {
-			Some(g) => mcp::handle(w, g, method, headers, body),
-			None => write_error(w, 404, "MCP image tools need --image-model"),
+		(_, "/mcp") => match (img, music) {
+			(None, None) => write_error(w, 404, "MCP tools need --image-model or --music-model"),
+			(images, music) => mcp::handle(w, mcp::Tools { images, music }, method, headers, body),
 		},
 		("POST", "/v1/images/generations" | "/images/generations") => match img {
 			Some(g) => images::handle_generations(w, g, body),
@@ -254,14 +283,15 @@ pub(crate) fn handle_request_h(
 		// too (an OpenAI or Anthropic client ignores it); there must be no
 		// `status` field, which is what tells Zed's llama.cpp provider it is
 		// talking to a multi-model router rather than one loaded model.
-		// Without a chat engine the image model is the one listed, if any.
+		// Without a chat engine the image or music model is the one listed, if any.
 		("GET", "/v1/models" | "/models") => {
 			let meta = loaded.map_or(String::new(), |l| {
 				format!(",\"meta\":{}", openai::model_meta_json(l))
 			});
 			let id = loaded
 				.map(|l| l.model_id())
-				.or_else(|| img.map(|g| g.info().id));
+				.or_else(|| img.map(|g| g.info().id))
+				.or_else(|| music.map(|_| "ace-music-v1-flash"));
 			let data = id.map_or(String::new(), |m| {
 				format!(
 					"{{\"id\":{},\"type\":\"model\",\"object\":\"model\",\"created\":0,\"owned_by\":\"qwen.rs\"{meta}}}",
@@ -372,12 +402,20 @@ pub fn serve_engine(
 	serve_loaded(loaded, host, port, &what);
 }
 
-/// Serve only the image routes (`/mcp`, `/v1/images/*`) with the settings
+/// Whether requests need a key, beside the address the server listens on.
+fn announce_keys(cfg: &ServerConfig) {
+	if !cfg.api_keys.is_empty() {
+		eprintln!("requests need an API key, except for /health and /.well-known/opencode");
+	}
+}
+
+/// Serve only the image routes (`/mcp`, `/v1/images/*`) and music (`/mcp`) with the settings
 /// `cfg`: no chat model.
-pub fn serve_images(cfg: ServerConfig, host: &str, port: u16) {
+pub fn serve_media(cfg: ServerConfig, host: &str, port: u16) {
 	let cfg = Arc::new(cfg);
 	let srv = Arc::new(Service {
 		images: cfg.images.clone().map(images::Images::start),
+		music: cfg.music.clone().map(music::Music::new),
 		cfg,
 		loaded: None,
 	});
@@ -389,14 +427,16 @@ pub fn serve_images(cfg: ServerConfig, host: &str, port: u16) {
 			return;
 		}
 	};
-	let dir = srv
-		.cfg
-		.images
-		.as_ref()
-		.map_or(String::new(), |c| c.dir.display().to_string());
+	let images = srv.cfg.images.as_ref();
+	let images = images.map(|c| format!("images: {}", c.dir.display()));
+	let music = srv.cfg.music.as_ref();
+	let music = music.map(|c| format!("music: {}", c.card.display()));
+	let what: Vec<String> = images.into_iter().chain(music).collect();
 	eprintln!(
-		"qwen.rs HTTP server listening on http://{addr}  (images only: {dir}, loaded on the first job; MCP at /mcp)"
+		"qwen.rs HTTP server listening on http://{addr}  ({}, loaded for a job; no chat; MCP at /mcp)",
+		what.join(", ")
 	);
+	announce_keys(&srv.cfg);
 	for s in listener.incoming().flatten() {
 		let srv = srv.clone();
 		thread::spawn(move || handle_conn(s, &srv));
@@ -417,10 +457,22 @@ pub(crate) fn serve_loaded(loaded: Loaded, host: &str, port: u16, what: &str) {
 		});
 		g
 	});
+	let music = loaded.cfg.music.clone().map(|c| {
+		let l = loaded.clone();
+		let m = music::Music::new(c);
+		m.on_job(move || {
+			l.eng
+				.lock()
+				.unwrap_or_else(|e| e.into_inner())
+				.release_devices();
+		});
+		m
+	});
 	let srv = Arc::new(Service {
 		cfg: loaded.cfg.clone(),
 		loaded: Some(loaded),
 		images,
+		music,
 	});
 	let addr = format!("{host}:{port}");
 	let listener = match TcpListener::bind(&addr) {
@@ -431,11 +483,77 @@ pub(crate) fn serve_loaded(loaded: Loaded, host: &str, port: u16, what: &str) {
 		}
 	};
 	eprintln!("qwen.rs HTTP server listening on http://{addr}  ({what})");
+	announce_keys(&srv.cfg);
 	if quant::ltime::on() {
 		eprintln!("[load] {:6.2}  listening", quant::ltime::now());
 	}
 	for s in listener.incoming().flatten() {
 		let srv = srv.clone();
 		thread::spawn(move || handle_conn(s, &srv));
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	/// The answer of a server without a model to `head` and `body`.
+	fn ask(keys: &[&str], head: &str, body: &[u8]) -> String {
+		let mut cfg = ServerConfig::default();
+		keys.iter().for_each(|k| cfg.api_keys.add(k).unwrap());
+		let srv = Service {
+			cfg: Arc::new(cfg),
+			loaded: None,
+			images: None,
+			music: None,
+		};
+		let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+		let addr = listener.local_addr().unwrap();
+		thread::scope(|s| {
+			s.spawn(|| handle_conn(listener.accept().unwrap().0, &srv));
+			let mut c = TcpStream::connect(addr).unwrap();
+			write!(c, "{head}\r\ncontent-length: {}\r\n\r\n", body.len()).unwrap();
+			c.write_all(body).unwrap();
+			let mut r = String::new();
+			c.read_to_string(&mut r).unwrap();
+			r
+		})
+	}
+
+	#[test]
+	fn a_request_needs_one_of_the_keys() {
+		let keys = ["one", "two"];
+		let post = "POST /v1/messages?beta=true HTTP/1.1";
+		// larger than the sockets' buffers: the whole body has to be taken
+		// for the client to see the answer
+		let body = vec![b' '; 8 << 20];
+		for h in ["", "\r\nX-Api-Key: three", "\r\nAuthorization: Bearer on"] {
+			let r = ask(&keys, &format!("{post}{h}"), &body);
+			assert!(r.starts_with("HTTP/1.1 401 Unauthorized\r\n"), "{r}");
+			let j = Json::parse(r.split("\r\n\r\n").nth(1).unwrap().as_bytes()).unwrap();
+			let e = j.get("error").unwrap();
+			assert_eq!(
+				e.get("type").and_then(|t| t.as_str()),
+				Some("authentication_error")
+			);
+		}
+		// with a key the request is routed: there is no model
+		for h in ["X-Api-Key: one", "Authorization: Bearer two"] {
+			let r = ask(&keys, &format!("{post}\r\n{h}"), b"{}");
+			assert!(r.contains("model not loaded"), "{r}");
+		}
+		assert!(ask(&[], post, b"{}").contains("model not loaded"));
+	}
+
+	#[test]
+	fn open_routes_need_no_key() {
+		let r = ask(&["one"], "GET /health HTTP/1.1", b"");
+		assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+		let r = ask(&["one"], "GET /.well-known/opencode HTTP/1.1", b"");
+		assert!(r.contains("model not loaded"), "{r}");
+		for path in ["/v1/models", "/props"] {
+			let r = ask(&["one"], &format!("GET {path} HTTP/1.1"), b"");
+			assert!(r.starts_with("HTTP/1.1 401"), "{r}");
+		}
 	}
 }

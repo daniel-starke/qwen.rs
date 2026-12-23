@@ -129,7 +129,7 @@ pub fn check(
 	let f = layer::open(&out.join(HEAD))?.0;
 	let (norm, head) = (f.f32("norm")?, layer::read_float(&f, "lm_head", true)?);
 	let hs = xs.map(|x| refm::rmsnorm(&x, w, &norm));
-	let bf = std::fs::read(dir.join("head.bf16")).map_err(|e| e.to_string())?;
+	let bf = Head::read(dir)?;
 	// the head's inputs `hs`, each text without its last `less` positions, against the file's
 	let mut score = |net: &mut Net, file: &str, hs: &[(String, &[f32])], less: usize| {
 		let (mut want, mut rows, mut counts) = (Vec::new(), Vec::new(), Vec::new());
@@ -231,9 +231,7 @@ pub fn score(
 	mut f: impl FnMut(usize, usize) -> Result<Vec<f32>, String>,
 ) -> Result<Kl, String> {
 	const ROWS: usize = 256;
-	let ck = std::fs::read(dir.join("head.bf16")).map_err(|e| e.to_string())?;
-	let of = |b: &[u8]| f32::from_bits((u16::from_le_bytes([b[0], b[1]]) as u32) << 16);
-	let head: Vec<f32> = ck.chunks_exact(2).map(of).collect();
+	let head = Head::read(dir)?.floats();
 	let w = dims_in(dir)?.w;
 	let (v, h) = (
 		head.len() / w,

@@ -9,12 +9,14 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::ops::Range;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use crate::embeds::ImageSpan;
 use cardbuild::flash::mrope;
-use offload::card::{Buf, Card, Disp, Job, Mem, Timeline};
+use cardbuild::qwen35::looped;
+use offload::card::{Buf, Card, Disp, Job, Mem, Pipe, Timeline};
 use offload::vram;
 use quant::ltime::span;
 use quant::snap::{self, Chunk};
@@ -25,12 +27,13 @@ use crate::config::Config;
 use crate::embeds::Embeds;
 use crate::engine::Stats;
 use crate::pending::{Back, Undoable};
-use crate::session::Core;
+use crate::session::{Core, Pick};
 use crate::state::{Kept, Saved};
 use crate::vision::Tower;
 use crate::weights::RESERVE;
 
 mod drafts;
+mod run;
 use drafts::Spec;
 
 /// Positions of a sequence at most.
@@ -58,9 +61,12 @@ enum Key {
 	/// the MTP layer's keys and values: row of the residual, rows
 	Keys(usize, usize),
 	/// its draft: row of the residual, or the rows of the draft before that it goes on from; rows
-	Draft(Result<usize, usize>, usize),
-	/// the drafter's block
-	Block,
+	/// whether it may be any token
+	Draft(Result<usize, usize>, usize, bool),
+	/// the drafter's block, and [`Key::Undo`] beside it if not 0; whether its drafts may be any token
+	Block(usize, bool),
+	/// a run of calls whose tokens the card draws
+	Run,
 }
 
 /// A job and what its steps do.
@@ -102,9 +108,15 @@ pub struct Engine {
 	tower: Option<Tower>,
 	drafts: Option<Drafts>,
 	spec: Spec,
+	/// what a run of tokens that the card draws needs, once there was one
+	own: Option<run::Own>,
+	/// there was no room for that
+	no_run: bool,
 	pos: usize,
 	/// positions a sequence may have
 	ctx: usize,
+	/// the tokens that get logits
+	tokens: Range<usize>,
 	saved: Saved,
 	/// calls of a few positions so far
 	calls: usize,
@@ -123,6 +135,12 @@ impl Engine {
 			return Err(format!("a context of {ctx} positions, not 1 to {CTX}"));
 		}
 		let mut files = Files::open(c)?;
+		if files.looped.is_some() && ctx > looped::POSITIONS {
+			return Err(format!(
+				"a context of {ctx} positions, this model has {}",
+				looped::POSITIONS
+			));
+		}
 		let card = files.card.clone();
 		let sp = span(|| "qwen35: layers".into());
 		let mut layers = Layers::new(&files)?;
@@ -139,12 +157,13 @@ impl Engine {
 			layers.draft_with(&files)?;
 		}
 		let (r, emb) = std::thread::scope(|s| {
-			let emb = s.spawn(|| Embeds::read(&c.emb, files.vocab, files.d.w));
+			let emb = s.spawn(|| files.embeddings(&c.emb));
 			(files.load(), emb.join())
 		});
 		r?;
 		let emb = emb.map_err(|_| "a reader panicked")??;
 		layers.make_keys(ctx, card.vram().left(vram::reserve(RESERVE)))?;
+		let tokens = 0..files.vocab;
 		let v = card.vram();
 		let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
 		eprintln!(
@@ -166,6 +185,8 @@ impl Engine {
 			logits: card.buf((FEW * files.vocab * 4) as u64, Mem::HostCached)?,
 			drafts,
 			spec: Spec::new(&card, &mut files)?,
+			own: None,
+			no_run: false,
 			layers,
 			files,
 			emb,
@@ -173,6 +194,7 @@ impl Engine {
 			tower: None,
 			pos: 0,
 			ctx,
+			tokens,
 			saved: Saved::default(),
 			calls: 0,
 			more: (Instant::now() + PAUSE[0], PAUSE[0], None),
@@ -194,8 +216,13 @@ impl Engine {
 		}
 	}
 
-	/// `few`: a chain of small steps.
-	fn record(&self, s: &[(&'static str, Vec<Disp>)], few: bool) -> Result<Named, String> {
+	/// The steps `s`, so many times. `few`: a chain of small steps.
+	fn record(
+		&self,
+		s: &[(&'static str, Vec<Disp>)],
+		times: usize,
+		few: bool,
+	) -> Result<Named, String> {
 		if std::env::var_os("QWEN_LIST_STEPS").is_some() {
 			for (i, (k, d)) in s.iter().enumerate() {
 				let g: Vec<_> = d.iter().map(|d| d.grid).collect();
@@ -206,10 +233,11 @@ impl Engine {
 		let marks = self.shares.is_some();
 		let d: Vec<&[Disp]> = s.iter().map(|s| &s.1[..]).collect();
 		let j = match few {
-			true => self.files.card.record_chain(&d, marks)?,
-			false => self.files.card.record_steps(&d, 1, marks)?,
+			true => self.files.card.record_chain(&d, times, marks)?,
+			false => self.files.card.record_steps(&d, times, marks)?,
 		};
-		Ok((j, s.iter().map(|s| s.0).collect()))
+		let names = s.iter().map(|s| s.0);
+		Ok((j, names.cycle().take(times * s.len()).collect()))
 	}
 
 	/// Run jobs one after the other.
@@ -280,7 +308,7 @@ impl Engine {
 		};
 		let done = self.run(&jobs);
 		// (the row a piece ends in is another one each time)
-		if !matches!(key, Key::Keys(row, _) | Key::Draft(Ok(row), _) if row >= FEW) {
+		if !matches!(key, Key::Keys(row, _) | Key::Draft(Ok(row), ..) if row >= FEW) {
 			self.jobs.insert(key, jobs);
 		}
 		done
@@ -306,7 +334,9 @@ impl Engine {
 		}
 		self.check(ids)?;
 		self.spec.back.tried = None;
+		self.settle()?;
 		self.catch_up(ids[0])?;
+		self.watch(ids);
 		self.calls += 1;
 		if n > FEW || self.calls.is_multiple_of(FIT_EVERY) {
 			self.fit()?;
@@ -390,6 +420,23 @@ impl Engine {
 		self.layers.limit(positions)
 	}
 
+	/// [`Core::only`]; the logits of the other tokens are old ones then.
+	fn only_of(&mut self, tokens: Range<usize>) -> Result<(), String> {
+		let whole = [tokens.start, tokens.end]
+			.iter()
+			.all(|t| t.is_multiple_of(128));
+		if tokens.is_empty() || tokens.end > self.files.vocab || !whole {
+			return Err(format!("no logits for the tokens {tokens:?}"));
+		}
+		if self.tokens != tokens {
+			self.tokens = tokens;
+			self.jobs.clear();
+			let own = self.own.take();
+			own.into_iter().for_each(|o| o.free(&self.files.card));
+		}
+		Ok(())
+	}
+
 	/// What drafts.
 	pub fn drafter(&self) -> Option<Drafts> {
 		self.drafts
@@ -440,13 +487,14 @@ impl Engine {
 					batch - 1
 				});
 				if !s.is_empty() {
-					jobs.steps.push((self.record(s, few)?, wait));
+					jobs.steps.push((self.record(s, 1, few)?, wait));
 				}
 			}
 			Ok(())
 		};
 		let (mut s, nl) = (l.embed(n), l.dm.nl);
 		for i in 0..nl {
+			s.extend(l.enter(i, n));
 			s.extend(l.layer(i, c));
 			if seen {
 				s.extend(l.read(i, n));
@@ -465,7 +513,7 @@ impl Engine {
 		}
 		if few {
 			if rows > 0 {
-				s.extend(l.logits(n - rows, rows, self.logits.addr));
+				s.extend(l.logits(n - rows, rows, self.logits.addr, &self.tokens));
 			}
 			add(&mut s)?;
 		}
@@ -474,7 +522,8 @@ impl Engine {
 
 	/// The logits of rows `at..at + n`, up to [`FEW`], of the last call.
 	pub fn rows(&mut self, at: usize, n: usize) -> Result<&[f32], String> {
-		let j = self.record(&self.layers.logits(at, n, self.logits.addr), true)?;
+		let l = &self.layers;
+		let j = self.record(&l.logits(at, n, self.logits.addr, &self.tokens), 1, true)?;
 		self.run(&Jobs::one(j))?;
 		Ok(self.last(n))
 	}
@@ -520,7 +569,7 @@ impl Engine {
 						ahead: false,
 					},
 				);
-				self.record(&steps, n <= FEW)?.0.run()?;
+				self.record(&steps, 1, n <= FEW)?.0.run()?;
 				card.run_copy(&[(self.layers.x, s, vec![(0, 0, bytes)])])?;
 				out.extend_from_slice(s.slice::<f32>(n * w));
 			}
@@ -549,6 +598,7 @@ impl Engine {
 		self.reach(pos.max(1) - 1, 1)?;
 		self.layers.load(&mut self.saved, pos, fixed, keys)?;
 		self.layers.changed();
+		(self.spec.owed, self.spec.rare) = (None, None);
 		self.layers.images = images;
 		self.emb.clear();
 		self.pos = pos;
@@ -611,6 +661,7 @@ impl Core for Engine {
 		self.layers.images.clear();
 		self.emb.clear();
 		self.spec.back = Back::default();
+		(self.spec.owed, self.spec.rare) = (None, None);
 		self.pos = 0;
 		Ok(())
 	}
@@ -688,8 +739,27 @@ impl Core for Engine {
 		self.spec.meter.costs()
 	}
 
+	fn only(&mut self, tokens: Range<usize>) -> Result<(), String> {
+		self.only_of(tokens)
+	}
+
+	fn ahead(&self) -> usize {
+		self.ahead_of()
+	}
+
+	fn write(
+		&mut self,
+		next: u32,
+		said: &[u32],
+		draws: &[f32],
+		how: &Pick,
+	) -> Result<Vec<u32>, String> {
+		self.write_on(next, said, draws, how)
+	}
+
 	fn snapshot(&mut self) -> Result<Vec<Vec<Chunk>>, String> {
 		self.spec.back.tried = None;
+		self.settle()?;
 		let row = self.one_pending()?;
 		let mut at = (self.pos as u64).to_le_bytes().to_vec();
 		at.extend(mrope::to_bytes(&self.layers.images));
@@ -730,5 +800,9 @@ impl Drop for Engine {
 		self.saved.free(&self.files.card);
 		self.files.card.free(self.logits);
 		self.spec.free(&self.files.card);
+		self.own
+			.take()
+			.into_iter()
+			.for_each(|o| o.free(&self.files.card));
 	}
 }

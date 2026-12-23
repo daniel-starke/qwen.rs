@@ -27,7 +27,7 @@ use std::sync::atomic::AtomicUsize;
 #[cfg(feature = "vulkan")]
 use std::sync::atomic::Ordering;
 #[cfg(feature = "vulkan")]
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 #[cfg(feature = "vulkan")]
 use std::time::Instant;
 
@@ -69,7 +69,7 @@ pub struct OnCard {
 	pub card: offload::card::Card,
 	pub te: crate::cardte::CardTe,
 	pub dit: super::carddit::CardDit,
-	pub vae: super::cardvae::CardVae,
+	pub vae: Arc<super::cardvae::CardVae>,
 	/// the tower's file; its deepstack mergers, its position grid and itself, read by
 	/// the first edit
 	vision: Option<PathBuf>,
@@ -103,7 +103,7 @@ impl OnCard {
 			})?,
 		};
 		Ok(OnCard {
-			vae: super::cardvae::CardVae::new(&card, &cfg.vae)?,
+			vae: Arc::new(super::cardvae::CardVae::new(&card, &cfg.vae)?),
 			card,
 			te,
 			dit,
@@ -150,8 +150,7 @@ impl OnCard {
 		gen: &mut TorchGen,
 	) -> Result<(Vec<f32>, usize, usize), String> {
 		let (chw, ph, pw) = reference_pixels(cfg, r);
-		let (m, mh, mw) =
-			vae.encode_moments_by(&chw, ph, pw, &mut |t| self.vae.encode_tile(vae, t))?;
+		let (m, mh, mw) = self.vae.encode(vae, &chw, ph, pw)?;
 		Ok(sample_latents(cfg, &m, mh, mw, gen))
 	}
 }
@@ -342,88 +341,99 @@ impl Model {
 		let tenc = &self.te;
 		let mut m = self.card.lock().unwrap_or_else(|e| e.into_inner());
 		let m = &mut *m;
-		progress("text encoder", 0, 0);
-		let vis = match refs.is_empty() {
-			true => None,
-			false => {
-				let conds: Vec<Cond> = refs
-					.iter()
-					.map(|r| Cond {
-						orig: r.vision.orig,
-						w: r.vision.w,
-						h: r.vision.h,
-						rgba: r.vision.rgba.clone(),
-					})
-					.collect();
-				Some(m.vision_rows(dir, tenc, &conds)?)
-			}
-		};
-		let pads: Vec<usize> = vis
-			.as_ref()
-			.map_or_else(Vec::new, |v| v.grids.iter().map(|&(r, c)| r * c).collect());
-		let (ids, tags) = super::te::presentation(&tenc.tok, &o.prompt, &pads)?;
-		let hidden = m.encode(tenc, &ids, vis.as_ref())?;
-		drop(vis);
-		canceled()?;
-		let t_te = t0.elapsed().as_secs_f64();
-
-		let t1 = Instant::now();
 		let vae = Vae::open(dir, &cfg.vae)?;
-		let mut ref_lat = Vec::with_capacity(refs.len());
-		if !refs.is_empty() {
-			progress("vae encoder", 0, 0);
-			for r in &refs {
-				ref_lat.push(m.reference(&vae, cfg, r, &mut gen)?);
-				canceled()?;
-			}
-		}
-		drop(refs);
-		let t_venc = t1.elapsed().as_secs_f64();
+		let (halves, edit) = (m.vae.clone(), !refs.is_empty());
+		let (rows, r0, [t_te, t_venc, t_dit]) = std::thread::scope(|threads| {
+			// (an error shows when a half asks for its weights again)
+			threads.spawn(|| {
+				(0..2).try_for_each(|i| match i == 1 || edit {
+					true => halves.ready(&vae, i),
+					false => Ok(()),
+				})
+			});
+			progress("text encoder", 0, 0);
+			let vis = match refs.is_empty() {
+				true => None,
+				false => {
+					let conds: Vec<Cond> = refs
+						.iter()
+						.map(|r| Cond {
+							orig: r.vision.orig,
+							w: r.vision.w,
+							h: r.vision.h,
+							rgba: r.vision.rgba.clone(),
+						})
+						.collect();
+					Some(m.vision_rows(dir, tenc, &conds)?)
+				}
+			};
+			let pads: Vec<usize> = vis
+				.as_ref()
+				.map_or_else(Vec::new, |v| v.grids.iter().map(|&(r, c)| r * c).collect());
+			let (ids, tags) = super::te::presentation(&tenc.tok, &o.prompt, &pads)?;
+			let hidden = m.encode(tenc, &ids, vis.as_ref())?;
+			drop(vis);
+			canceled()?;
+			let t_te = t0.elapsed().as_secs_f64();
 
-		let t2 = Instant::now();
-		let shapes: Vec<(usize, usize)> = ref_lat.iter().map(|&(_, h, w)| (h, w)).collect();
-		let lay = layout::build(c, &tags, &shapes, (lh, lw));
-		let rope = Rope::new(c, &lay.pos);
-		let noise = gen.randn(c.in_ch * lh * lw);
-		let target = layout::patchify(&noise, c.in_ch, lh, lw, c.patch);
-		let mut rows = Vec::with_capacity((lay.refs + lay.target) * c.patch_dim());
-		for (lat, h, w) in &ref_lat {
-			let n = gen.randn(lat.len());
-			let t = REF_T;
-			let noised: Vec<f32> = lat
-				.iter()
-				.zip(&n)
-				.map(|(&x, &e)| t * x + (1.0 - t) * e)
-				.collect();
-			rows.extend(layout::patchify(&noised, c.in_ch, *h, *w, c.patch));
-		}
-		drop(ref_lat);
-		let r0 = rows.len();
-		rows.extend(target);
-		let (ts, sg) = cfg.schedule();
-		m.dit.begin(&lay, &rope)?;
-		let r = (|| {
-			m.dit.text(&hidden)?;
-			for (i, &tt) in ts.iter().enumerate() {
-				canceled()?;
-				progress("denoise", i + 1, ts.len());
-				let ti = Instant::now();
-				let v = m.dit.velocity(i, tt, &rows)?;
-				let dt = sg[i] - sg[i + 1];
-				rows[r0..]
-					.iter_mut()
-					.zip(&v)
-					.for_each(|(x, &vv)| *x += dt * vv);
-				if timing() {
-					eprintln!("[h3] step {i}: {:.2} s", ti.elapsed().as_secs_f64());
+			let t1 = Instant::now();
+			let mut ref_lat = Vec::with_capacity(refs.len());
+			if !refs.is_empty() {
+				progress("vae encoder", 0, 0);
+				for r in &refs {
+					ref_lat.push(m.reference(&vae, cfg, r, &mut gen)?);
+					canceled()?;
 				}
 			}
-			Ok::<(), String>(())
-		})();
-		m.dit.end();
-		r?;
-		drop(hidden);
-		let t_dit = t2.elapsed().as_secs_f64();
+			drop(refs);
+			let t_venc = t1.elapsed().as_secs_f64();
+
+			let t2 = Instant::now();
+			let shapes: Vec<(usize, usize)> = ref_lat.iter().map(|&(_, h, w)| (h, w)).collect();
+			let lay = layout::build(c, &tags, &shapes, (lh, lw));
+			let rope = Rope::new(c, &lay.pos);
+			let noise = gen.randn(c.in_ch * lh * lw);
+			let target = layout::patchify(&noise, c.in_ch, lh, lw, c.patch);
+			let mut rows = Vec::with_capacity((lay.refs + lay.target) * c.patch_dim());
+			for (lat, h, w) in &ref_lat {
+				let n = gen.randn(lat.len());
+				let t = REF_T;
+				let noised: Vec<f32> = lat
+					.iter()
+					.zip(&n)
+					.map(|(&x, &e)| t * x + (1.0 - t) * e)
+					.collect();
+				rows.extend(layout::patchify(&noised, c.in_ch, *h, *w, c.patch));
+			}
+			drop(ref_lat);
+			let r0 = rows.len();
+			rows.extend(target);
+			let (ts, sg) = cfg.schedule();
+			m.dit.begin(&lay, &rope)?;
+			let r = (|| {
+				m.dit.text(&hidden)?;
+				for (i, &tt) in ts.iter().enumerate() {
+					canceled()?;
+					progress("denoise", i + 1, ts.len());
+					let ti = Instant::now();
+					let v = m.dit.velocity(i, tt, &rows)?;
+					let dt = sg[i] - sg[i + 1];
+					rows[r0..]
+						.iter_mut()
+						.zip(&v)
+						.for_each(|(x, &vv)| *x += dt * vv);
+					if timing() {
+						eprintln!("[h3] step {i}: {:.2} s", ti.elapsed().as_secs_f64());
+					}
+				}
+				Ok::<(), String>(())
+			})();
+			m.dit.end();
+			r?;
+			drop(hidden);
+			let t_dit = t2.elapsed().as_secs_f64();
+			Ok::<_, String>((rows, r0, [t_te, t_venc, t_dit]))
+		})?;
 		canceled()?;
 
 		progress("vae", 0, 0);

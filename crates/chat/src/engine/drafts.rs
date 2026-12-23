@@ -29,12 +29,12 @@ const SLOT: usize = crate::layers::SLOTS - 1;
 const END: usize = 2 * FEW;
 /// Tokens below this one are 99.9 % of source code, and the output head is most
 /// of a draft's time.
-const FREQUENT: usize = 98304;
+pub(crate) const FREQUENT: usize = 98304;
 /// The first token of the last part of the vocabulary, which has the control
 /// tokens: a multiple of the 32 rows a workgroup takes.
-const CONTROL: usize = 248032;
+pub(crate) const CONTROL: usize = 248032;
 /// Positions after a token between the two for which drafts may be any token.
-const WIDE: usize = 256;
+pub(crate) const WIDE: usize = 256;
 
 /// The streams are rows of `io.x`; a call taken back restores the n-gram
 /// context from before it.

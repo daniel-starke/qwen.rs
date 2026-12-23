@@ -27,6 +27,8 @@ const RANK: usize = 256;
 pub(super) const KEPT: usize = 5 * 2 * KV * RING * 2;
 /// Positions of a block.
 pub const BLOCK: usize = FEW;
+/// Logits of which the card gives the host the largest and the sum of e^(v - largest) (`peaks.glsl`).
+pub const PEAK: usize = 512;
 /// Positions before a block that it sees.
 pub const WINDOW: usize = 2048;
 
@@ -80,10 +82,15 @@ fn turns(step: usize) -> Vec<f32> {
 
 impl Drafter {
 	/// For a model of the sizes `dm`, whose feed-forward width it has too.
-	pub fn new((c, f): &(Config, Dense), dm: &Dims, p: &mut Pool) -> Result<Drafter, String> {
+	pub fn new(
+		(c, f): &(Config, Dense),
+		(dm, vocab): (&Dims, usize),
+		p: &mut Pool,
+	) -> Result<Drafter, String> {
 		if (c.block, c.reads.len()) != (BLOCK, 5)
 			|| c.sizes() != [5, WINDOW, HQ, HK, HD, dm.ff, GROUP, RANK]
 			|| !c.fits(dm)
+			|| !vocab.is_multiple_of(PEAK)
 		{
 			return Err("the kernels are not for this drafter".into());
 		}
@@ -217,8 +224,18 @@ impl Layers {
 	}
 
 	/// A block from the embeddings `e`, f16, whose first position is in `slot`: the logits of all but its
-	/// first position at the address `y`, and the selector's `[7][256]` f32 at `z`, host memory.
-	pub fn block(&self, e: u64, slot: usize, y: u64, z: u64) -> Steps<'_> {
+	/// first position at the address `y`, their peaks (`[7][vocab / PEAK][2]` f32) at `peaks`, and the
+	/// selector's `[7][256]` f32 at `z`, host memory. `undo`: the last call keeps only so many positions
+	/// ([`Layers::undo`]), if not 0; what that does runs beside the block, which reads nothing of it.
+	/// `wide`: drafts may be any token ([`Layers::drafted`]).
+	pub fn block(
+		&self,
+		e: u64,
+		slot: usize,
+		[y, peaks, z]: [u64; 3],
+		undo: usize,
+		wide: bool,
+	) -> Steps<'_> {
 		const N: usize = BLOCK;
 		let (d, w) = (self.drafter(), &self.w);
 		let (x, taps) = (d.x.addr, d.taps.addr);
@@ -277,9 +294,31 @@ impl Layers {
 			s.push(("block: conv", vec![conv(&l.mlp, side, x, true)]));
 		}
 		let m = N - 1;
-		let mut last = self.logits_of(x + (self.dm.w * 4) as u64, d.norm, m, y);
+		let parts = self.drafted(wide);
+		let mut last = self.logits_of(x + (self.dm.w * 4) as u64, d.norm, m, y, &parts);
+		if self.head.code == Code::Q3 {
+			// (that one's input is another)
+			let a = [x + (self.dm.w * 4) as u64, 0, d.norm];
+			last[0].1.push(self.act((self.dm.w, NORM), a, m));
+		}
 		last[1].1.push(self.mul(&d.hidden, side, m, false));
 		last[2].1.push(self.copy(side, z, m * 256 / 4));
+		let vocab = self.head.rows;
+		for r in parts {
+			let l = self.w.logits.addr + (r.start * 4) as u64;
+			let to = peaks + (r.start / PEAK * 8) as u64;
+			let p = push(&[l, to], &[(vocab / 4) as u32]);
+			let d = self.d(Kernel::Peaks, p, r.len() / PEAK, m);
+			last[2].1.push(d);
+		}
+		if undo > 0 {
+			// (a few layers' beside each step)
+			let all = self.undo(undo).into_iter().flat_map(|s| s.1);
+			let steps = s.len();
+			for (i, d) in all.enumerate() {
+				s[i % steps].1.push(d);
+			}
+		}
 		s.extend(last);
 		s
 	}

@@ -87,6 +87,24 @@ impl Tokenizer {
 		})
 	}
 
+	/// The tokenizer of a vocabulary, its merges (`LEFT RIGHT`, the first one first) and its tokens'
+	/// types as a GGUF has them (3 CONTROL, 4 USER_DEFINED).
+	pub fn from_lists(
+		vocab: Vec<String>,
+		merges: Vec<String>,
+		types: Vec<i32>,
+		eos: u32,
+	) -> Result<Tokenizer, String> {
+		if types.len() != vocab.len() || eos as usize >= vocab.len() {
+			return Err(format!(
+				"{} tokens, the types of {}, the last one's id {eos}",
+				vocab.len(),
+				types.len()
+			));
+		}
+		Self::from_parts(vocab, merges, Some(types), eos, eos, false, None)
+	}
+
 	#[allow(clippy::too_many_arguments)]
 	fn from_parts(
 		vocab: Vec<String>,
@@ -212,17 +230,20 @@ impl Tokenizer {
 		if self.special.is_empty() {
 			return vec![Segment::Text(text.to_string())];
 		}
+		// (there may be tens of thousands, which begin with a few different bytes)
+		let mut begins = [false; 256];
+		for b in self.special.iter().filter_map(|s| s.bytes().next()) {
+			begins[b as usize] = true;
+		}
 		let mut out = Vec::new();
 		let mut seg_start = 0usize;
 		let mut idx = 0usize;
 		while idx < text.len() {
-			let mut matched: Option<&String> = None;
-			for sp in &self.special {
-				if text[idx..].starts_with(sp.as_str()) {
-					matched = Some(sp);
-					break;
-				}
-			}
+			let here = &text[idx..];
+			let matched = match begins[text.as_bytes()[idx] as usize] {
+				true => self.special.iter().find(|s| here.starts_with(s.as_str())),
+				false => None,
+			};
 			if let Some(sp) = matched {
 				if idx > seg_start {
 					out.push(Segment::Text(text[seg_start..idx].to_string()));

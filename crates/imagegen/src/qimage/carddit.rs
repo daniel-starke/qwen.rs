@@ -12,7 +12,7 @@
 use super::config::DitCfg;
 use super::dit::{Dit, Layout, Modulation, Rope, Src};
 use crate::card::{
-	self, Copies, Here, Layers, Pool, Shape, Slots, Tap, Work, D, HEADS, HP, SLOTS, TILE,
+	self, Att, Copies, Here, Layers, Pool, Shape, Slots, Tap, Work, D, HEADS, HP, SLOTS, TILE,
 };
 use crate::config::CardCfg;
 use cardbuild::st::Checkpoint;
@@ -79,10 +79,15 @@ struct Image {
 
 struct Pipes {
 	ln: Pipe,
+	/// to int8; with the attention's gated residual before
+	ln8: [Pipe; 2],
 	ln_f: Pipe,
 	rms_f: Pipe,
-	qkv: Pipe,
-	att: Pipe,
+	/// of f32 and of f16 products
+	qkv: [Pipe; 2],
+	att: Att,
+	/// queries and keys are int8
+	keys8: bool,
 }
 
 pub struct CardDit {
@@ -119,6 +124,7 @@ impl CardDit {
 			kv: HEADS,
 			norms: NORMS,
 			glu: 1.0,
+			act8: true,
 		})
 	}
 
@@ -131,33 +137,61 @@ impl CardDit {
 	) -> Result<CardDit, String> {
 		let ck = Checkpoint::open_dir(&c.checkpoint.join("transformer"))?;
 		let shape = Self::shape(cfg)?;
-		let layers = match &c.dit {
-			Some(d) => Layers::open(card, shape, d)?,
-			None => Layers::new(
-				card,
-				shape,
-				card::Fmt::F16,
-				|_| Ok([false; 4]),
-				|l, mut h| {
-					card::fill_f16(&ck, &names(l), &mut h)?;
-					norms(&ck, l, h.n)?;
-					progress(l);
-					Ok(())
-				},
-			)?,
-		};
+		// (the small matrices meanwhile: they take a third as long as the layers)
+		let (layers, small) = std::thread::scope(|s| {
+			let small = s.spawn(|| small(&ck));
+			let layers = match &c.dit {
+				Some(d) => Layers::open(card, shape, d),
+				None => Layers::new(
+					card,
+					shape,
+					card::Fmt::F16,
+					|_| Ok([false; 4]),
+					|l, mut h| {
+						card::fill_f16(&ck, &names(l), &mut h)?;
+						norms(&ck, l, h.n)?;
+						progress(l);
+						Ok(())
+					},
+				),
+			};
+			(layers, small.join().expect("the small matrices' thread"))
+		});
+		let (mut layers, (pages, at)) = (layers?, small?);
+		let buf = card.import(pages.ptr(), pages.bytes().len() as u64)?;
+		let keys8 = layers.shape.act8 && layers.fmt == card::Fmt::Trellis;
 		let p = Pipes {
 			ln: card.pipe(card::spv!("dit_ln"), &[])?,
+			ln8: [
+				card.pipe(card::spv!("pre_ln"), &card::pre_spec(D, 1.0, 1.0)[..5])?,
+				card.pipe(card::spv!("pre_gln"), &card::pre_spec(D, 1.0, 1.0))?,
+			],
 			ln_f: card.pipe(card::spv!("dit_ln_f"), &[])?,
 			rms_f: card.pipe(card::spv!("rms_f"), &[])?,
-			qkv: card.pipe(card::spv!("dit_qkv"), &[])?,
-			att: card.pipe(card::spv!("dit_att"), &[1, 1])?,
+			qkv: [
+				match keys8 {
+					true => card.pipe(card::spv!("dit_qkv_i"), &[])?,
+					false => card.pipe(card::spv!("dit_qkv"), &[])?,
+				},
+				card.pipe(card::spv!("dit_qkv_hi"), &[])?,
+			],
+			att: Att::new(card, 1, D, keys8)?,
+			keys8,
 		};
+		layers.call(&p.ln, "norm");
+		layers.call(&p.ln8[0], "norm to int8");
+		layers.call(&p.ln8[1], "gate, norm to int8");
+		for q in &p.qkv {
+			layers.call(q, "qkv to heads");
+		}
+		for a in p.att.pipes() {
+			layers.call(a, "attention");
+		}
 		Ok(CardDit {
 			card: card.clone(),
 			layers,
 			p,
-			rest: rest(card, &ck)?,
+			rest: Rest { pages, buf, at },
 			ch: [cfg.in_ch, cfg.out_ch],
 			eps: cfg.eps,
 			im: None,
@@ -188,8 +222,11 @@ impl CardDit {
 		let rest = p.vram(self.rest.buf.size as usize)?;
 		c.run_copy(&[(self.rest.buf, rest, vec![(0, 0, rest.size)])])?;
 		let w = Work::new(&mut p, &self.layers.shape, pre.max(target))?;
-		let kv = HEADS * w.rows * HP * 2;
-		let kv = (p.vram(kv)?, p.vram(kv)?);
+		let k_bytes = |rows: usize| match self.p.keys8 {
+			true => card::keys8(HEADS, rows),
+			false => HEADS * rows * HP * 2,
+		};
+		let kv = (p.vram(k_bytes(w.rows))?, p.vram(HEADS * w.rows * HP * 2)?);
 		let cs: Vec<f32> = rope
 			.cos
 			.chunks_exact(64)
@@ -202,7 +239,7 @@ impl CardDit {
 			Mods::Given(m) => m.len(),
 		};
 		let pre_s = card::up(pre, TILE);
-		let one = HEADS * pre_s * HP * 2;
+		let (one_k, one_v) = (k_bytes(pre_s), HEADS * pre_s * HP * 2);
 		let cs = p.put(&cs)?;
 		let mods_b = p.vram((steps + 1) * MOD * 4)?;
 		let outs = p.vram((steps + 1) * D * 4)?;
@@ -227,16 +264,20 @@ impl CardDit {
 		};
 		if pre > 0 {
 			let room = c.vram().left(vram::reserve(RESERVE));
-			let far = room < (2 * one * n) as u64;
+			let far = room < ((one_k + one_v) * n) as u64;
 			let kind = if far { Mem::HostCached } else { Mem::Vram };
 			if far {
-				let mut s = || Ok::<_, String>((im.pool.vram(one)?, im.pool.vram(one)?));
+				let mut s = || Ok::<_, String>((im.pool.vram(one_k)?, im.pool.vram(one_v)?));
 				im.by = Some([s()?, s()?]);
 			}
 			for _ in 0..n {
-				let k = im.pool.get(one, kind)?;
-				im.pre.push((k, im.pool.get(one, kind)?));
+				let k = im.pool.get(one_k, kind)?;
+				im.pre.push((k, im.pool.get(one_v, kind)?));
 			}
+		}
+		if steps > 1 {
+			let left = vram::reserve(RESERVE);
+			self.layers.stay(&mut im.pool, &mut im.slots, left)?;
 		}
 		self.im = Some(im);
 		match mods {
@@ -531,25 +572,33 @@ impl<'a> Block<'a> {
 	) -> Vec<Disp<'a>> {
 		let (w, p, eps) = (&self.im.w, self.p, self.eps);
 		let mv = |i: u64| m + i * D as u64 * 4;
+		let int8 = ls.int8(h);
 		let mut ds = Vec::new();
 		for c in (0..n).step_by(w.chunk) {
 			let r = w.chunk.min(n - c);
 			let x = w.x.addr + (c * D * 4) as u64;
-			ds.push(card::rows(&p.ln, &[x, mv(0), w.hn.addr], &[eps], r));
-			ls.mul(
-				&mut ds,
-				h,
-				0,
-				w.hn.addr,
+			if int8 {
+				let hn = w.int8(w.hn, D);
+				let a = [x, mv(0), hn.0, hn.1, 0, 0];
+				ds.push(card::rows(&p.ln8[0], &a, &[eps], r));
+				ls.mul8(&mut ds, h, 0, hn, w.y.addr, r);
+			} else {
+				let hn = w.hn.addr;
+				ds.push(card::rows(&p.ln, &[x, mv(0), hn], &[eps], r));
+				let tap = self.tap.map(|t| (t, None));
+				ls.mul(&mut ds, h, 0, hn, w.y.addr, r, tap);
+			}
+			let a = [
 				w.y.addr,
-				r,
-				self.tap.map(|t| (t, None)),
-			);
-			let q = w.q.addr + (c * HP * 2) as u64;
-			let a = [w.y.addr, ls.norms(h), self.im.cs.addr, q, k.addr, v.addr];
+				ls.norms(h),
+				self.im.cs.addr,
+				w.q.addr,
+				k.addr,
+				v.addr,
+			];
 			let b = [r, w.rows, ks, c, p0 + c].map(|v| v as u32);
 			ds.push(Disp {
-				pipe: &p.qkv,
+				pipe: &p.qkv[int8 as usize],
 				bufs: vec![],
 				push: card::push(&a, &[&b[..], &[eps]].concat()),
 				grid: [HEADS as u32, card::up(r, TILE) as u32, 1],
@@ -557,6 +606,14 @@ impl<'a> Block<'a> {
 			});
 		}
 		att(&mut ds);
+		if int8 {
+			ls.rest8(&mut ds, h, n, w, &[(0, n, mv(3))], &|ds, _, r, a| {
+				let [x, y, o, ts] = a;
+				let a = [x, mv(2), o, ts, y, mv(1)];
+				ds.push(card::rows(&p.ln8[1], &a, &[eps], r));
+			});
+			return ds;
+		}
 		ls.out(&mut ds, h, n, w, &[(0, n, mv(1))], self.tap);
 		ls.mlp(
 			&mut ds,
@@ -576,15 +633,16 @@ impl Drop for CardDit {
 		self.end();
 		self.card.free(self.rest.buf);
 		let p = &self.p;
-		for p in [p.ln, p.ln_f, p.rms_f, p.qkv, p.att] {
-			self.card.drop_pipe(p);
+		let all = [&p.ln, &p.ln_f, &p.rms_f].into_iter().chain(&p.ln8);
+		for p in all.chain(&p.qkv).chain(p.att.pipes()) {
+			self.card.drop_pipe(*p);
 		}
 	}
 }
 
-/// The small matrices in RAM: f16, the text norm f32 and more by 1 (the checkpoint has
+/// The small matrices in RAM and where they start: f16, the text norm f32 and more by 1 (the checkpoint has
 /// it centered on 0).
-fn rest(card: &Card, ck: &Checkpoint) -> Result<Rest, String> {
+fn small(ck: &Checkpoint) -> Result<(Pages, [u64; REST.len()]), String> {
 	let mut at = [0; REST.len()];
 	let mut data: Vec<u8> = Vec::new();
 	for (n, at) in REST.iter().zip(&mut at) {
@@ -602,8 +660,7 @@ fn rest(card: &Card, ck: &Checkpoint) -> Result<Rest, String> {
 	}
 	let mut pages = Pages::new(data.len())?;
 	pages.bytes_mut()[..data.len()].copy_from_slice(&data);
-	let buf = card.import(pages.ptr(), pages.bytes().len() as u64)?;
-	Ok(Rest { pages, buf, at })
+	Ok((pages, at))
 }
 
 /// The tensors of block `l`'s matrices.

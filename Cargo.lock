@@ -67,8 +67,9 @@ checksum = "8f1fe948ff07f4bd06c30984e69f5b4899c516a3ef74f34df92a2df2ab535495"
 
 [[package]]
 name = "cardbuild"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
+ "gguf",
  "imgio",
  "miniz_oxide 0.9.1",
  "offload",
@@ -85,9 +86,10 @@ checksum = "9330f8b2ff13f34540b44e946ef35111825727b38d33286ef986142615121801"
 
 [[package]]
 name = "chat"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "cardbuild",
+ "gguf",
  "imgio",
  "offload",
  "quant",
@@ -137,6 +139,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "gguf"
+version = "2.1.0"
+
+[[package]]
 name = "image"
 version = "0.25.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -153,7 +159,7 @@ dependencies = [
 
 [[package]]
 name = "imagegen"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "cardbuild",
  "chat",
@@ -166,7 +172,7 @@ dependencies = [
 
 [[package]]
 name = "imgio"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "image",
 ]
@@ -218,8 +224,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "musicgen"
+version = "2.1.0"
+dependencies = [
+ "cardbuild",
+ "chat",
+ "offload",
+ "quant",
+ "sampler",
+ "tokenizer",
+]
+
+[[package]]
 name = "npu"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "miniz_oxide 0.9.1",
  "ov",
@@ -238,15 +256,16 @@ dependencies = [
 
 [[package]]
 name = "offload"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "ash",
+ "gguf",
  "quant",
 ]
 
 [[package]]
 name = "ov"
-version = "2.0.0"
+version = "2.1.0"
 
 [[package]]
 name = "png"
@@ -263,7 +282,7 @@ dependencies = [
 
 [[package]]
 name = "prefixcache"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "quant",
 ]
@@ -276,12 +295,13 @@ checksum = "d55d956fa96f5ec02be2e13af0e20391a5aa83d6a074e3ad368959d0fab299ea"
 
 [[package]]
 name = "qcli"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "cardbuild",
  "chat",
  "imagegen",
  "imgio",
+ "musicgen",
  "offload",
  "quant",
  "sampler",
@@ -292,7 +312,7 @@ dependencies = [
 
 [[package]]
 name = "quant"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "miniz_oxide 0.9.1",
 ]
@@ -316,15 +336,16 @@ checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 
 [[package]]
 name = "sampler"
-version = "2.0.0"
+version = "2.1.0"
 
 [[package]]
 name = "server"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "imagegen",
  "imgio",
  "miniz_oxide 0.9.1",
+ "musicgen",
  "prefixcache",
  "quant",
  "sampler",
@@ -340,7 +361,7 @@ checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
 
 [[package]]
 name = "tokenizer"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "fancy-regex",
  "regex-syntax",
@@ -349,7 +370,7 @@ dependencies = [
 
 [[package]]
 name = "vision"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "imgio",
  "quant",

@@ -1,6 +1,7 @@
 //! `--generate`, `--interactive` and `--serve` on the discrete GPU's engines (`qcli
 //! <file>.card` with `arch = qwen4` or `qwen35`, `chat::session`): Qwen4-35B-A3B, whose chat format
-//! is its own (`tokenizer::qwen4`), and Qwen3.8-Flash-Next and Qwen3.8-27B with Qwen3.8's. They draft
+//! is its own (`tokenizer::qwen4`), and Qwen3.8-Flash-Next, Qwen3.8-27B and Loyal-6GB (its GGUF in
+//! place of a card file) with Qwen3.8's. They draft
 //! with an MTP layer (`mtp` in the `model.card` file) or, the 27B, with DFlash2 (`dflash`), and text that
 //! repeats the context is drafted from there. With a vision tower (`vision`) they take images.
 
@@ -18,8 +19,7 @@ pub fn tokenize(m: &Model, text: &str) -> Res {
 		Some(f) => std::fs::read_to_string(f)?,
 		None => text.replace("\\n", "\n"),
 	};
-	let tk = tokenizer::Tokenizer::from_hf_json(&m.config.tokenizer.join("tokenizer.json"))
-		.map_err(|e| format!("tokenizer: {e}"))?;
+	let tk = m.config.tokenizer()?;
 	let ids = tk.encode(&text);
 	println!("{} tokens", ids.len());
 	for id in &ids {
@@ -166,8 +166,7 @@ mod on_card {
 
 	/// The tokenizer, and the tokens that end a turn.
 	fn tokenizer(c: &Config, family: Family) -> Result<(Tokenizer, Vec<u32>), String> {
-		let tok = Tokenizer::from_hf_json(&c.tokenizer.join("tokenizer.json"))
-			.map_err(|e| format!("tokenizer: {e}"))?;
+		let tok = c.tokenizer()?;
 		let stop = family
 			.format()
 			.stops
@@ -687,6 +686,16 @@ mod on_card {
 	/// and when the newest of the weights was written.
 	fn tag(path: &str, c: &Config) -> Result<String, String> {
 		let er = |e: std::io::Error| format!("{}: {e}", c.weights.display());
+		if let Some(p) = c.gguf() {
+			let m = std::fs::metadata(p).map_err(er)?;
+			let t = m.modified().map_err(er)?;
+			let t = t.duration_since(std::time::UNIX_EPOCH);
+			return Ok(format!(
+				"gguf {} {}: {path}",
+				t.map_or(0, |t| t.as_secs()),
+				m.len()
+			));
+		}
 		let mut newest = 0;
 		for f in std::fs::read_dir(&c.weights).map_err(er)? {
 			let f = f.map_err(er)?;
@@ -722,9 +731,13 @@ mod on_card {
 		let chat = Chat::load(c, context(ctx, most))?;
 		let nv = tok.vocab_size();
 		// (a saved state holds the drafter's keys and values)
+		let mut tag = tag(&m.path, c)?;
+		if c.arch == chat::config::Arch::Qwen35 {
+			tag = format!("{tag} {}", chat::qwen35::STATES);
+		}
 		let (with, tag) = match chat.eng.has_dflash() {
-			true => (", DFlash2", tag(&m.path, c)? + " dflash"),
-			false => ("", tag(&m.path, c)?),
+			true => (", DFlash2", tag + " dflash"),
+			false => ("", tag),
 		};
 		let drafter = match (chat.eng.has_dflash(), chat.eng.spec_k() > 1) {
 			(true, _) => server::Drafter::Dflash,

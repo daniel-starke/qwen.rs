@@ -170,9 +170,9 @@ nbcheck 27-part BF16_DIR OUT t4|t8|i8 FILE [DFLASH2_DIR]                        
 - **A matrix' input is int8 with a scale per row in calls of every size**, so the sums are integers and a product has the same bits for one position as in a piece. Up to 8 positions
   take the packed dot product (`pl_gemv.glsl`, and `pl_small.glsl` for the delta-net's projections of 48 rows), more the cooperative matrices (`pl_gemm.glsl`), 128 positions a workgroup. Both decode the weights as they go: there is no VRAM for a decoded layer.
 - **The feed-forward input of 17408 values** does not fit a workgroup. One kernel computes the SwiGLU and its transform by blocks of 1024 with each block's largest value, a second one rounds.
-- **Attention reads all keys.** A piece takes 16 queries of two heads that read the same keys a workgroup, whose four subgroups have a quarter of the columns each, and goes through the keys once, with sums that are scaled again whenever the largest score so far grows. For up to 8 positions a workgroup takes 256 keys of a key head for all queries and the 6 heads that read it, so that the keys are read once, and leaves its sums with their largest score, and a second step joins them, so a query's result does not depend on the others in its call.
+- **Attention reads all keys.** A piece takes 16 queries of two heads that read the same keys a workgroup, whose four subgroups have a quarter of the columns each, and goes through the keys once, with sums that are scaled again whenever the largest score so far grows. For up to 8 positions a workgroup takes 128 keys of a key head for all queries and the 6 heads that read it, so that the keys are read once, all of them before the first product, and leaves its sums with their largest score, and a second step joins them, so a query's result does not depend on the others in its call.
 - **Pieces have up to 1024 positions**, in 8 jobs of 8 layers, so that the desktop gets its turn.
-- **Keys and values are int8** with a scale per row and position, in pages of 4096 positions of a layer (`layers/pages.rs`). VRAM holds the first ones, as many as fit; the others are in RAM,
+- **Keys and values are int8** with a scale per row and position, in pages of 4096 positions of a layer (`layers/pages.rs`), the values in blocks of 64 positions by columns: so the cooperative matrices load both in words. VRAM holds the first ones, as many as fit; the others are in RAM,
   taken as the sequence grows. The transfer queue copies a layer's pages from RAM to a ring in VRAM, three at a time, while the layers before compute; the page that a call writes has a second place in
   VRAM. Calls that write into two pages, and the MTP layer's drafts, fetch them with kernels between the steps of the attention. The kernels add up page after page, so the logits are the same bit by
   bit wherever the pages are.
@@ -184,7 +184,7 @@ nbcheck 27-part BF16_DIR OUT t4|t8|i8 FILE [DFLASH2_DIR]                        
 | | DFlash2 | MTP layer |
 |---|---|---|
 | drafts | 7 at once, from the residuals of five layers | one after the other, up to 7 |
-| time | 3.9 ms a block | 1.7 ms a draft |
+| time | about 3 ms a block | 1.7 ms a draft |
 | VRAM | 0.9 GiB | 0.2 GiB, and keys and values of one more layer |
 | keys and values in VRAM beside it | 12000 to 20000 positions | about 33000 |
 | accepted of 7, on code | 3.26 (the build's simulation: 3.27) | |
@@ -228,12 +228,13 @@ On the RTX 5070 Ti, beside a desktop, with DFlash2 loaded (and so the keys and v
 | 160000 | 583 | 108 ms |
 | 262100 | 396 | 180 ms |
 
-Greedy decode after short prompts, 600 tokens (300 without drafts), tokens/s and tokens/J:
+Greedy decode after short prompts, 600 tokens (400 for the module, 300 without drafts), tokens/s and tokens/J:
 
 | | DFlash2 | MTP layer | No drafts |
 |---|---|---|---|
-| code | 135, 0.46 | 118, 0.41 | 54, 0.21 |
-| prose | 117, 0.40 | 105, 0.37 | 54 |
+| change a given file | 230, 0.78 | 203, 0.72 | 54, 0.21 |
+| write a module | 196, 0.70 | 177, 0.65 | 54 |
+| prose | 128, 0.44 | 111, 0.40 | 54 |
 
 - **Energy of the prefill**: 7.0 tokens/J at 1400 tokens, 7.4 at 6900, 6.8 at 14700, the processor included. The card draws 265 to 300 W in both phases.
 - **Text that repeats the context** decodes at 280 tokens/s, with any of the drafters or from the context alone.

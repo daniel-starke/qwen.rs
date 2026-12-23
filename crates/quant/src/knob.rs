@@ -228,7 +228,7 @@ pub const KNOBS: &[Knob] = &[
 	),
 	k("QWEN_GPU_RECOVER_SECS", "15", Arch::Chat, "seconds to retry loading after a lost device"),
 	k("QWEN_PREFILL_EARLY", "48", Arch::Qwen4, "experts a short prefill uploads ahead per layer"),
-	k("QWEN_CARD_SHARES", "unset", Arch::Chat, "1: the card's time per kernel"),
+	k("QWEN_CARD_SHARES", "unset", Arch::All, "1: the card's time per kernel"),
 	k("QWEN_NPU_TIMING", "unset", Arch::Chat, "1: prefill steps and a request timeline per request (server)"),
 	k("QWEN_ENGINE_LIVE", "on", Arch::Chat, "0: restore a checkpoint for every request (server)"),
 	k("QWEN_NPU_SPEC_DEBUG", "unset", Arch::Chat, "speculative-decoding step log of --generate"),

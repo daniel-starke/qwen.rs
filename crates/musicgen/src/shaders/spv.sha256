@@ -1,0 +1,79 @@
+# Written by build.sh: the sources of each kernel, then the SHA-256 of every file.
+act.spv: ../../../chat/src/shaders/act.glsl ../../../chat/src/shaders/dims.glsl ../../../chat/src/shaders/common.glsl
+act_n.spv: ../../../chat/src/shaders/act.glsl ../../../chat/src/shaders/dims.glsl ../../../chat/src/shaders/common.glsl
+att.spv: ../../../chat/src/shaders/pl_att.glsl ../../../chat/src/shaders/pages.glsl ../../../chat/src/shaders/dims.glsl ../../../chat/src/shaders/common.glsl
+conv.spv: conv.glsl ../../../chat/src/shaders/common.glsl
+delta_block.spv: delta_block.glsl delta.glsl ../../../chat/src/shaders/dims.glsl ../../../chat/src/shaders/common.glsl
+delta_conv.spv: delta_conv.glsl ../../../chat/src/shaders/dims.glsl ../../../chat/src/shaders/common.glsl
+delta_recur.spv: delta_recur.glsl delta.glsl ../../../chat/src/shaders/dims.glsl ../../../chat/src/shaders/common.glsl
+glu.spv: ../../../imagegen/src/shaders/pre.glsl ../../../imagegen/src/shaders/../../../chat/src/shaders/common.glsl
+heads.spv: ../../../chat/src/shaders/pl_heads.glsl ../../../chat/src/shaders/pages.glsl ../../../chat/src/shaders/rope.glsl ../../../chat/src/shaders/dims.glsl ../../../chat/src/shaders/common.glsl
+ispec.spv: ispec.glsl fft.glsl ../../../chat/src/shaders/common.glsl
+mul.spv: ../../../imagegen/src/shaders/mul_i.glsl ../../../imagegen/src/shaders/../../../chat/src/shaders/common.glsl
+mul_w.spv: ../../../imagegen/src/shaders/mul_i.glsl ../../../imagegen/src/shaders/../../../chat/src/shaders/common.glsl
+nf_back_l.spv: nf_back.glsl fft.glsl ../../../chat/src/shaders/common.glsl
+nf_back_s.spv: nf_back.glsl fft.glsl ../../../chat/src/shaders/common.glsl
+nf_cell.spv: nf_cell.glsl ../../../chat/src/shaders/common.glsl
+nf_spec_l.spv: nf_spec.glsl fft.glsl ../../../chat/src/shaders/common.glsl
+nf_spec_s.spv: nf_spec.glsl fft.glsl ../../../chat/src/shaders/common.glsl
+nf_tone.spv: nf_tone.glsl ../../../chat/src/shaders/common.glsl
+ola.spv: ola.glsl ../../../chat/src/shaders/common.glsl
+ola_s.spv: ola.glsl ../../../chat/src/shaders/common.glsl
+rate.spv: ../../../chat/src/shaders/rate.glsl ../../../chat/src/shaders/dims.glsl ../../../chat/src/shaders/common.glsl
+refine.spv: refine.glsl ../../../chat/src/shaders/dims.glsl ../../../chat/src/shaders/common.glsl
+small.spv: ../../../chat/src/shaders/gemm.glsl ../../../chat/src/shaders/common.glsl
+snake.spv: snake.glsl ../../../chat/src/shaders/common.glsl
+taps.spv: taps.glsl ../../../chat/src/shaders/common.glsl
+bb439286fb3a47314330e09d1b98f01b1418443fa4f31432ed80657d2f28fcc0  ../../../chat/src/shaders/act.glsl
+ae988dd55bbbdb05932a0850b9f12c5265ca10d4e86ab2e06c6f5c9f732043ad  ../../../chat/src/shaders/common.glsl
+e4f985a8b99a2dcf769d4ed1b58f7c4b6588f0b8ccffe43527d6745f4f27801f  ../../../chat/src/shaders/dims.glsl
+02d8f86e08fbca6820887ae1de387ce56d62e6ec287c5a97152bd831112a3793  ../../../chat/src/shaders/gemm.glsl
+b8f82d5df77f07039f2e38c516905ff3042e8a83c1592ed1f24705999cde548d  ../../../chat/src/shaders/pages.glsl
+44237631c97c982ee5a78eaaa9e16fea61bb06caa6f235c14075e6b04c94f76d  ../../../chat/src/shaders/pl_att.glsl
+30fc51e2d6b111cfd92193f444a91d6646aed43523d11a94443160fcefa45017  ../../../chat/src/shaders/pl_heads.glsl
+646b40820035ae8642497312c3e986c820f234db04eea8c36e5cffa074749aa5  ../../../chat/src/shaders/rate.glsl
+5abcf6905c7d178daa1d79dc72ca1d62fc7ab7504106ed78dffddc606b730ab7  ../../../chat/src/shaders/rope.glsl
+ae988dd55bbbdb05932a0850b9f12c5265ca10d4e86ab2e06c6f5c9f732043ad  ../../../imagegen/src/shaders/../../../chat/src/shaders/common.glsl
+e0d6294b324c4920bb14cc081ccd35020204ebb787165aee3ffa26dc488c1f55  ../../../imagegen/src/shaders/mul_i.glsl
+ad3eb98b4f9ba79608053984c353a5b2e6558f2754d019c658c7543a1472a359  ../../../imagegen/src/shaders/pre.glsl
+d2d9f4f616867df02ce4e8d62ca4c959abdf2d0a714c4de09281a6c3e2c1d5cc  act.spv
+4c8ef0cef28462e1618f21af15621203b96ad135389466dd1a7ba3d73c1218df  act_n.spv
+7844f5cbb29fbe88cabecbb9e564b0256393bfaa7f7972d75800e9582e6f8143  att.spv
+3d8a6abbc825cdaf81f8a9cea7a210477b831030b5377315c1a7a9687d462916  build.sh
+c668fe36dfe440903d4618569f421c0964713704512492919c87840648cc1fd1  conv.glsl
+a27bb65d13ff31215d62b4e5e52ba116b0f05140de30b795e7b40b81c02b2403  conv.spv
+a7f923b014d20523d912321af64584d2db14cb7b19f0b9c751a21daa78cae8b0  delta.glsl
+ab1aa3cee894e3c0fd19f14ff5d09019b54070af19d143109cfd75fc55786ad1  delta_block.glsl
+60fc9e86007883e8c3308d95a7238b49391d115c1caf1f59488f1935c1573b7f  delta_block.spv
+7caa970903bf32e013ff8f17264b1cd28bff88f985f776956090422a268bf7dd  delta_conv.glsl
+2ac4285fd09d58aa2f108faab49a136f4e60de058ffa452155be983bd1750512  delta_conv.spv
+0e075d790b5df34359894c62e2dde637bd72c92941341bfa73e4ed5fc6b54f16  delta_recur.glsl
+e0369a117d3170ae5d250e594e5944dc886242dab3c653e2d15369bf2262b035  delta_recur.spv
+9814cf0a957f6996dae710fbb4c9f4aeeef4e21cfdcc4fbbe262baf9aca1e88e  fft.glsl
+6f86beb8fc2a1a42eddb33c07cb7f948d3cf8c490d5eb759fed7a9d5d77af2d4  glu.spv
+82a316ec78ece44ee3ba592436afadf6635613e9bccc7c697caada56a0a09178  heads.spv
+8a509bce2a077538b059a17c82dfac34a7d1eaa7edc3c1a385338d126ff453e1  ispec.glsl
+056b36c1389e9f2f6ba33842dc1e13f3b448dda574fcb896e202f64e0a362cb7  ispec.spv
+7a5b47eedb0ca797ec18e9d69495f0ac42d05914c880fd23c1f1f91c8b7bec55  mul.spv
+c46f03c5429435f87d4548d858de24076b21672a1a891f6f006ee9ac084e8783  mul_w.spv
+cdeedf8c48a913dbb4ddd594bbaea8d81de2a5f01e2cfe12fa8ccab01c929257  nf_back.glsl
+c6869bd0c06f7be94c9ca37103b79fd4aecb559fb0588b56d06977e7af88001f  nf_back_l.spv
+a1f2b8e099412943a577c5aec8de2b80fc1865c26ce1afef63b6ac03390023d5  nf_back_s.spv
+fd9d7d221406e0c62605724801bff762e57d3fa55e93dbf21dc21ddd1252551d  nf_cell.glsl
+614ce2722f5a4388c1f50731ed0a99078fe324a4afa1eee9bc6a541b32f9faac  nf_cell.spv
+1f6ac5ae5f2a0c8f2e0bc12e5f1dda490e13429b0a0783c5ea8cf99f20fa3cdc  nf_spec.glsl
+7ca8e4263cb7d1cd5f0370d92e0071e842a6aa4cf01fd6be96e7e9cac6373caa  nf_spec_l.spv
+5f395ba59a88a5366c751ebb6e06ffedad26fc3875a003f796a260db7a135de7  nf_spec_s.spv
+45d3d9a3b0c1e37fa1ee77c8284d312b23b47f38294a92a8452e9151b2551600  nf_tone.glsl
+451b2da9fb9347dd4f82e1a94983ea2c4ab62bb260150a543669ca0b47374aea  nf_tone.spv
+053532845eb4073d63b2506faaac4beff3567a2c80aba7fcab5c819d5eb23a7b  ola.glsl
+67a04f1f375d859995448b37840d39ca5f1530f577d7f92b751ecb2aba0657f0  ola.spv
+175b57c24cdffe1a9b173775fbcd4d75c28775ac6be5970fa59e611f84fb8a9a  ola_s.spv
+3df7d3ad9927aac8f85771c1286b5fb15bd022c8e8a3ebca0b35629dda6b310a  rate.spv
+26f2198ce6360daba36ee10ef83074b6ec6fc9fb01c395b6f2c1379acf62f032  refine.glsl
+450d5c49973f8e06cb15950fb2af8894058961545b0fe7cef76b09435c8dd471  refine.spv
+7408ee2c39a9cefbeb4fd288309ee35f8f9065f65ce16f457356a8e6bcae7b3a  small.spv
+a6d148d3eafdc8db9cc895dbeb1fcd1daa696443111f0fb07db56d8cecfaa6c0  snake.glsl
+6065800d15e1224bf245a2409022fe5542555865b5cdc75d3ba5d1b7e84c73a0  snake.spv
+ab284d8ef855018a13bc2f7a5e7658778dd7cdbb17deecf49fb03ecce1c9469a  taps.glsl
+be0077e213a5b3a7a40891acd07bcaf8d5a445d54ea78f1a0e201fc95e7aef38  taps.spv

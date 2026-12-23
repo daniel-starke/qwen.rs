@@ -55,6 +55,8 @@ pub const DEFAULT_STREAM_MS: u64 = 500;
 pub struct ServerConfig {
 	/// The profile requests take their defaults from (`profile.rs`).
 	pub profile: profile::Profile,
+	/// `--api-key`: a request needs one of them (empty: none needed).
+	pub api_keys: ApiKeys,
 	/// `--client-ignore`: fields dropped from requests ([`ClientIgnore::defaults`];
 	/// empty: none).
 	pub client_ignore: Vec<ClientIgnore>,
@@ -72,6 +74,8 @@ pub struct ServerConfig {
 	pub record_dir: Option<std::path::PathBuf>,
 	/// `--image-model` and its options: the image routes.
 	pub images: Option<images::ImageCfg>,
+	/// `--music-model`: the MCP tool for music.
+	pub music: Option<music::MusicCfg>,
 	/// `--tune-profile`: [`serve_engine`] runs the tuner instead of listening.
 	pub tune: Option<TuneOpts>,
 }
@@ -80,11 +84,13 @@ impl Default for ServerConfig {
 	fn default() -> ServerConfig {
 		ServerConfig {
 			profile: profile::Profile::default(),
+			api_keys: ApiKeys::default(),
 			client_ignore: ClientIgnore::defaults(),
 			stream_ms: DEFAULT_STREAM_MS,
 			thinking: None,
 			record_dir: None,
 			images: None,
+			music: None,
 			tune: None,
 		}
 	}

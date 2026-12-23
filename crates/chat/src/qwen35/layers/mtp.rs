@@ -98,8 +98,15 @@ impl Layers {
 
 	/// All of the MTP layer over the `n` rows, up to [`FEW`], from row `row` of the residual on, or
 	/// without it the layer's own last one of a call of so many rows, and the logits of the last one at
-	/// the address `y`.
-	pub fn draft(&self, row: Result<usize, usize>, e: u64, c: Call, y: u64) -> Steps<'_> {
+	/// the address `y`, of any token if `wide` ([`Layers::drafted`]).
+	pub fn draft(
+		&self,
+		row: Result<usize, usize>,
+		e: u64,
+		c: Call,
+		y: u64,
+		wide: bool,
+	) -> Steps<'_> {
 		let f = self.fusion();
 		let at = |i: usize| (i * self.dm.w * 4) as u64;
 		let mut s = match row {
@@ -107,7 +114,7 @@ impl Layers {
 			Err(n) => self.fuse(f.x.addr + at(n - 1), f.norm, e, c.n),
 		};
 		s.extend(self.layer_on(self.dm.nl, f.x.addr, c));
-		s.extend(self.logits_of(f.x.addr + at(c.n - 1), f.norm, 1, y));
+		s.extend(self.logits_of(f.x.addr + at(c.n - 1), f.norm, 1, y, &self.drafted(wide)));
 		s
 	}
 }

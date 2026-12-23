@@ -16,6 +16,7 @@ pub mod ltime;
 pub mod packed;
 pub mod parallel;
 pub mod progress;
+pub mod rng;
 pub mod snap;
 #[cfg(test)]
 mod tests;

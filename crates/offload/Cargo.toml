@@ -40,6 +40,8 @@ required-features = ["vulkan"]
 [dev-dependencies]
 # `matbench` reads the energy counters
 quant = { path = "../quant" }
+# `matbench tern` reads a GGUF
+gguf = { path = "../gguf" }
 
 [lints]
 workspace = true

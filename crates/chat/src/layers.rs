@@ -20,9 +20,9 @@
 //! code a few positions multiply with as they are. For a piece a layer's are decoded to f16 first
 //! ([`Layers::unpack`]), into a place that all layers share, and the activations are f16 too.
 //!
-//! Up to [`FEW`] positions take other matrix kernels than a piece does, with
-//! f32 activations instead of int8 ones with a scale per row. Everything else
-//! is the same.
+//! Up to [`FEW`] positions take other matrix kernels than a piece does. The activations of int8
+//! matrices are int8 with a scale per row in both, but where a piece takes them as f16
+//! ([`Pipes::out16`]) and with matrices in the code a few positions take f32. Everything else is the same.
 //!
 //! A call of a few positions can be taken back in part ([`Call::undo`],
 //! [`Layers::undo`]), for drafts that turn out wrong.
@@ -60,11 +60,13 @@ pub const DENSE_CTX: usize = ITOP * IBLK + IBLK - 1;
 /// Positions a piece's matrix kernels compute at once, at most: they write
 /// that many rows, whatever the call asks for.
 const TILE: usize = 64;
-/// Subgroups of a workgroup of int8 and f16-activation products of 32 or 64
-/// positions (`gemm.glsl -DSM`): they share the activations they load.
+/// Subgroups of a workgroup of int8 and f16-activation products of a piece
+/// (`gemm.glsl -DSM`): they share the activations they load.
 const SGX: u32 = 4;
+/// Positions these compute at once, at most.
+const TILEX: usize = 128;
 
-/// Whether int8 and f16-activation products of 32 or 64 positions share their
+/// Whether int8 and f16-activation products of a piece share their
 /// activations between [`SGX`] subgroups; `QWEN_GEMM_SG=1`: a subgroup a
 /// workgroup.
 fn staged() -> bool {
@@ -372,11 +374,13 @@ enum Kernel {
 	Mul(Kind, u32, usize),
 	/// kind, width, positions (1 to 8), subgroups of a workgroup
 	Few(Kind, u32, usize, u32),
+	/// up to 4 int8 matrices of a width on the same activations: positions, subgroups
+	Many(u32, usize, u32),
 	/// [`Kernel::Few`] for the trellis code with so many codes a weight
 	FewT(Kind, u32, usize, u32, u32),
-	/// kind (int8 or f16 activations), width, positions at once: [`SGX`]
+	/// kind (int8 or f16 activations), width, rows of a subgroup and positions at once: [`SGX`]
 	/// subgroups share the activations
-	MulX(Kind, u32, usize),
+	MulX(Kind, u32, u32, usize),
 	/// codes a weight: a matrix' levels for a piece
 	Unpack(u32),
 	/// positions at once
@@ -440,8 +444,9 @@ const GLU: u32 = 5;
 const SWITCH: u32 = 6;
 const ROUTED: u32 = 7;
 const ROUTED16: u32 = 8;
-// its OUT for experts in the trellis code
+// its OUT for experts in the trellis code, and with int8 activations for the shared one
 pub(crate) const SPLIT: u32 = 3;
+const SPLIT8: u32 = 4;
 
 /// Subgroups of a matrix kernel for a few positions that share a workgroup,
 /// of 4 rows each.
@@ -533,8 +538,12 @@ impl Pipes {
 			if codes.contains(&code) {
 				p.add(OneGu(code), gu, &[64])?;
 				if code == Code::Trellis {
-					for (pre, k) in [(SWITCH, d.w), (ROUTED, d.fe)] {
-						p.add(Act(pre, SPLIT), spv!("act"), &act_spec(k, pre, SPLIT))?;
+					for (pre, k, o) in [
+						(SWITCH, d.w, SPLIT),
+						(SWITCH, d.w, SPLIT8),
+						(ROUTED, d.fe, SPLIT),
+					] {
+						p.add(Act(pre, o), spv!("act"), &act_spec(k, pre, o))?;
 					}
 				}
 				p.add(OneDn(code), dn, &[64])?;
@@ -588,9 +597,15 @@ impl Pipes {
 			Kind::Int8,
 			&[d.w, d.out(), d.fe],
 			spv!("gemm"),
-			Some(spv!("gemv")),
+			Some(spv!("gemv_i")),
 			Some(spv!("gemm_x")),
 		)?;
+		for np in 1..=FEW {
+			for sg in SGS {
+				let spec = [32 * sg, d.w as u32, np as u32];
+				p.add(Many(d.w as u32, np, sg), spv!("gemv_im"), &spec)?;
+			}
+		}
 		p.add_products(
 			Kind::F16,
 			&[d.hcw()],
@@ -600,7 +615,13 @@ impl Pipes {
 		)?;
 		if Self::out16(&d) {
 			let shared = Some(spv!("gemm_xs"));
-			p.add_products(Kind::Out, &[d.out()], spv!("gemm_xf"), None, shared)?;
+			p.add_products(
+				Kind::Out,
+				&[d.out()],
+				spv!("gemm_xf"),
+				Some(spv!("gemv")),
+				shared,
+			)?;
 		}
 		for b in [1, 2, 4] {
 			p.add(Mix(16 * b as usize), spv!("mix"), &[32, b])?;
@@ -692,9 +713,9 @@ impl Pipes {
 				}
 			}
 			if let Some(x) = shared {
-				for b in [2, 4] {
-					let spec = [32 * SGX, k, b, b, parts];
-					self.add(MulX(kind, k, 16 * b as usize), x, &spec)?;
+				for &(_, rows, np) in Self::tiles(kind) {
+					let spec = [32 * SGX, k, rows / 16, np as u32 / 16, parts];
+					self.add(MulX(kind, k, rows, np), x, &spec)?;
 				}
 			}
 		}
@@ -714,6 +735,28 @@ impl Pipes {
 			Kind::F16 | Kind::LevelsHc => 4,
 			_ => 1,
 		}
+	}
+
+	/// The tiles of products whose subgroups share the activations: from how many blocks of
+	/// 16 rows x 16 positions x [`Pipes::parts`] on, rows of a subgroup, positions. Large ones load
+	/// the operands less often and hold more sums (f32 ones, more than 4 blocks of them, slow the
+	/// f16 products down); small ones spread few blocks over the card.
+	fn tiles(kind: Kind) -> &'static [(usize, u32, usize)] {
+		match kind {
+			Kind::F16 | Kind::Out | Kind::LevelsHc => &[(2048, 16, 64), (1024, 16, 32)],
+			_ => &[(8192, 32, TILEX), (2048, 16, TILEX), (1024, 16, 64)],
+		}
+	}
+
+	/// The one of these for `n` positions of `rows` rows, if one fits.
+	fn tile(kind: Kind, n: usize, rows: u32) -> Option<(u32, usize)> {
+		let all = n.div_ceil(16) * (rows / 16 * Self::parts(kind)) as usize;
+		let fits = |&&(least, r, np): &&(usize, u32, usize)| {
+			// (more than half of a tile's positions are there)
+			all >= least && rows.is_multiple_of(r * SGX) && 2 * n > np
+		};
+		let t = Self::tiles(kind).iter().find(fits);
+		t.map(|&(_, r, np)| (r, np))
 	}
 
 	/// Whether a piece takes the input of the mixers' output projections, with int8 weights, as f16
@@ -1118,7 +1161,8 @@ impl Layers {
 			ngram: p.get(n * w0 * 2, Mem::HostWc)?,
 			xm: p.vram(n * w0 * 4)?,
 			picks: p.vram(n * topk * 8)?,
-			shared: p.vram(n * w0 * 4)?,
+			// (a part of a piece may start anywhere in it)
+			shared: p.vram((n + TILEX - TILE) * w0 * 4)?,
 			routed: p.vram(n * w0 * 4)?,
 			part: p.vram(n * 64)?,
 		};
@@ -1297,7 +1341,7 @@ impl Layers {
 	pub fn record_few(&self, s: &[Vec<Disp>]) -> Result<Job, String> {
 		self.list(s);
 		let s: Vec<&[Disp]> = s.iter().map(Vec::as_slice).collect();
-		self.card.record_chain(&s, self.shares.is_some())
+		self.card.record_chain(&s, 1, self.shares.is_some())
 	}
 
 	/// What [`Layers::tally`] needs of the steps `s` (nothing without
@@ -1400,21 +1444,19 @@ impl Layers {
 			_ => (kind, m.w),
 		};
 		let parts = Pipes::parts(kind);
-		let mut np = Self::at_once(n, m.rows as usize, parts as usize);
-		// The f16 products' 256 rows leave tiles of 64 positions too few
-		// workgroups once they share activations.
-		if parts > 1 && staged() {
-			np = np.min(32);
-		}
+		let shared = match few || kind == Kind::F32 || !staged() {
+			true => None,
+			false => Pipes::tile(kind, n, m.rows),
+		};
+		let np = match shared {
+			Some((_, np)) => np,
+			None => Self::at_once(n, m.rows as usize, parts as usize),
+		};
 		let sg = Self::subgroups(m.rows);
 		let rows = match few {
 			true => 4 * sg,
 			false => np as u32,
 		};
-		debug_assert!(m.rows.is_multiple_of(rows));
-		// rows of a workgroup that shares the activations
-		let wr = np as u32 * SGX;
-		let shared = kind != Kind::F32 && staged() && np >= 32 && m.rows.is_multiple_of(wr);
 		let (mut at, mut sizes) = (vec![weights, m.s, x, ts, y], vec![m.rows]);
 		let (pipe, rows) = match (m.code, shared) {
 			(Some(c), _) if few => {
@@ -1422,10 +1464,11 @@ impl Layers {
 				sizes.extend([c.first, c.all]);
 				(Kernel::FewT(kind, m.k, np, sg, c.codes()), rows)
 			}
-			(_, true) => (Kernel::MulX(kind, m.k, np), wr),
+			(_, Some((r, np))) => (Kernel::MulX(kind, m.k, r, np), r * SGX),
 			_ if few => (Kernel::Few(kind, m.k, np, sg), rows),
 			_ => (Kernel::Mul(kind, m.k, np), rows),
 		};
+		debug_assert!(m.rows.is_multiple_of(rows));
 		Disp {
 			pipe: self.pipes.get(pipe),
 			bufs: Vec::new(),
@@ -1433,6 +1476,35 @@ impl Layers {
 			grid: [m.rows / rows, n.div_ceil(np) as u32, parts],
 			args: None,
 		}
+	}
+
+	/// The products of up to 4 matrices with the same activations `x`, each to its address. For a few
+	/// positions of int8 matrices they are one dispatch.
+	fn mul_all(&self, m: &[(&Mat, u64)], [x, ts]: [u64; 2], n: usize) -> Vec<Disp<'_>> {
+		if !Self::few(n) || self.coded {
+			let one = |&(m, y): &(&Mat, u64)| self.mul_by(Kind::Int8, m, [x, ts], y, n);
+			return m.iter().map(one).collect();
+		}
+		let k = m[0].0.k;
+		debug_assert!(m.len() <= 4 && m.iter().all(|(m, _)| m.k == k));
+		let most = Self::subgroups(m.iter().map(|(m, _)| m.rows).sum());
+		let fits = |sg: u32| m.iter().all(|(m, _)| m.rows.is_multiple_of(4 * sg));
+		let sg = SGS.into_iter().rev().find(|&sg| sg <= most && fits(sg));
+		let sg = sg.unwrap_or(1);
+		let (mut at, mut parts, mut wgs) = (vec![x, ts], [0; 4], 0);
+		for (part, (m, y)) in parts.iter_mut().zip(m) {
+			at.extend([m.w, m.s, *y]);
+			*part = m.rows << 16 | wgs;
+			wgs += m.rows / (4 * sg);
+		}
+		at.resize(14, 0);
+		vec![Disp {
+			pipe: self.pipes.get(Kernel::Many(k, n, sg)),
+			bufs: Vec::new(),
+			push: push(&at, &parts),
+			grid: [wgs, 1, 1],
+			args: None,
+		}]
 	}
 
 	/// The matrices of layer `l` (the MTP layer last, with what it has beside a layer's), decoded for
@@ -1481,18 +1553,23 @@ impl Layers {
 	}
 
 	/// The same for the trellis code's experts of a few positions: int8 in
-	/// two halves to `q`, the scales to `ts`, and f32 to `o` unless it is 0.
+	/// two halves to `q`, the scales to `ts`, and what the shared expert's matrices take to `o`
+	/// unless it is 0.
 	fn act_split(&self, pre: u32, from: [u64; 3], [o, q, ts]: [u64; 3], n: usize) -> Disp<'_> {
 		let [a, b, c] = from;
 		let p = push(&[a, b, c, o, ts, self.w.switch.addr, q], &[]);
-		self.d(Kernel::Act(pre, SPLIT), p, 1, n)
+		let out = if o == 0 || self.coded { SPLIT } else { SPLIT8 };
+		self.d(Kernel::Act(pre, out), p, 1, n)
 	}
 
 	/// The same to `o`, its scales to `ts`.
 	fn act_to(&self, pre: u32, from: [u64; 3], [o, ts]: [u64; 2], n: usize) -> Disp<'_> {
 		let out = match (Self::few(n), pre) {
 			// (a row per expert, so more rows than positions)
-			(true, _) | (_, ROUTED) => 1,
+			(true, _) if self.coded => 1,
+			(true, MID | SWITCH) | (_, ROUTED) => 1,
+			(true, DELTA | GATED) if Pipes::out16(&self.dims) => 1,
+			(true, _) => 0,
 			(false, MID) => 2,
 			// (the routed experts', which stay int8)
 			(false, SWITCH) => 0,
@@ -1707,10 +1784,9 @@ impl Layers {
 	}
 
 	/// The projections for [`Layers::sides`], from `w.act`.
-	fn key_rows(&self, m: &Attn, sides: [u64; 3], n: usize) -> [Disp<'_>; 3] {
-		let act = self.w.act.addr;
-		[(&m.k, sides[0]), (&m.v, sides[1]), (&m.index, sides[2])]
-			.map(|(m, y)| self.mul(Kind::Int8, m, act, y, n))
+	fn key_rows(&self, m: &Attn, sides: [u64; 3], n: usize) -> Vec<Disp<'_>> {
+		let to = [(&m.k, sides[0]), (&m.v, sides[1]), (&m.index, sides[2])];
+		self.mul_all(&to, [self.w.act.addr, self.w.ts.addr], n)
 	}
 
 	/// [`Layers::first`] up to the routes and the shared expert's first two
@@ -1749,10 +1825,7 @@ impl Layers {
 				[row(io.ngram, self.dims.w * 2), 0, 0],
 				n,
 			)]);
-			s.push(vec![
-				self.mul(Kind::Int8, &p.key, act, big, n),
-				self.mul(Kind::Int8, &p.value, act, side, n),
-			]);
+			s.push(self.mul_all(&[(&p.key, big), (&p.value, side)], [act, w.ts.addr], n));
 			let a = [
 				x,
 				big,
@@ -1788,12 +1861,13 @@ impl Layers {
 					true => [u.st.addr, u.hist.addr],
 					false => [0; 2],
 				};
-				s.push(vec![
-					self.mul(Kind::Int8, &m.qkv, act, big, n),
-					self.mul(Kind::Int8, &m.z, act, side, n),
-					self.mul(Kind::Int8, &m.a, act, w.a.addr, n),
-					self.mul(Kind::Int8, &m.b, act, w.b.addr, n),
-				]);
+				let to = [
+					(&m.qkv, big),
+					(&m.z, side),
+					(&m.a, w.a.addr),
+					(&m.b, w.b.addr),
+				];
+				s.push(self.mul_all(&to, [act, w.ts.addr], n));
 				let rates = [w.a.addr, w.b.addr, m.bias, m.coef, rate];
 				s.push(vec![
 					self.d(
@@ -1813,9 +1887,13 @@ impl Layers {
 			}
 			Mixer::Attn { w: m, kv } => {
 				let sides = self.sides();
-				let mut p = vec![self.mul(Kind::Int8, &m.q, act, big, n)];
-				p.extend(self.key_rows(m, sides, n));
-				s.push(p);
+				let to = [
+					(&m.q, big),
+					(&m.k, sides[0]),
+					(&m.v, sides[1]),
+					(&m.index, sides[2]),
+				];
+				s.push(self.mul_all(&to, [act, w.ts.addr], n));
 				let (steps, then) = self.attention(m, kv, sides, n, slot, sparse);
 				s.extend(steps);
 				beside = then;
@@ -1823,7 +1901,7 @@ impl Layers {
 				&m.o
 			}
 		};
-		let kind = match Pipes::out16(&self.dims) && !self.coded && !Self::few(n) {
+		let kind = match Pipes::out16(&self.dims) && !self.coded {
 			true => Kind::Out,
 			false => Kind::Int8,
 		};
@@ -1842,16 +1920,27 @@ impl Layers {
 		// the shared expert's activation is another one if it is f16
 		let own = self.coded && !Self::few(n);
 		s.extend(self.hc(&l.moe_hc, x, xm, row(io.part, 64), n));
-		s.push(vec![
-			match l.code == Code::Trellis && Self::few(n) {
-				true => {
-					let to = [act, w.gx.addr, w.gs.addr];
-					self.act_split(SWITCH, [xm, 0, l.switch], to, n)
-				}
-				false => self.act_to(SWITCH, [xm, 0, l.switch], xq, n),
-			},
-			self.mul(Kind::F32, &l.router, xm, w.logits.addr, n),
-		]);
+		let router = self.mul(Kind::F32, &l.router, xm, w.logits.addr, n);
+		let from = [xm, 0, l.switch];
+		let (split, few_int8) = (l.code == Code::Trellis, Self::few(n) && !self.coded);
+		let mut acts = match (split, Self::few(n)) {
+			(true, true) => {
+				vec![self.act_split(SWITCH, from, [act, w.gx.addr, w.gs.addr], n)]
+			}
+			_ => vec![self.act_to(SWITCH, from, xq, n)],
+		};
+		// (int4 experts of a few positions take f32, the shared expert int8)
+		let xq = match (few_int8, split) {
+			(true, true) => [act, w.gs.addr],
+			(true, false) => {
+				let to = [w.gx.addr, w.gs.addr];
+				acts.push(self.act_to(PLAIN, [xm, 0, 0], to, n));
+				to
+			}
+			_ => xq,
+		};
+		acts.push(router);
+		s.push(acts);
 		if own {
 			let at = s.len() - 1;
 			s[at].push(self.act(PLAIN, [xm, 0, 0], n));
@@ -1872,11 +1961,9 @@ impl Layers {
 			]);
 			base.push(first as u32);
 		}
-		s.push(vec![
-			self.mul_by(Kind::Int8, &l.gate, xq, big, n),
-			self.mul_by(Kind::Int8, &l.up, xq, side, n),
-			self.d(route, push(&a, &base), 1, n),
-		]);
+		let mut p = self.mul_all(&[(&l.gate, big), (&l.up, side)], xq, n);
+		p.push(self.d(route, push(&a, &base), 1, n));
+		s.push(p);
 		s
 	}
 
@@ -2018,6 +2105,12 @@ mod tests {
 				} else {
 					// as many rows as positions
 					assert!(np.is_power_of_two() && np >= 16 && rows % np == 0);
+				}
+				for kind in [Kind::Int8, Kind::F16, Kind::Out] {
+					if let Some((r, np)) = Pipes::tile(kind, n, rows as u32) {
+						assert!(np <= TILEX && (rows as u32).is_multiple_of(r * SGX));
+						assert!(n.next_multiple_of(np) <= CHUNK);
+					}
 				}
 			}
 		}

@@ -1,5 +1,5 @@
 //! The routed experts of a piece: each expert's positions are gathered and
-//! computed at once, in tiles of 64, 32 and 16 rows.
+//! computed at once, in tiles of 128, 64, 32 and 16 rows.
 //!
 //! The card makes the lists itself from the routes the layer's steps chose, so
 //! a piece never waits for the host.
@@ -10,16 +10,18 @@ use super::*;
 /// fetches.
 const ROWS: usize = 0;
 const GU: usize = 1;
-const DN: usize = 4;
-const FETCH: usize = 7;
-/// Rows of a tile.
-const TILE_ROWS: [usize; 3] = [64, 32, 16];
+const DN: usize = 5;
+const FETCH: usize = 9;
+/// Rows of a tile. Most of a tile's time is decoding the expert's weights, which its rows share.
+const TILE_ROWS: [usize; 4] = [128, 64, 32, 16];
 /// Positions from which an expert's rows are padded to 32, not 16: a tile of
-/// 16 rows decodes the expert's weights for a quarter of the positions of a
-/// tile of 64, but with few positions an expert has only 1 to 3 rows.
+/// 16 rows takes as long as one of 32, but with few positions an expert has
+/// only 1 to 3 rows.
 const PAD32: usize = 512;
-/// Subgroups of a product's workgroup.
+/// Subgroups of a product's workgroup, rows of the weights a subgroup multiplies with: more of
+/// them do not fit the registers beside the sums of 128 positions.
 const SG: u32 = 4;
+const WROWS: u32 = 32;
 
 /// The buffers of the pass.
 pub(super) struct Moe {
@@ -41,8 +43,8 @@ pub(super) struct Moe {
 	hq: Buf,
 	hs: Buf,
 	d: Buf,
-	/// tiles of 64 rows at most
-	t64: usize,
+	/// tiles of [`TILE_ROWS`]`[0]` rows at most
+	full: usize,
 }
 
 impl Moe {
@@ -50,16 +52,16 @@ impl Moe {
 	pub fn new(p: &mut Pool, d: &Dims, n: usize, layers: usize) -> Result<Moe, String> {
 		let (w, topk, ne, fe) = (d.w, d.topk, d.ne, d.fe);
 		let rows = n * topk + ne * if n < PAD32 { 15 } else { 31 };
-		let t64 = rows / 64;
+		let full = rows / TILE_ROWS[0];
 		Ok(Moe {
 			xq: p.vram(n * w)?,
 			qs: p.vram(n * 4)?,
 			src: p.vram(rows * 4)?,
 			row: p.vram(n * topk * 4)?,
-			// (an expert has at most one tile of 32 and one of 16 rows)
-			tiles: p.vram((t64 + 2 * ne) * 8)?,
+			// (an expert has at most one tile of each smaller size)
+			tiles: p.vram((full + (TILE_ROWS.len() - 1) * ne) * 8)?,
 			fetch: p.vram(ne * 4)?,
-			args: p.vram(8 * 16)?,
+			args: p.vram((FETCH + 1) * 16)?,
 			last: p.get(layers * ne * 4, Mem::HostCached)?,
 			x: p.vram(rows * w)?,
 			xs: p.vram(rows * 4)?,
@@ -67,7 +69,7 @@ impl Moe {
 			hq: p.vram(rows * fe)?,
 			hs: p.vram(rows * 4)?,
 			d: p.vram(rows * w * 2)?,
-			t64,
+			full,
 		})
 	}
 }
@@ -83,7 +85,7 @@ impl Pipes {
 		let spec = act_spec(self.dims.fe, ROUTED16, 0);
 		self.add(Act(ROUTED16, 0), spv!("act"), &spec)?;
 		for rows in TILE_ROWS {
-			let spec = [rows as u32 / 16, 32 * SG];
+			let spec = [rows as u32 / 16, 32 * SG, WROWS / 16];
 			for (code, gu, dn) in [
 				(Code::Int4, spv!("ex_gu"), spv!("ex_dn")),
 				(Code::Trellis, spv!("ex_gut"), spv!("ex_dnt")),
@@ -121,8 +123,8 @@ impl Layers {
 		let io = &self.io;
 		let from = from.map(|t| t + (l * ne * 8) as u64);
 		let gx = [
-			fe as u32 / (32 * SG),
-			w as u32 / (64 * SG),
+			2 * fe as u32 / (WROWS * SG),
+			w as u32 / (WROWS * SG),
 			(3 * fe * w / 2).div_ceil(1 << 16) as u32,
 		];
 		let list = push(
@@ -138,7 +140,7 @@ impl Layers {
 			],
 			&[
 				n as u32,
-				m.t64 as u32,
+				m.full as u32,
 				0,
 				0,
 				gx[0],
@@ -179,7 +181,7 @@ impl Layers {
 		let code = self.layers[l].code;
 		let tiles =
 			|k: fn(Code, usize) -> Kernel, args: usize, x: Buf, s: Buf, y: Buf| -> Vec<Disp> {
-				let at = [0, m.t64, m.t64 + ne];
+				let at = [0, m.full, m.full + ne, m.full + 2 * ne];
 				TILE_ROWS
 					.iter()
 					.enumerate()

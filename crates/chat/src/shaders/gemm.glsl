@@ -53,8 +53,13 @@ layout(constant_id = 2) const uint BR = 4;
 layout(constant_id = 3) const uint BT = 4;
 layout(constant_id = 4) const uint PARTS = 1;
 #ifdef SM
-// two steps' activations, 2 KS elements of 16 BT positions: [2][16 BT][64 bytes]
-shared uvec4 xs[128 * BT];
+// two steps' activations, 2 KS elements of 16 BT positions. A tile of 16 positions x 32 bytes lies
+// in one piece: the lanes that load it are in each other's way where its rows lie apart. 16 bytes
+// from one tile to the next (with a gap, for the stores' banks), of a step
+const uint TS = 34u, NS = 2u * BT * TS;
+shared uvec4 xs[2u * NS];
+// where 16 bytes i = [16 BT positions][4] go
+#define TO(i) ((((i) >> 6u) * 2u + (((i) & 3u) >> 1u)) * TS + (((i) >> 2u) & 15u) * 2u + ((i) & 1u))
 #endif
 layout(push_constant) uniform Pc { WB w; F1 rs; XB x; F1 ts; F1 y; uint rows; };
 
@@ -83,10 +88,10 @@ void main() {
     U4 xv = U4(x);
     uint l = gl_LocalInvocationIndex, nl = gl_WorkGroupSize.x;
     const uint NX = 64u * BT;
-    for (uint i = l; i < NX; i += nl) { xs[i] = xv.v[((t0 + (i >> 2u)) * K + k0) * EB / 16u + (i & 3u)]; }
+    for (uint i = l; i < NX; i += nl) { xs[TO(i)] = xv.v[((t0 + (i >> 2u)) * K + k0) * EB / 16u + (i & 3u)]; }
     barrier();
     for (uint k = k0, s = 0u; k < k0 + part; k += 2u * KS, s++) {
-        uint now_at = (s & 1u) != 0u ? NX : 0u, next_at = NX - now_at;
+        uint now_at = (s & 1u) != 0u ? NS : 0u, next_at = NS - now_at;
         uint kn = min(k + 2u * KS, k0 + part - 2u * KS);
         uvec4 ahead[4];
         [[unroll]] for (uint m = 0u; m < 4u; m++) {
@@ -95,7 +100,7 @@ void main() {
         }
         [[unroll]] for (uint h = 0u; h < 2u; h++) {
             BM bx[BT];
-            [[unroll]] for (uint j = 0u; j < BT; j++) { coopMatLoad(bx[j], xs, now_at + j * 64u + 2u * h, 4u, CM); }
+            [[unroll]] for (uint j = 0u; j < BT; j++) { coopMatLoad(bx[j], xs, now_at + (j * 2u + h) * TS, 2u, CM); }
             [[unroll]] for (uint i = 0u; i < BR; i++) {
                 AM a;
 #if defined(XF) && !defined(WF)
@@ -112,7 +117,7 @@ void main() {
         }
         [[unroll]] for (uint m = 0u; m < 4u; m++) {
             uint i = l + m * nl;
-            if (i < NX) { xs[next_at + i] = ahead[m]; }
+            if (i < NX) { xs[next_at + TO(i)] = ahead[m]; }
         }
         barrier();
     }

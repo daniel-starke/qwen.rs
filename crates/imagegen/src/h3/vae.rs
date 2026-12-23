@@ -24,6 +24,7 @@ use crate::ops::{self, Ptr};
 use cardbuild::la::{gemm_nt_raw, Acc};
 use cardbuild::st::Checkpoint;
 use std::path::Path;
+use std::sync::OnceLock;
 
 /// Tile size and minimum overlap in pixels (`tile_sample_min_*`).
 pub const TILE: usize = 256;
@@ -440,48 +441,51 @@ impl Vae {
 		w: usize,
 		mut tap: impl FnMut(&str, &Map),
 	) -> Result<(Vec<f32>, usize, usize), String> {
-		let mut first = true;
-		self.encode_moments_by(px, h, w, &mut |m| {
-			let mut noop = |_: &str, _: &Map| {};
-			let o = self.encode_tile(m, if first { &mut tap } else { &mut noop });
-			first = false;
-			o
+		self.encode_moments_by(px, h, w, |tiles| {
+			let mut one = |(i, m): (usize, &Map)| match i {
+				0 => self.encode_tile(m, &mut tap),
+				_ => self.encode_tile(m, &mut |_, _| {}),
+			};
+			tiles.iter().enumerate().map(&mut one).collect()
 		})
 	}
 
-	/// [`Self::encode_moments`] with the encoder of a tile `tile`.
+	/// [`Self::encode_moments`] with the encoder of all tiles, which have one size, `tiles`.
 	pub fn encode_moments_by(
 		&self,
 		px: &[f32],
 		h: usize,
 		w: usize,
-		tile: &mut dyn FnMut(&Map) -> Result<Map, String>,
+		tiles: impl FnOnce(&[Map]) -> Result<Vec<Map>, String>,
 	) -> Result<(Vec<f32>, usize, usize), String> {
 		let r = self.cfg.ratio();
 		let (ys, th, hov) = split_tiles(h, TILE, TILE_OVERLAP, r);
 		let (xs, tw, wov) = split_tiles(w, TILE, TILE_OVERLAP, r);
-		let mut rows = Vec::new();
-		for &y0 in &ys {
-			let mut row = Vec::new();
-			for &x0 in &xs {
-				let (ty, tx) = (th.min(h - y0), tw.min(w - x0));
-				let mut m = Map {
-					h: ty,
-					w: tx,
-					c: 3,
-					d: vec![0f32; ty * tx * 3],
-				};
-				for y in 0..ty {
-					for x in 0..tx {
-						for ch in 0..3 {
-							m.d[(y * tx + x) * 3 + ch] = px[(ch * h + y0 + y) * w + x0 + x];
-						}
-					}
+		let cut = |i: usize| {
+			let (y0, x0) = (ys[i / xs.len()], xs[i % xs.len()]);
+			let mut d = Vec::with_capacity(th * tw * 3);
+			for y in y0..y0 + th {
+				for x in x0..x0 + tw {
+					d.extend([0, 1, 2].map(|c| px[(c * h + y) * w + x]));
 				}
-				row.push(to_chw(&tile(&m)?));
 			}
-			rows.push(row);
-		}
+			Map {
+				h: th,
+				w: tw,
+				c: 3,
+				d,
+			}
+		};
+		let all: Vec<OnceLock<Map>> = vec![OnceLock::new(); ys.len() * xs.len()];
+		quant::par_for(all.len(), |i| {
+			all[i].get_or_init(|| cut(i));
+		});
+		let all: Vec<Map> = all.into_iter().filter_map(OnceLock::into_inner).collect();
+		let done = tiles(&all)?;
+		let rows: Vec<Vec<Vec<f32>>> = done
+			.chunks(xs.len())
+			.map(|r| r.iter().map(to_chw).collect())
+			.collect();
 		let hl: Vec<usize> = hov.iter().map(|o| o / r).collect();
 		let wl: Vec<usize> = wov.iter().map(|o| o / r).collect();
 		Ok(stitch(&rows, 2 * self.cfg.latent, th / r, tw / r, &hl, &wl))

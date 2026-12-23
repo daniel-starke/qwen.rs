@@ -102,12 +102,12 @@ static MODELS: [Entry; 2] = [
 				prompting: "a long, precise English description (subject, composition, camera, style, lighting, colors, any text to render in quotes); the model follows detailed descriptions, so write one rather than a short phrase",
 				prompt_field: "A long, precise English description of the image: subject, composition, camera and lens, style, lighting, colors; text to render in quotes. For an edit, refer to the inputs as <Picture 1>, <Picture 2>, ...",
 				gen_what: "a detailed text description",
-				gen_note: ", 4-16 megapixels, about 30 s for 4 MP",
+				gen_note: ", 4-16 megapixels, about 8 s for 4 MP",
 				refs: Some("<Picture 1>, <Picture 2>, ..."),
 				edit_example: "'Put the cat from <Picture 1> on the sofa of <Picture 2>'",
-				edit_cost: " Each reference makes the job slower: a 4 MP reference makes a 4 MP image nearly 4x as long.",
+				edit_cost: " Each reference makes the job slower: a 4 MP reference makes a 4 MP image more than twice as long.",
 				canvas: "Images are generated at 4 megapixels or more (2048x2048 by default; smaller sizes are generated at 4 MP and scaled down) and look best toward 16 MP. ",
-				times: "This is a large model: a 4 MP image takes about 30 s on the GPU (16 MP several times that), and every reference image makes each of the 6 steps longer (a 4 MP reference makes a 4 MP image nearly 4x as long)",
+				times: "This is a large model: a 4 MP image takes about 8 s on the GPU (16 MP several times that), and every reference image makes each of the 6 steps longer (a 4 MP reference makes a 4 MP image more than twice as long)",
 				steps_field: "",
 				aspects: &["1:1", "4:3", "3:4", "3:2", "2:3", "16:9", "9:16", "21:9", "9:21"],
 			},
@@ -139,8 +139,8 @@ static MODELS: [Entry; 2] = [
 				edit_example: "'replace the sky with a sunset', 'put the cat from image 1 on the sofa of image 2'",
 				edit_cost: "",
 				canvas: "",
-				times: "A 1 MP image takes about 15 s on the GPU, and each reference image adds about 7 s",
-				steps_field: "Denoising steps (default 9: the model's 8 distilled steps plus one refinement step for fine texture). 8 = the model's schedule as shipped (~11 % faster, softer detail). Other counts stretch the schedule: slower, change the composition, and look over-sharpened from about 12 on; rarely useful.",
+				times: "A 1 MP image takes about 4 s on the GPU, and each reference image adds about 2 s",
+				steps_field: "Denoising steps. Leave it out: the default takes 8 steps, the last one for fine texture. 8 = the model's schedule as shipped (as fast, softer detail), 9 = that and the texture step (~10 % slower, hardly different from the default), 7 and 6 = drafts, 12 and 25 % faster, with frayed small text. Other counts stretch the schedule: they change the composition and look over-sharpened from about 12 on; rarely useful.",
 				aspects: &["1:1", "4:3", "3:4", "3:2", "2:3", "16:9", "9:16"],
 			},
 		},
@@ -333,13 +333,16 @@ impl ImageModel {
 	}
 }
 
-/// Load the model `path` holds and generate one image.
+/// Load the model `path` holds and generate one image, the last thing the process does: the model
+/// is left to its end, since giving back 14 GB of pages the card has imported takes as long as
+/// two denoising steps.
 pub fn generate(
 	path: &Path,
 	o: &Options,
 	mut progress: impl FnMut(&str, usize, usize),
 ) -> Result<Output, String> {
-	ImageModel::load(path, &mut progress)?.generate(o, progress)
+	let m = std::mem::ManuallyDrop::new(ImageModel::load(path, &mut progress)?);
+	m.generate(o, progress)
 }
 
 #[cfg(test)]

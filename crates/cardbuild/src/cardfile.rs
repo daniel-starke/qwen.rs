@@ -1,9 +1,14 @@
 //! The file that names a build's parts: `key = value` lines, `#` comments. Its
 //! contents say what it is ([`kind`]): `arch = qwen4` or `qwen35` a chat model
-//! (`model.card`, read by `qwen4::config`), a `checkpoint` line an image model
-//! (`image.card`, read by `imagegen`). Its name does not count.
+//! (`model.card`, read by `chat::config`), `arch = music` a music model (`music.card`, read by
+//! `musicgen`), a `checkpoint` line without an `arch` an image model (`image.card`, read by
+//! `imagegen`). A GGUF is a chat model of its own
+//! ([`crate::loyal`]). Its name does not count.
 
 use std::path::{Path, PathBuf};
+
+/// The DFlash2 drafter's file of a Qwen3.8-27B build, or beside a GGUF.
+pub const DFLASH: &str = "dflash.safetensors";
 
 /// What a card file describes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -14,6 +19,18 @@ pub enum Kind {
 	Qwen35,
 	/// An image model; which one its checkpoint says.
 	Image,
+	/// A music model.
+	Music,
+	/// No card file but a GGUF: a ternary Qwen3.8-27B ([`crate::loyal`]), if any we run.
+	Gguf,
+}
+
+/// Whether the file at `path` starts as a GGUF does.
+pub fn is_gguf(path: impl AsRef<Path>) -> bool {
+	use std::io::Read;
+	let mut b = [0u8; 4];
+	let f = std::fs::File::open(path);
+	f.is_ok_and(|mut f| f.read_exact(&mut b).is_ok()) && &b == b"GGUF"
 }
 
 /// The lines of the file at `path`: key, value, and the value as a path, a
@@ -42,15 +59,19 @@ pub fn kind(path: impl AsRef<Path>) -> Result<Kind, String> {
 	if !path.is_file() {
 		return Err(format!("{}: no such file", path.display()));
 	}
+	if is_gguf(path) {
+		return Ok(Kind::Gguf);
+	}
 	let e = entries(path)?;
 	let key = |k: &str| e.iter().find(|e| e.0 == k).map(|e| e.1.as_str());
 	match (key("arch"), key("checkpoint")) {
 		(Some("qwen4"), _) => Ok(Kind::Qwen4),
 		(Some("qwen35"), _) => Ok(Kind::Qwen35),
+		(Some("music"), _) => Ok(Kind::Music),
 		(Some(a), _) => Err(format!("{}: unknown arch {a}", path.display())),
 		(None, Some(_)) => Ok(Kind::Image),
 		(None, None) => Err(format!(
-			"{}: neither a chat model (arch = qwen4 or qwen35) nor an image model (checkpoint = ...)",
+			"{}: neither a chat model (arch = qwen4 or qwen35) nor one for music (arch = music) or images (checkpoint = ...)",
 			path.display()
 		)),
 	}
@@ -94,6 +115,7 @@ mod tests {
 			("arch = qwen4\nweights = .", Ok(Kind::Qwen4)),
 			("# 27B\narch = qwen35\n", Ok(Kind::Qwen35)),
 			("checkpoint = ck\nte = te\n", Ok(Kind::Image)),
+			("arch = music\ncheckpoint = ck\n", Ok(Kind::Music)),
 			("arch = llama\n", Err("unknown arch llama")),
 			("te = te\n", Err("neither a chat model")),
 			("", Err("neither a chat model")),
@@ -106,6 +128,8 @@ mod tests {
 				(a, b) => panic!("{t}: {a:?} vs {b:?}"),
 			}
 		}
+		std::fs::write(&p, b"GGUF\x03\0\0\0\xFF").unwrap();
+		assert_eq!(kind(&p), Ok(Kind::Gguf));
 		std::fs::write(&p, "checkpoint = ck\n").unwrap();
 		assert_eq!(checkpoint(&p), Some(d.join("ck")));
 		std::fs::write(&p, "arch = qwen4\ncheckpoint = ck\n").unwrap();

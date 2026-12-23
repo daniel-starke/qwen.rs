@@ -2,7 +2,8 @@
 //! checkpoint (`qcli BF16_DIR --card-build OUT`): see [`build`]. Qwen4-35B-A3B
 //! and Qwen3.8-Flash-Next: [`qwen4`]; Qwen3.8-27B: `qwen35`. Besides the
 //! builds the crate holds the models' float references ([`refm`],
-//! [`flash::refm`]) and their reference points ([`flash::refpts`]).
+//! [`flash::refm`]), their reference points ([`flash::refpts`]) and the map
+//! of the ternary 27B's GGUF (Loyal-6GB, [`loyal`]).
 
 pub mod cardfile;
 pub mod filemap;
@@ -12,6 +13,7 @@ pub mod gptq;
 pub mod gpu;
 pub mod half;
 pub mod la;
+pub mod loyal;
 #[cfg(feature = "vulkan")]
 pub mod qwen35;
 pub mod qwen4;
@@ -24,6 +26,7 @@ use std::path::{Path, PathBuf};
 
 /// Qwen3.8-27B's name, as its build (`qwen35`) and the engine call it.
 pub const QWEN35_NAME: &str = "Qwen3.8-27B";
+pub const LOYAL_NAME: &str = "Loyal-6GB";
 
 /// The calibration texts of every model's build: a stretch of source code and
 /// one of prose, agentic server code, public-domain poetry (English, German,
@@ -162,7 +165,8 @@ pub(crate) fn mkdir(d: &Path) -> Result<(), String> {
 
 /// `OUT/tokenizer`: `tokenizer.json` and `tokenizer_config.json` of `src`
 /// (what `tokenizer = DIR` of a `model.card` file reads).
-pub(crate) fn step_tokenizer(src: &Path, out: &Path) -> Result<tokenizer::Tokenizer, String> {
+/// `OUT/tokenizer` from the checkpoint's directory `src`.
+pub fn step_tokenizer(src: &Path, out: &Path) -> Result<tokenizer::Tokenizer, String> {
 	let d = out.join("tokenizer");
 	mkdir(&d)?;
 	for f in ["tokenizer.json", "tokenizer_config.json"] {

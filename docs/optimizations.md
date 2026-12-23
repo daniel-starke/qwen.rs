@@ -33,6 +33,13 @@ See [Method](#method) · [CPU kernels](#cpu-kernels) ·
 
 ## Method
 
+- **Read every element of a peak probe's results.** The compiler drops the half of a cooperative matrix product
+  that nobody reads, and a probe that summed one element reported twice the card's rate. Kernels at three quarters
+  of the real ceiling then looked as if they had room (Image).
+- **Vary the number of workgroups from below the core count up.** The time's steps show how many run at once
+  on a core, and whether they share or queue for something in it (Image).
+- **Simulate a number format in the kernels there are before writing its own.** Rounding values onto the int8 grid and
+  storing them as f16 again takes minutes and gives the accuracy of the real thing (Image).
 - **Find the bound first.** Decode is bound by reading weights, from DRAM for
   every byte that lives in RAM, and prefill by compute. While a decode is
   DRAM-bound, a lever that does not cut DRAM bytes per token does not move it.
@@ -71,6 +78,11 @@ See [Method](#method) · [CPU kernels](#cpu-kernels) ·
   intercept is a step's latency, ramp and tail. Intercepts and the steps that
   read no weights make up about half of the token. A kernel on that line is not slow by itself, and
   starting a product while the step ahead still runs does not remove the intercept either (Qwen4).
+  Ternary products behind compute-to-compute barriers cost about 2.4 us a step
+  plus the compute of their last pair of blocks; workgroups that load their
+  first weights and then wait on the previous step's completion counter
+  instead of a barrier were 5 % slower, and each workgroup reading part of the
+  next matrix into the L2 cache when done was slower at every share (Loyal).
 - **Sample the GPU's own counters across a decode call.** Memory read
   utilisation over time and the idle time between calls show whether the
   weights, a chain of small steps or the host bound it; timestamps per step
@@ -140,6 +152,58 @@ Other prefill passes:
 
 ## GPU kernels
 
+- **Lay out a cooperative matrix tile in one piece in shared memory.** Shared memory has banks of 16
+  bytes, 128 bytes side by side. A tile whose rows lie 128 or 256 bytes apart has all of them in one bank, and
+  its load takes eight times as long, whatever is computed with it. Rows next to each other, with a gap of one
+  row between tiles so that the stores spread as well, made attention 2x and more as fast with the same
+  arithmetic. The sign: variants with other number formats, tile sizes or without memory traffic all
+  take the same time (Image, H3). It took a seventh off sparse attention, whose queries' rows were 512 bytes apart
+  (Qwen4, Flash). Where weights are decoded or loaded beside it, and with rows 64 bytes apart, it gains only 0 to 5 %
+  by itself (all chat models), but the best tile is another one afterwards: measure the sizes again (next item).
+- **Give a product's tiles more positions and fewer rows.** The weights of a tile, loaded or decoded, serve all its
+  positions; the sums that fit the registers bound rows x positions. From 64 rows x 64 positions a subgroup to
+  32 x 128 took 10 to 15 % off int8 products with many rows, from 64 x 32 to 32 x 64 a sixth off ternary ones, which had
+  been slower that way as long as their activations' rows were 256 bytes apart (Qwen4, Flash, Loyal). With f32 sums
+  of f16 activations 16 x 64 is best (-14 to -17 %), and 16 rows let a matrix of 320 rows share its
+  activations between four subgroups at all: -47 % (Flash). Few blocks want the smaller tiles, 16 x 128, then 16 x 64.
+- **Give an expert tiles of 128 positions where it has them.** Gate and up of 16 rows each a subgroup x 128 positions
+  in place of 32 x 64 take a third less time a position, down a quarter; an expert's other rows go into tiles of 64, 32 and 16.
+  Half the rows a subgroup is faster for these too, by a seventh. A piece of 4096 positions gains 3 % (Qwen4).
+- **Do not sum f16 products in f32 all the way.** The card multiplies f16 cooperative matrices into f32 sums at
+  half the rate of f16 sums. Sums over 64 elements in f16 and those in f32 keep the error at the f16 inputs' own.
+  That needs activations without outliers, as after a Hadamard transform (Image).
+- **Take int8 on both sides where the accuracy allows it**: twice the rate of f16 sums, four times that of f32
+  sums, exact, half the weights' and activations' traffic. With a scale a row on transformed weights and
+  activations a transformer's products ran 3.3x as fast as f16 ones with f32 sums, at a tenth more velocity
+  error (Image). Against f16 sums they gained 1.9x, but doubled the error of a model whose f16 products had
+  half of it (H3): the float noise of whole images, not a step's error, says whether that is too much. A scale
+  per 256 elements took a fifth off the added error and cost a quarter of the speed, in registers.
+- **Let workgroups that read the same weights follow each other**, over as many positions as leave their
+  activations in the L2 cache. Rows first, a product read the whole matrix from VRAM for every tile of positions.
+  Runs of 2048 positions first made it 1.25x as fast with f32 sums and 2.2x with f16 ones, which memory
+  had held back (Image). With pieces of 1024 positions the plain swap was a loss (see Rejected, 27B). It pays where
+  the matrix does not fit the L2 cache: runs of 1024 positions took 11 to 25 % off a build's f16 products, with the
+  same bits, and nothing off small matrices (27B).
+- **Split a wide attention head's channels over the subgroups of a workgroup.** One head of 1152 channels has too many
+  sums for a lane's registers. Eight subgroups with an eighth of the channels each add their parts of the scores
+  through shared memory and keep their own values' sums: 11x a scalar f32 kernel (Image).
+- **Time a kernel at the engine's exact sizes, and with cold weights.** Alone, a product with f16 partial sums and larger tiles
+  was a quarter faster. The engine's 2560 rows in place of 2048 left the card's last round of workgroups half
+  empty, and with the best tile for them 18 % became 3 %: run again and again, a benchmark finds its weights in the
+  L2 cache (Flash).
+- **Give a workgroup size from a specialization constant always.** Its default is one invocation, whatever the
+  constant of the same number says elsewhere in the kernel: the results are wrong, not an error (Image).
+- **Keep a softmax in registers.** Four neighbouring lanes hold the same rows of a 16 x 16 matrix, so a clustered
+  maximum over them gives each query's largest score, and the weights go into the next product without a trip
+  through shared memory. It rests on what the driver does; a test pins it (Image, H3).
+- **Rescale running sums always, not only when the maximum grew.** The branch made the compiler copy all sums at its
+  end and took 70 more registers than the multiplications it saved (Image).
+- **Fuse what stands between two products**: a gated residual, a norm or SwiGLU, the transform and the
+  rounding as one pass over a row, with the transform in three rounds of radix 16 whose last one works on
+  neighbours. Half the time of the separate steps, which mostly moved f32 rows (Image).
+- **Apply a convolution's norm and activation once, to a padded map.** Done while gathering the taps they are computed again
+  for every tap and every group of output channels. With a border there are no bounds to check either.
+  Together with the points above a VAE decoder's time on the card fell to a sixth (Image).
 - **Coalesce memory access.** A team of lanes per output row that splits one
   contiguous super-block load speeds up a GEMV several times. One thread
   per row collapsed at high workgroup counts (GGUF).
@@ -158,6 +222,92 @@ Other prefill passes:
   up to 513 blocks in 4 workgroups were a serial chain per subgroup; 32
   workgroups made a decoded token -2.6 %. Loading the next blocks ahead in
   each chain instead was slower (Qwen4).
+- **Multiply ternary weights for 1 to 8 positions on int8 cooperative
+  matrices, the weight fragments filled by the lanes from their own loads and
+  the activations staged in shared memory, in the densest code.** On a ternary
+  27B's matrices with int8 activations, 16 x 8 x 32 products (fewer positions
+  padded with zeros) take the same time for 1 to 8 positions and reach 90 % of
+  the memory's rate with five trits a byte (1.69 bits a weight with the block
+  scales): at least as fast as packed dot products at one position, 2.8x
+  faster at eight (Loyal). What it takes:
+  - The weights are stored in the order of the driver's fragment layout (read
+    once with a probe kernel): a lane loads its codes of a tile as one vector.
+    The activations keep their order: a lane stores its bytes of a block into
+    shared memory once with wide stores, and each product's activation matrix
+    is loaded from there for all row tiles; filling it from registers instead
+    was 3 % slower, the cooperative load straight from VRAM 1.5x slower (many
+    narrow loads).
+  - The compiler turns every element write of an 8-bit fragment into a byte
+    extract and rebuilds each register byte by byte, about six instructions a
+    register, even when the four bytes are one word in order; a load into a
+    fragment does not. The weight fragments' fill is therefore the largest
+    remaining cost. Staging them through shared memory too needs the fewest
+    instructions but was 10-20 % slower: a store and a load per product cost
+    more in shared-memory traffic and latency than the fill does in the ALU.
+  - Five trits a byte decode four weights at a time with integer multiply-adds:
+    the even and odd bytes sit in the 16-bit halves of two words that are
+    multiplied by 3 for each trit, and the trit is the growth of each half's high
+    byte (H(n) - 3 H(n - 1), below 2^16 through the fifth trit), so the integer
+    ALU only selects bytes. Masking after each multiply instead was 6 % slower.
+    The last two of every 32 four-weight words of a lane are 2-bit codes, which
+    keeps a block in whole words.
+  - With the activation tiles in one piece in shared memory a subgroup takes one tile of 16 rows: -7 % a token
+    against two tiles, which had been better (-11 %) as long as a load of the activations was slow.
+    The subgroups of a workgroup split the blocks of a row and add their sums in
+    a fixed order. Loading the next block ahead cost registers and was slower.
+  - All loads of a pair of blocks are issued at its start: both tiles' weights
+    as whole vectors (the compiler had split them into 32-bit loads, each
+    issued just before its use), both blocks' activations, scales and sums.
+    -6 % in a chain of dependent steps, -3 % running free. Loading the next
+    pair ahead as well was 6 % slower (more registers, and the activations
+    still waited).
+  - Every subgroup of a workgroup gets the same number of pairs: 10 pairs a
+    row over 4 subgroups (3, 2, 3, 2) left a sixth of the warp slots idle, and
+    5 subgroups for that width took the chain -6 %, the free-running products
+    -5 %. Splitting single blocks instead of pairs balances every width with 4
+    subgroups but needs 164 registers instead of 120-133: 2 % slower. Splitting
+    a narrow matrix's blocks over several workgroups too, the last to finish
+    adding the partial sums in a fixed order, gained 0.6 %: not worth its
+    counters.
+  - 2-bit codes in the same kernel reach 95 % of the memory's rate, but read 22 %
+    more bytes and take 13 % longer. +1 / -1 bit planes cost more to expand.
+  - Packed dot products, a lane per weight word that loads its activation words
+    once for several rows, are memory-bound for one position (densest code 12 %
+    ahead of 2-bit) and issue-bound for 8: fewer registers (positions in chunks,
+    two words a lane) did not help; a lane per block that read its activations
+    itself was 3x slower.
+- **In a prefill product whose weights need decoding, let registers pick the
+  tile.** Ternary products of a piece (int8 cooperative matrices, a float sum
+  per 256 columns because each has a scale of its own) took the whole prefill
+  from 0.6x to 1.1x of the same model's in a 4-bit trellis code (Loyal):
+  - Row tiles that share one activation load count most while that load is slow: 2 tiles a
+    subgroup in place of 1 gave +60 %. With the tiles in one piece in shared memory the positions per
+    decoded weight count: 2 row tiles x 64 positions took a sixth off 4 x 32.
+  - Decode a product's weights right before it and keep the integer sums of all
+    tiles, not the decoded weights of a block: with a block decoded ahead the
+    driver ran out of its 255 registers and spilled.
+  - Four subgroups share the staged activations. The next block's activations are loaded
+    at a block's start and stored to the other half of shared memory after five of its eight
+    products, which frees their registers: storing them at once costs 3 to 8 %.
+  - Loading the activation fragments straight from VRAM was 12 % slower.
+- **Keep a K-quant head exact at the speed of its bytes.** An output head in
+  3-bit blocks (16 parts with a 6-bit scale, a float scale for all) needs no
+  other format: its input is int8 with a scale per block of 256, so a block's
+  sum is an integer and the float scales multiply once a block. Low bits, high
+  bits and part scales are stored apart in the order of the lanes, so that a
+  weight word takes shifts, masks and an or. It reads at 97 % of the memory's
+  rate for one position (Loyal).
+- **Reorder a downloaded format on the card while loading.** A kernel
+  turns the file's blocks into the order the products read, signs and row
+  permutations included, one layer at a time through one scratch buffer: a
+  model loads in seconds from the file as it was published, without a converted
+  copy on disk (Loyal).
+- **Read the driver's machine code before reasoning about a kernel's
+  instruction mix.** With its shader disk cache pointed at an empty directory,
+  the NVIDIA Vulkan driver writes each pipeline's compiled code (zstd-packed);
+  the disassembler of the CUDA toolkit reads its code section. Timing ablations
+  had put the ternary kernel's cost in the decode; the listing showed the
+  fragment fills' byte repacking (Loyal).
 - **Read each weight block once for all positions of a verify step** (GGUF).
 - **Tile prefill GEMMs**, an order of magnitude over a GEMV per position (GGUF).
 - **Use packed dot products** (`dotPacked4x8EXT`) with wide staging loads
@@ -192,7 +342,18 @@ Other prefill passes:
   On long rows of weights in VRAM every activation form reaches the memory's rate (f32 as fast as f16,
   with no partial sum that can overflow). In the small dependent steps of a decoded token the packed
   form is 15-20 % faster, on int4 rows of 256 bytes 25 %, and draws less power; 8 verified positions
-  cost it 1.1x one position, float activations 1.3-1.9x (Qwen4).
+  cost it 1.1x one position, float activations 1.3-1.9x (Qwen4). In the engine, int8 inputs for the dense
+  int8 matrices too took a call of 8 positions -15 %, of 4 -5 %, of 1 -0.6 %: a quarter of the
+  multiplications and of the activation bytes. One position is bound by the weights either way, so judge such a
+  change on verify calls. The accuracy is that of the prefill, whose inputs were int8 before.
+- **Issue a product's loads ahead only where the weights take long to expand.** Loading all weights
+  of a row, or two turns of them, before the first multiplication helped ternary products (above). It made every
+  product of a decoded token slower with the same bits: int8 rows by 2-4 % of the whole token, 4-bit trellis experts'
+  gate and up by 3 %, down by 1.5 %. The machine code already had whole 128-bit loads and no byte repacking, so the
+  only effect was more registers (Qwen4).
+- **Bound a finer activation scale by the run without any rounding.** Float inputs in all dense products changed the
+  KL by less than its spread against int8 inputs with one scale per row, so a scale per block of 1024 cannot gain
+  anything that shows, and was not built (Qwen4).
 - **Split int4 weights for cooperative matrices by parity.** Load the bytes as one
   matrix, split it elementwise into the even and the odd weights, and store the
   activation in that order. Split into matrices of the same component type and
@@ -275,12 +436,10 @@ Other prefill passes:
   tiles of 32 positions -44 %, prefill pieces +5 %. Two or eight subgroups, and sharing the
   weights between two tiles of positions as well, were no faster; prefetching into registers
   was slower (registers). A matrix with few rows and wide f16 activations (a hyper-connection's
-  first, 256 rows) gains most and wants smaller tiles of positions once it shares them, else
-  too few workgroups fill the card: 32 positions -45 %, 64 -13 %, 16 -9 %; prefill pieces
-  another +3-4 % (Qwen4).
+  first, 256 rows) gains most, -45 %, as long as its tiles leave enough workgroups to fill the card: few rows
+  a subgroup rather than few positions; prefill pieces another +3-4 % (Qwen4).
 - **Pad an MoE's rows per expert to the tile that still decodes its weights for enough positions.**
-  A tile of 16 positions decodes and loads all of the expert's weights for a quarter of the work of
-  a tile of 64; padding to 32 instead of 16 saved 6 % of gate and up at 4096 tokens a piece despite
+  A tile of 16 positions decodes and loads all of the expert's weights, and takes nearly as long as one of 32; padding to 32 instead of 16 saved 6 % of gate and up at 4096 tokens a piece despite
   6 % more rows. With few positions per expert keep 16 (Qwen4).
 - **Merge the activation function into the GEMM that feeds it.** A tile that
   holds the same gate and up rows writes their SwiGLU product, so neither is stored.
@@ -341,14 +500,46 @@ Other prefill passes:
   and then the expert table, two dependent loads before the weights. Gate and
   up load both anyway and now write the resolved address, number and weight;
   down reads that: -0.3 % a token, the same bits (Qwen4).
+- **Look at the machine code for loads of single bytes.** The driver loads a cooperative matrix' tile of int8 in words
+  only where the bytes that a lane owns lie side by side, which is along the inner dimension of the product; along the
+  other one each byte is a load. Keys are read right as rows, values are not: stored in blocks of 64 rows, turned, they halved
+  the attention's load instructions, with the same bits (ACE Music, 27B). By itself that gained little: see the next item.
+- **Give a small attention as many workgroups as fill the card, and load all of a workgroup's keys and values first.**
+  A few queries over some thousand keys in 32 workgroups waited for one load after the other. A quarter of the keys a
+  workgroup, all its tiles loaded before the first product, took the step to a third and a token -10 % (ACE Music).
+- **Let the number of workgroups divide well by the card's cores.** 512 on 70 cores are 7 on some and 8 on others, and all
+  wait for those. At least 1024, of two rows if need be: -2 % a token (ACE Music), -1 % (27B). For calls of 8 positions
+  it is a loss of 40 %, since every workgroup loads their inputs.
+- **Issue every load that does not depend on the sum before the barrier.** A norm's weights loaded behind it cost one more
+  way to memory: -1 % a token (ACE Music). So do the second half of a product's short rows, loaded with the first:
+  -1 % (ACE Music).
+- **Take a delta-net's recurrence in blocks of positions, as matrices.** In a block of 16 the updates are a triangular system
+  that depends on keys, queries and rates alone: its inverse and four matrices made of it, for all blocks at once, turn
+  the state's way through a block into 26 products of tiles instead of 16 steps that wait for each other. Recurrence and
+  convolution of a whole sequence took -55 %, at the same error (ACE Music's transformer). The bits are others than those of
+  single steps.
+- **Multiply a pixel once with all taps of a convolution that has few outputs, and add the taps up afterwards.** A 7 x 7
+  convolution to two channels loaded each of 128 inputs 49 times for tiles that were padded to 16 channels. As one dense
+  product of 98 rows a pixel and a small kernel that sums over the neighbours it took a quarter of the time (ACE Music).
+- **Write whole vectors.** Sixteen single values a lane, scattered over as many lines, were half of a kernel's time; through
+  shared memory and in vectors they cost nothing to speak of (ACE Music).
+- **Count the registers of large workgroups.** One of 1024 invocations has 64 for each. A sampler with two arrays of 36 spilled,
+  and unrolling its loops made it slower still; writing the penalized logits back and reading them again is free (ACE Music).
 - **Merge small dependent dispatches.** GEMVs of a few MB that wait for each other
-  reach half to four fifths of the memory bandwidth that one long run reaches.
+  reach half to four fifths of the memory bandwidth that one long run reaches. Up to four matrices that read the same
+  input, one dispatch whose workgroups find their matrix in the push constants, took a call of 8 positions -2.3 %
+  with the same bits; one position, bound by the weights' bytes, stayed the same (Qwen4).
 - **Keep shared-memory operands in the cheapest form.** An int8 mirror of pooled
   keys scored about 10x faster than an f32 form (Flash).
 - **Give each position its own workgroups in a small kernel that is compiled per position count.** A
   hyper-connection's mix that took all positions of a verify call in one row of workgroups held their
   activations and sums in registers: 8 positions cost 4x one. One position per workgroup, the grid's second
   dimension over the positions, cut a call of 8 positions by 9 % and of 4 by 3 %, the same bits (Qwen4).
+- **Run a transformer that sees its whole sequence layer by layer, with a text engine's kernels.** A diffusion
+  transformer of delta-net and attention layers took a third of the time in int8 weights, activations and keys, made
+  at load by the kernel that transforms the activations, with all rows of a layer in one dispatch. The causal kernels
+  needed three switches: the recurrence's direction, the attention's mask, positions from the row's number. Its error in
+  the sound is 1.7 times the one that the model's own bf16 makes (ACE Music).
 
 ## NPU graphs
 
@@ -387,6 +578,9 @@ Other prefill passes:
 
 ## Low-precision accuracy
 
+- **Rotate queries and keys before rounding them to int8.** A Hadamard transform of a head's channels leaves
+  the scores as they are and spreads the few large channels: the error of int8 scores fell by a third, and the worst step's by
+  more (Image).
 - **Find which error dominates before raising precision.** Activation error,
   not int8 weights, was the KL, and rotating the activations cut it about 26x
   (NPU).
@@ -483,6 +677,9 @@ Other prefill passes:
   a short one, so a short text alone misjudges a calibration (Flash). Conversations
   in many languages, 60 % more tokens on top of code and prose, took a fifth off a small MoE's KL on chat and
   multilingual text and cost none on code. Use another source than the check texts'.
+- **Calibrate a model of tokens that no text has on its own output.** For a language model that writes music tokens
+  a first build, calibrated on one song, wrote 31 songs from descriptions made for it; calibrated on these the 4-bit
+  build lost a fifth to a third less KL on music tokens and scores (ACE Music).
 - **Bound every intermediate of an f16 computation.** A chunked (WY) gated delta
   rule with a blocked inverse keeps all intermediates in range, about 18x lower
   KL than a Neumann product whose partial products overflowed (NPU). Order the
@@ -510,8 +707,27 @@ Other prefill passes:
 - **Every matrix in every format once, then any mix of them.** Encoding is the slow part of a format comparison. With a bank of encoded
   matrices a run of the whole model takes about a twentieth of the encoding time, and a dozen mixes share one pass over the layers.
 
+- **Exchange a decoder's repeating noise for new noise.** A decoder that predicts spectra from a coarse latent places noise
+  on the latent's grid: the same waveform comes again a row or more later and sounds like interference. Where the whitened
+  spectrum is like itself whole rows before, over a wide band and with neither a partial nor an attack, noise of the same
+  local power and channel covariance takes its place, which costs next to nothing (ACE Music). Take the partials out first:
+  their phase moves on from row to row, that of a repeating line stands still. Without that the overtones suffer, and a
+  song that had no audible noise sounds worse than before. Rejected for the same fault: leaving out the middles of the frames in the
+  inverse transform, another window length, more sampler steps, rendering in overlapping windows.
+- **Test every shared part once by itself.** A listening test of a port against its original says nothing about a fault that
+  both have; a part that all variants share stays unsuspected (ACE Music's decoder).
+
 ## Memory and data movement
 
+- **Keep a streamed model's decoded layers in VRAM for a job of several passes**, as many as fit at its start. Alone on
+  the card a step needs no upload and no decoding: -10 % at a megapixel, a small image twice as fast. Next to
+  a chat model the rest goes on streaming (Image, H3). Let them take the free memory only when everything else of the
+  job has its own: a later stage's buffers otherwise push the card into paging, twice as slow or out of memory.
+- **Reuse a decoder's buffers and upload its weights once per run.** An allocation, an upload and a
+  submission per convolution took longer than the convolutions did (Image).
+- **Compute the tiles of a tiled network together.** An encoder that went over an image tile by tile, a submission and
+  a weight upload per convolution, kept the card at a quarter of its power. Sixteen tiles a batch in one submission, on
+  the products above, took a thirtieth of the time (H3).
 Binary:
 - **Deflate large embedded data, inflate on first use.** SPIR-V, instruction
   tables, calibration texts and an embedded source corpus shrink 3-10x with
@@ -668,11 +884,38 @@ GPU:
 
 ## Scheduling and pipelining
 
+- **Look for denoising steps that a distilled schedule does not need.** Of steps 0.02-0.05 of sigma apart one can go,
+  for less change than rounding makes; one added where the schedule jumps to 0 does more than any of them (Image).
+- **Read the next stage's weights while this one computes**, from another thread (Image, H3, ACE Music). What the next stage
+  computes of texts that are known early belongs there too: two text encoders beside the language model cost it nothing, and
+  were a ninth of what followed (ACE Music).
+- **Let the card draw the tokens where nothing is drafted.** A kernel that samples as the host does, with its random numbers,
+  and writes the next token's embedding into the residual runs 32 tokens without the host, byte for byte the same text. It
+  takes the host's reaction off each token (-2 %) and the work off its cores (ACE Music).
+- **Choose the sampler's steps by the flow's own curvature.** The errors of a flow came from its first steps, where small ones grow,
+  and from its last, where the velocity turns fastest. A second-order multistep method with the times of a cosine needs 14
+  evaluations where the midpoint method at equal steps took 32, and is closer to the exact flow by latent and by sound.
+  Order 3 and grids that are dense at one end alone were worse on some songs. Measure against a very fine solution on several
+  inputs: on easy ones everything looks converged (ACE Music).
+- **Overlap pieces by what their edges depend on, and reuse the memory of maps that are done.** A decoder's pieces shared a quarter
+  of their rows where 20 rows suffice for the same bytes. Maps that share their room let the pieces be twice as long in
+  less memory: together -20 % (ACE Music).
+- **Look at what the host does in a row at both ends.** Opening counters, reading a tokenizer, a whole table of embeddings of which a
+  song needs little, freeing a model, noise, loudness and checksums took 7 % of a song's time one after the other. Beside each other or
+  beside the card's work they take next to none (ACE Music).
+- **Read several layer files at once, and import them afterwards.** One file at a time leaves a fast drive or the system's
+  cache half idle, even with several threads a file: four layers together, and the small matrices beside them, took a load
+  from 4.5 s to 2 (Image).
+- **Do not give a model's memory back at the end of the process.** Unpinning 14 GB of imported pages one by one took as long as
+  two denoising steps; the system does it at the exit (Image, H3).
 - **Order a chain of small dispatches with compute-to-compute barriers only.**
   A barrier that also names the host stage drains the card each time: a
   decoded token of ~900 dependent steps took 22 % less time without it, +31 %
   tokens/s. Keep the drain where large steps follow each other: prefill
   pieces lost 5 % when their steps overlapped (Qwen4).
+- **Run the products that read the same input side by side in one step**
+  (queries, keys, values and gates; the feed-forward's gate and up): 16 steps
+  instead of 25 for four layers of ternary products took them -7 % (Loyal).
 - **Recompute a small transform in every workgroup that reads it** when that
   drops a step and the workgroups' own loads can be issued first: a
   hyper-connection's inner transform (256 values) done by each of the mix's
@@ -731,7 +974,10 @@ positions costs about as much as decoding one.
   context fits beside it, else the MTP layer if that fits, else the block drafter again: with keys in RAM its drafts read none, and it is 15 % faster at 78000 tokens (27B).
 - **Draft from context without a model** by copying what followed an earlier
   occurrence of the last tokens, 2.6-2.9x on edit-style output and neutral on
-  prose (GGUF).
+  prose (GGUF). Written scores repeat themselves too: 1.6x with matches of two tokens on (ACE Music).
+- **Blend contexts of all lengths, and know the genre.** Counts of what followed the last one to six tokens in the text, and a
+  tenth as heavy in a few dozen other scores, give a probability for each guess; guesses go on while that of all is worth a
+  further position's time. -17 % a token against copying the longest match, in a simulation on other scores (ACE Music).
 - **Choose draft length by expected value.** Learn acceptance per match length
   online and draft only when it beats the alternative, +2-12 % on agentic turns
   (GGUF).
@@ -755,7 +1001,8 @@ positions costs about as much as decoding one.
   again, all layers in one step. 3 % of a verify step (Qwen4).
 - **Switch the draft vocabulary by the text.** The frequent ids are nearly all of
   source code but two thirds of multilingual text, so the full vocabulary
-  comes back for a while after a rare id. Half the time a draft, +17 % decode on code (Qwen4).
+  comes back for a while after a rare id. Half the time a draft, +17 % decode on code (Qwen4). For a
+  block of 7 drafts at once, whose head is a quarter of its time: +4 % (Loyal).
 - **Fit the cost of a verify position to the last calls.** With weights
   outside VRAM, positions share next to nothing and fixed costs draft far too
   much: -20 % against plain decode, with the fit -3 % at worst. Anchor the fit with
@@ -767,6 +1014,15 @@ positions costs about as much as decoding one.
   concern, find the largest logit by block maxima, let a draft's choice read only the part of the
   vocabulary that was computed, and read the next call's n-gram rows from disk while the card runs the
   drafts. Together +11 % decode on code with drafts, +4 % without, the same output (Qwen4).
+- **Let the card summarize the logits that a draft's choice reads.** For 7 rows of drafts the host
+  looked for the best 16 tokens and summed e^(v - largest) over all near ones, which took 1 to 3 ms a
+  step, the most on flat distributions. A kernel beside the copy to host memory gives the largest value
+  and that sum of each block of 512, so the host reads only the blocks with the best tokens, and the
+  sum is exact. With the rollback beside the drafter's own steps in one submission, in place of a round trip of its own:
+  +8 % decode on code, +12 % on prose, +11 to 14 % sampled (Loyal).
+- **Try a model's drafter on its derivatives.** The 27B's block drafter, trained on that model's hidden
+  states, keeps 87 to 96 % of its accepted drafts on a ternary model made from it, at 3x the decode rate without
+  drafts on code (Loyal).
 - **Calibrate acceptance at the mode's own temperature.** Head confidence is badly
   overconfident at high temperature (Flash).
 - **Defer rollback with low-rank factors** so verify starts from one state, +29 %
@@ -887,6 +1143,10 @@ Scheduling:
   the others and about three times that behind them, but merging those of a
   step saves nothing (Qwen4).
 
+- **F16 partial sums for a MoE's float products.** 0.2 to 0.5 % of a prefill piece for other output bits (Qwen4, Flash).
+- **An expert's rest of rows as one tile instead of two.** The larger tile with its padding took as long as the two it replaced,
+  at every piece size (Qwen4).
+
 Speculation:
 - **Tree drafting and sibling verification.** At most 1-3 %, about the cost of the
   extra position.
@@ -915,6 +1175,14 @@ Accuracy shortcuts:
   stay int8 as in a MoE whose experts alone are int4 (Flash).
 - **Block cache across diffusion steps.** Visible changes on some prompts (Image).
 - **Block-sparse attention for many references.** About 1.4x at best (Image).
+- **Fewer denoising steps by extrapolating the velocity.** Two steps with a two-step method in place of the last three left
+  whole images closer to the original than float rounding does by LPIPS, -12 % time, but letters of about ten pixels frayed and
+  some became others. An image metric does not see that: judge schedules on small print (Image).
+- **Int8 values in an attention that keeps its sums in registers.** The products took half the time, the conversion of
+  their integer sums to floats more than that: 12 % slower than f16 values (Image).
+- **Prefetching a product's weights across the barrier.** 5 % slower at the power limit: the loads were not what it waited
+  for (Image).
+- **A decoder's convolutions in fewer submissions**, once its buffers and weights are reused: 0 to 1 % (Image).
 - **Resampled step schedules.** They redraw the image and look harsh (Image).
 - **Int8 attention for a model with massive activations.** It doubled one
   step's velocity error, for 5 % of a job whose attention hides behind the

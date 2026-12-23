@@ -10,6 +10,7 @@
 //! logits are not the same bit by bit afterwards where tokens were fed in other calls
 //! than before.
 
+use std::ops::Range;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -21,6 +22,22 @@ use offload::card::Card;
 use crate::config::{Arch, Config};
 use crate::engine::{Engine, Stats};
 use crate::qwen35;
+
+/// How [`Core::write`] draws a token, as `sampler::sample` does.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Pick {
+	/// the tokens that may come, and two more, which come after them where logits are equal
+	pub tokens: Range<usize>,
+	pub stops: [u32; 2],
+	pub temperature: f32,
+	/// 1 to 128
+	pub top_k: usize,
+	pub top_p: f32,
+	/// divides the logit of a token, or multiplies a negative one, as often as it is among the last
+	/// `window` ones
+	pub penalty: f32,
+	pub window: usize,
+}
 
 /// An engine that a [`Session`] runs.
 pub trait Core: Send {
@@ -65,6 +82,26 @@ pub trait Core: Send {
 	fn set_coupling(&mut self, c: Option<sampler::Coupling>);
 	/// The time of a [`Core::verify`] of 1, 2, ... positions, in ms.
 	fn step_costs(&self) -> Vec<f32>;
+	/// Only the logits of these tokens are needed from now on, from and to a multiple of 128; the
+	/// others may be anything.
+	fn only(&mut self, _: Range<usize>) -> Result<(), String> {
+		Ok(())
+	}
+	/// Tokens that [`Core::write`] would write now, 0 if it cannot.
+	fn ahead(&self) -> usize {
+		0
+	}
+	/// Feed `next`, the token after the text `said`, and then the tokens that follow, drawn with a number
+	/// of `draws` each: these tokens. The last one is not fed. None, and nothing is fed, if it cannot.
+	fn write(
+		&mut self,
+		_next: u32,
+		_said: &[u32],
+		_draws: &[f32],
+		_how: &Pick,
+	) -> Result<Vec<u32>, String> {
+		Ok(Vec::new())
+	}
 	/// The state after everything fed so far, and back to it.
 	fn snapshot(&mut self) -> Result<Vec<Vec<Chunk>>, String>;
 	fn restore(&mut self, parts: &[Vec<Chunk>]) -> Result<(), String>;
@@ -265,6 +302,8 @@ pub struct Session {
 	/// back
 	tried: usize,
 	coupling: Option<sampler::Coupling>,
+	/// [`Core::only`]
+	tokens: Option<Range<usize>>,
 	/// the state of an engine that made room as a whole; kept, as `log` does not
 	aside: Option<Vec<Vec<Chunk>>>,
 	/// what was asked of the engines before this one
@@ -292,6 +331,7 @@ impl Session {
 			log: Log::default(),
 			tried: 0,
 			coupling: None,
+			tokens: None,
 			aside: None,
 			before: Stats::default(),
 		})
@@ -347,6 +387,33 @@ impl Session {
 		if let Some(e) = &mut self.eng {
 			e.set_coupling(c);
 		}
+	}
+
+	/// [`Core::only`]
+	pub fn only(&mut self, tokens: Range<usize>) -> Result<(), String> {
+		self.run(|e| e.only(tokens.clone()))?;
+		self.tokens = Some(tokens);
+		Ok(())
+	}
+
+	/// [`Core::ahead`]
+	pub fn ahead(&self) -> usize {
+		self.eng.as_ref().map_or(0, |e| e.ahead())
+	}
+
+	/// [`Core::write`]
+	pub fn write(
+		&mut self,
+		next: u32,
+		said: &[u32],
+		draws: &[f32],
+		how: &Pick,
+	) -> Result<Vec<u32>, String> {
+		let new = self.run(|e| e.write(next, said, draws, how))?;
+		if let Some((_, fed)) = new.split_last() {
+			self.fed(&[&[next], fed].concat(), &[]);
+		}
+		Ok(new)
 	}
 
 	/// Feed `ids`, and the logits after the last one.
@@ -538,6 +605,9 @@ impl Session {
 			));
 		}
 		e.set_coupling(self.coupling);
+		if let Some(t) = &self.tokens {
+			e.only(t.clone())?;
+		}
 		let r = (|| {
 			let mut pos = 0;
 			if let Some((at, parts)) = &base {

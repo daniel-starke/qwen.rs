@@ -18,6 +18,7 @@ for w in 4 8; do
 done
 g vread vread
 g cmmap cmmap
+g cmmap8 cmmap8
 # Qwen4-35B-A3B's work (q4.rs)
 g ex_prep ex_prep
 g ex_prepf ex_prep -DXF
@@ -36,5 +37,16 @@ g recur4a recur -DAHEAD
 for i in 0 1 2; do g att1_$i att1 -DSTEP=$i; done
 g peak_i8 peak -DCMI
 g peak_f16 peak -DCMF
+g peak_f16h peak -DCMF -DHSUM
 g peak_dp peak
+# ternary GEMVs (tern.rs)
+g tern tern
+g tern_cm tern_cm
+g tern_cms tern_cm -DSH
+g tern_cl tern_cl
+g tern_c3 tern_c3
+g tern_c3s tern_c3 -DSM
+g tern_c3b tern_c3 -DSB
+g tern_c3h tern_c3h
+g tern_c3p tern_c3h -DPF
 . ../../../../scripts/spvhash.sh

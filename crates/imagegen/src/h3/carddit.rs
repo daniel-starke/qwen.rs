@@ -24,10 +24,14 @@ use crate::card::{self, Here, Layers, Part, Pool, Shape, Slots, Tap, Work, HP, T
 use cardbuild::qwen4::file::{self, Tensor};
 use cardbuild::st::Checkpoint;
 use offload::card::{Buf, Card, Disp, Pages, Pipe};
+use offload::vram;
 use std::path::Path;
 
 /// The file of a build's tables, in its `dit` directory.
 pub const TABLES: &str = "tables.safetensors";
+
+/// VRAM a job leaves free when it keeps decoded weights there.
+const RESERVE: u64 = 1 << 30;
 
 /// The small matrices (f16) and vectors (f32).
 struct Rest {
@@ -39,11 +43,14 @@ struct Rest {
 struct Pipes {
 	/// the modulated norm to f16, to f32
 	md: [Pipe; 2],
+	/// to int8, and with a gated residual before it
+	md8: [Pipe; 2],
 	/// RMSNorm to f16, to f32
 	rms: [Pipe; 2],
-	/// queries, keys and values with the rotary, without it (the refiner)
-	qkv: [Pipe; 2],
-	att: Pipe,
+	/// queries, keys and values with the rotary, without it (the refiner), int8 ones with it
+	qkv: [Pipe; 3],
+	/// over f16 rows, over int8 ones
+	att: [card::Att; 2],
 	/// with a bias: as it is, SiLU
 	lin: [Pipe; 2],
 }
@@ -51,7 +58,7 @@ struct Pipes {
 /// A job's buffers.
 struct Image {
 	/// (holds the buffers)
-	_pool: Pool,
+	pool: Pool,
 	slots: Slots,
 	rest: Buf,
 	tab: Buf,
@@ -105,6 +112,7 @@ pub fn shape(cfg: &DitCfg, layers: usize) -> Result<Shape, String> {
 		norms: 2 * cfg.hidden + 256,
 		// (the hidden state reaches 3e5)
 		glu: 1.0 / 256.0,
+		act8: true,
 	})
 }
 
@@ -175,7 +183,7 @@ impl CardDit {
 	) -> Result<CardDit, String> {
 		let ck = Checkpoint::open_dir(&dir.join("transformer_diffusers"))?;
 		let s = shape(cfg, cfg.layers)?;
-		let layers = match dit {
+		let mut layers = match dit {
 			Some(d) => Layers::open(card, s, d)?,
 			None => float_layers(
 				card,
@@ -193,28 +201,48 @@ impl CardDit {
 			&mut |_| {},
 		)?;
 		let d = cfg.hidden as u32;
-		let qkv = |half: u32| {
-			card.pipe(
-				card::spv!("te_qkv"),
-				&[cfg.heads as u32, cfg.heads as u32, half],
-			)
+		let qkv = |spv: &[u8], half: usize| {
+			let spec = [cfg.heads, cfg.heads, half].map(|v| v as u32);
+			card.pipe(spv, &spec)
 		};
+		let half = 3 * cfg.rope_freq;
+		let md8 = card::pre_spec(s.d, 1.0, 1.0 / s.glu);
 		let p = Pipes {
 			md: [
 				card.pipe(card::spv!("h3_mod"), &[d])?,
 				card.pipe(card::spv!("h3_mod_f"), &[d])?,
 			],
+			md8: [
+				card.pipe(card::spv!("pre_rms"), &md8[..5])?,
+				card.pipe(card::spv!("pre_grms"), &md8)?,
+			],
 			rms: [
 				card.pipe(card::spv!("rms"), &[d])?,
 				card.pipe(card::spv!("rms_f"), &[d])?,
 			],
-			qkv: [qkv(3 * cfg.rope_freq as u32)?, qkv(0)?],
-			att: card.pipe(card::spv!("dit_att"), &[1, 1, s.inner() as u32])?,
+			qkv: [
+				qkv(card::spv!("te_qkv"), half)?,
+				qkv(card::spv!("te_qkv"), 0)?,
+				qkv(card::spv!("te_qkv_i"), half)?,
+			],
+			att: [
+				card::Att::new(card, 1, s.inner(), false)?,
+				card::Att::new(card, 1, s.inner(), true)?,
+			],
 			lin: [
 				card.pipe(card::spv!("lin"), &[0, 1])?,
 				card.pipe(card::spv!("lin"), &[1, 1])?,
 			],
 		};
+		layers.call(&p.md[0], "norm");
+		layers.call(&p.md8[0], "norm to int8");
+		layers.call(&p.md8[1], "gate, norm to int8");
+		for q in &p.qkv {
+			layers.call(q, "qkv to heads");
+		}
+		for a in p.att.iter().flat_map(|a| a.pipes()) {
+			layers.call(a, "attention");
+		}
 		let ts = with_ref(ts);
 		let t = match dit.map(|d| d.join(TABLES)).filter(|p| p.exists()) {
 			Some(p) => read_tables(&p, cfg, &ts)?,
@@ -323,14 +351,22 @@ impl CardDit {
 			n,
 			tags: lay.tags.clone(),
 			refs: lay.refs,
-			_pool: p,
+			pool: p,
 		});
 		Ok(())
 	}
 
-	/// The text rows from the text encoder's `[text][text_dim]`: `context_embedder`,
-	/// the refiner, its norm.
+	/// The text rows from the text encoder's `[text][text_dim]`. Then the blocks' decoded weights
+	/// may take what VRAM is left.
 	pub fn text(&mut self, te: &[f32]) -> Result<(), String> {
+		self.refine(te)?;
+		let im = self.im.as_mut().ok_or("no job")?;
+		let left = vram::reserve(RESERVE);
+		self.layers.stay(&mut im.pool, &mut im.slots, left)
+	}
+
+	/// `context_embedder`, the refiner, its norm.
+	fn refine(&mut self, te: &[f32]) -> Result<(), String> {
 		let im = self.im.as_ref().ok_or("no job")?;
 		let (c, s) = (&self.cfg, self.refiner.shape);
 		let n = im.text;
@@ -380,7 +416,7 @@ impl CardDit {
 				None,
 				&|ds, _, r, x, to| ds.push(card::rows(&pp.rms[0], &[x, ln[0], to], &[eps], r)),
 			);
-			ds.push(attention(&pp.att, s.heads, &w, (k, v), n));
+			ds.push(attention(&pp.att[0], s.heads, &w, (k, v), n));
 			let all = [(0, n, one.addr)];
 			ls.out(&mut ds, h, n, &w, &all, None);
 			ls.mlp(&mut ds, h, n, &w, &all, None, &|ds, _, r, x, to| {
@@ -419,8 +455,14 @@ impl CardDit {
 		}
 		card::write(&self.card, im.lat, 0, img)?;
 		let w = (self.at("proj_in.weight"), self.at("proj_in.bias"));
-		let to = im.w.x.addr + (im.text * d * 4) as u64;
-		let ds = [lin_b2(&self.p.lin[0], w, [d, pd], im.lat.addr, to, m)];
+		let ds: Vec<Disp> = (0..m)
+			.step_by(card::ROWS)
+			.map(|r| {
+				let x = im.lat.addr + (r * pd * 4) as u64;
+				let to = im.w.x.addr + ((im.text + r) * d * 4) as u64;
+				lin_b2(&self.p.lin[0], w, [d, pd], x, to, card::ROWS.min(m - r))
+			})
+			.collect();
 		self.card
 			.run_copy(&[(im.txt, im.w.x, vec![(0, 0, (im.text * d * 4) as u64)])])?;
 		self.card.record(&ds, 1, true)?.run().map(|_| ())
@@ -469,7 +511,6 @@ impl CardDit {
 		let tab =
 			|l: usize, ent: usize, j: usize| im.tab.addr + (((l * e + ent) * 6 + j) * d * 4) as u64;
 		let w = &im.w;
-		let md = &pp.md[0];
 		let steps = steps_of(|ls, h| {
 			let mut ds = Vec::new();
 			let at = ls.norms(h);
@@ -477,12 +518,34 @@ impl CardDit {
 			let l = h.l;
 			let at_l = |ent, j| tab(l, ent, j);
 			let mods = Mods {
-				md,
+				p: pp,
 				runs: &runs,
 				tab: &at_l,
 				d,
 				eps,
 			};
+			let gates = |j| -> Vec<(usize, usize, u64)> {
+				runs.iter()
+					.map(|&(a, b, ent)| (a, b, tab(l, ent, j)))
+					.collect()
+			};
+			if ls.int8(h) {
+				for c in (0..n).step_by(w.chunk) {
+					let r = w.chunk.min(n - c);
+					let x = w.x.addr + (c * d * 4) as u64;
+					let hn = w.int8(w.hn, d);
+					mods.push8(&mut ds, ln[0], (c, r), [x, 0, hn.0, hn.1]);
+					ls.mul8(&mut ds, h, 0, hn, w.y.addr, r);
+					let kv = (im.k, im.v);
+					let rows = [r, w.rows, w.rows, c, c];
+					ds.push(heads(&pp.qkv[2], w, kv, im.cs.addr, ls, h, rows, qe));
+				}
+				ds.push(attention(&pp.att[1], s.heads, w, (im.k, im.v), n));
+				ls.rest8(&mut ds, h, n, w, &gates(5), &|ds, c, r, a| {
+					mods.push8(ds, ln[1], (c, r), a)
+				});
+				return ds;
+			}
 			qkv_steps(
 				&mut ds,
 				ls,
@@ -496,19 +559,14 @@ impl CardDit {
 				tap,
 				&|ds, c0, r, x, to| mods.push(ds, 0, ln[0], (c0, r), x, to),
 			);
-			ds.push(attention(&pp.att, s.heads, w, (im.k, im.v), n));
-			let gates = |j| -> Vec<(usize, usize, u64)> {
-				runs.iter()
-					.map(|&(a, b, ent)| (a, b, tab(l, ent, j)))
-					.collect()
-			};
+			ds.push(attention(&pp.att[0], s.heads, w, (im.k, im.v), n));
 			ls.out(&mut ds, h, n, w, &gates(2), tap);
 			ls.mlp(&mut ds, h, n, w, &gates(5), tap, &|ds, c0, r, x, to| {
 				mods.push(ds, 3, ln[1], (c0, r), x, to)
 			});
 			ds
 		});
-		let slots = im.slots;
+		let slots = im.slots.clone();
 		self.layers
 			.run(&slots, blocks, &|_| Vec::new(), &steps, &|_| Vec::new())
 	}
@@ -637,7 +695,7 @@ fn read_tables(p: &Path, c: &DitCfg, ts: &[f32]) -> Result<Vec<f32>, String> {
 
 /// The modulated norm of rows by the entries of their runs.
 struct Mods<'a, 'r> {
-	md: &'a Pipe,
+	p: &'a Pipes,
 	runs: &'r [(usize, usize, usize)],
 	/// the address of part `j` of an entry
 	tab: &'r dyn Fn(usize, usize) -> u64,
@@ -668,7 +726,41 @@ impl<'a> Mods<'a, '_> {
 					(self.tab)(ent, j),
 					to + o * (d * 2) as u64,
 				];
-				ds.push(card::rows(self.md, &push, &[self.eps], b - a));
+				ds.push(card::rows(&self.p.md[0], &push, &[self.eps], b - a));
+			}
+		}
+	}
+
+	/// Rows `c0 .. c0 + r` of the residual at `x` normed by `ln` and modulated to int8 at `o`, their
+	/// scales at `ts`: before the attention, or with its result `y` before the MLP, added times
+	/// its gates first.
+	fn push8(
+		&self,
+		ds: &mut Vec<Disp<'a>>,
+		ln: u64,
+		(c0, r): (usize, usize),
+		[x, y, o, ts]: [u64; 4],
+	) {
+		let d = self.d;
+		let mlp = y > 0;
+		let (pipe, j) = (&self.p.md8[mlp as usize], if mlp { 3 } else { 0 });
+		for &(a, b, ent) in self.runs {
+			let (a, b) = (a.max(c0), b.min(c0 + r));
+			if a < b {
+				let at = (a - c0) as u64;
+				let row = at * d as u64;
+				let gate = if mlp { (self.tab)(ent, 2) } else { 0 };
+				let tab = (self.tab)(ent, j);
+				let a8 = [
+					x + row * 4,
+					tab,
+					o + row,
+					ts + at * 4,
+					y + row * 2,
+					gate,
+					ln,
+				];
+				ds.push(card::rows(pipe, &a8, &[self.eps], b - a));
 			}
 		}
 	}
@@ -697,35 +789,52 @@ fn qkv_steps<'a>(
 	norm: &dyn Fn(&mut Vec<Disp<'a>>, usize, usize, u64, u64),
 ) {
 	let s = ls.shape;
-	let at = ls.norms(h);
 	for c in (0..n).step_by(w.chunk) {
 		let r = w.chunk.min(n - c);
 		let x = w.x.addr + (c * s.d * 4) as u64;
 		norm(ds, c, r, x, w.hn.addr);
 		ls.mul(ds, h, 0, w.hn.addr, w.y.addr, r, tap.map(|t| (t, None)));
-		let a = [
-			w.y.addr,
-			at + (2 * s.d * 4) as u64,
-			cs,
-			w.q.addr + (c * HP * 2) as u64,
-			k.addr,
-			v.addr,
-		];
-		let rows = w.rows as u32;
-		ds.push(Disp {
-			pipe: qkv,
-			bufs: vec![],
-			push: card::push(&a, &[r as u32, rows, rows, c as u32, c as u32, qe]),
-			grid: [s.heads as u32, card::up(r, TILE) as u32, 1],
-			args: None,
-		});
+		let rows = [r, w.rows, w.rows, c, c];
+		ds.push(heads(qkv, w, (k, v), cs, ls, h, rows, qe));
 	}
 }
 
-fn attention<'a>(pipe: &'a Pipe, heads: usize, w: &Work, (k, v): (Buf, Buf), n: usize) -> Disp<'a> {
+/// The product `w.y` of a chunk to its rows of queries, keys and values: `rows` the chunk's, the
+/// strides of queries and of keys, its first row there, its first position.
+#[allow(clippy::too_many_arguments)]
+fn heads<'a>(
+	pipe: &'a Pipe,
+	w: &Work,
+	(k, v): (Buf, Buf),
+	cs: u64,
+	ls: &Layers,
+	h: Here,
+	rows: [usize; 5],
+	qe: u32,
+) -> Disp<'a> {
+	let s = &ls.shape;
+	let nw = ls.norms(h) + (2 * s.d * 4) as u64;
+	let a = [w.y.addr, nw, cs, w.q.addr, k.addr, v.addr];
+	let n: Vec<u32> = rows.iter().map(|&v| v as u32).chain([qe]).collect();
+	Disp {
+		pipe,
+		bufs: vec![],
+		push: card::push(&a, &n),
+		grid: [s.heads as u32, card::up(rows[0], TILE) as u32, 1],
+		args: None,
+	}
+}
+
+fn attention<'a>(
+	att: &'a card::Att,
+	heads: usize,
+	w: &Work,
+	(k, v): (Buf, Buf),
+	n: usize,
+) -> Disp<'a> {
 	let kv = |m| (k.addr, v.addr, w.rows, m);
 	card::attention(
-		pipe,
+		att,
 		heads,
 		(w.q.addr, w.rows),
 		[0, n],
@@ -812,10 +921,11 @@ impl Drop for CardDit {
 		let p = &self.p;
 		for p in
 			p.md.iter()
+				.chain(&p.md8)
 				.chain(&p.rms)
 				.chain(&p.qkv)
 				.chain(&p.lin)
-				.chain([&p.att])
+				.chain(p.att.iter().flat_map(|a| a.pipes()))
 		{
 			self.card.drop_pipe(*p);
 		}

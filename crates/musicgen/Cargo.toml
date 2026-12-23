@@ -1,0 +1,30 @@
+[package]
+name = "musicgen"
+description = "Music generation on the discrete GPU: ACE Music v1 Flash, from a description and lyrics to 48 kHz stereo."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish.workspace = true
+
+[dependencies]
+quant = { path = "../quant" }
+cardbuild = { path = "../cardbuild" }
+tokenizer = { path = "../tokenizer" }
+sampler = { path = "../sampler" }
+offload = { path = "../offload" }
+chat = { path = "../chat", optional = true }
+
+[features]
+# the models themselves; without it only texts, noise and sound files
+vulkan = ["offload/vulkan", "cardbuild/vulkan", "dep:chat", "chat/vulkan"]
+
+[[example]]
+name = "acecheck"
+required-features = ["vulkan"]
+
+[lints]
+workspace = true

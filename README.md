@@ -1,10 +1,11 @@
 # qwen.rs
 
 A from-scratch Rust inference server for **Qwen4-35B-A3B**, **Qwen3.8-27B**,
-**Qwen3.8-Flash-Next**, **Qwen-Image-2.1-Turbo** and **MiniMax-H3-Image**. It serves an **Anthropic Messages API** and an
+**Loyal-6GB**, **Qwen3.8-Flash-Next**, **Qwen-Image-2.1-Turbo**, **MiniMax-H3-Image** and
+[**ACE Music**](https://acemusic.ai) v1 Flash. It serves an **Anthropic Messages API** and an
 **OpenAI Chat Completions / llama-server**-compatible HTTP endpoint, so coding
 agents such as Zed, Claude Code and OpenCode can use a local model, and it generates
-images through **MCP** and the **OpenAI Images API**.
+images through **MCP** and the **OpenAI Images API**, and songs through **MCP**.
 
 It uses no llama.cpp, Candle or Burn. The quantization of the models from
 their BF16 checkpoints, the GPU kernels, the model graphs, the vision tower,
@@ -24,7 +25,7 @@ on it:
 The goal is the most tokens per second, then the most tokens per watt.
 [Qwen4-35B-A3B](docs/qwen4.md) is the model designed for this GPU and the
 recommended one: it runs entirely on the RTX 5070 Ti, with a context of up to
-1048576 tokens, images included, at ~7000 tokens/s of prefill and ~240
+1048576 tokens, images included, at ~8000 tokens/s of prefill and ~255
 tokens/s when it writes code. Its files are built from the BF16 checkpoint on
 the GPU in about 20 minutes (`qcli BF16_DIR --card-build OUT`): the routed
 experts in a trellis code of 4 bits a weight, the other matrices int8.
@@ -36,18 +37,23 @@ Everything was tested only on Windows 11. The engines for the Intel NPU
 
 - **Chat models.** Qwen4-35B-A3B (35B mixture of experts, 3B active per
   token, up to 1048576 tokens of context), Qwen3.8-27B (dense, hybrid
-  attention and linear-attention layers) and Qwen3.8-Flash-Next (125B mixture
-  of experts, 6B active per token), the latter two with a 262144-token context.
+  attention and linear-attention layers), Loyal-6GB (a ternary model made from
+  Qwen3.8-27B, 6 GiB) and Qwen3.8-Flash-Next (125B mixture of experts, 6B active
+  per token), the latter three with a 262144-token context.
 - **APIs.** Anthropic `POST /v1/messages` (streaming, `count_tokens`), OpenAI
   `POST /v1/chat/completions`, llama-server's `GET /props`, and `GET /health`.
 - **Tool use** on both APIs, with forced `tool_choice` and argument types
   taken from each tool's JSON schema.
 - **Thinking** per request, with an effort level and a token budget.
-- **Images in the conversation** (PNG, JPEG, BMP, Netpbm) on every chat model.
+- **Images in the conversation** (PNG, JPEG, BMP, Netpbm) on every chat model
+  but Loyal-6GB.
 - **Image generation** with Qwen-Image-2.1-Turbo (edits with up to 10
   reference images) or MiniMax-H3-Image (4 MP by default, edits with up to 16
   reference images), covering text to image and edits, as MCP tools for
   coding agents and as the OpenAI Images API.
+- **Music generation** with ACE Music v1 Flash ([acemusic.ai](https://acemusic.ai)): songs with vocals and
+  instrumentals of up to ten minutes from a description and lyrics, with their
+  score, from the command line and as an MCP tool.
 - **Prefix cache.** A follow-up turn, an edited message or a new conversation
   with the same tools prefills only what is new, also across server restarts
   with `--prompt-cache-dir`.
@@ -63,8 +69,8 @@ See [docs/architecture.md](docs/architecture.md) for how it works.
 
 The model file given as the first argument picks the engine: a `model.card`
 file, as `--card-build` writes it, runs the GPU engine its `arch` line names,
-and an `image.card` the image model of the checkpoint it names.
-Every model is built from its BF16 checkpoint ([Model files](#model-files)).
+an `image.card` the image model of the checkpoint it names, a `music.card` ACE Music, and Loyal-6GB's GGUF
+that model. Every other model is built from its BF16 checkpoint ([Model files](#model-files)).
 Each model has one recommended setup, chosen by tokens per second and then by
 tokens per joule (the whole processor package and the GPU counted); the NPU
 and iGPU were measured too and lose in both.
@@ -73,7 +79,7 @@ and iGPU were measured too and lose in both.
 
 | Setup | Devices | Prefill tok/s | Decode tok/s | What you need |
 |---|---|---|---|---|
-| **GPU** (recommended) | RTX 5070 Ti (the cores only feed it) | ~7400 at 19k tokens (24 tok/J), ~6900 at 272k | ~155 (~140 at 272k, 0.8 tok/J); with drafts ~240 on code (~200 at 272k, 1.1 tok/J) | the BF16 checkpoint (114 GB), a `--card-build` (~20 min on the GPU, 62 GB of output of which 41 GB is the n-gram table), ~20 GB of RAM while running, plus up to 22 GiB for keys and values at the full context |
+| **GPU** (recommended) | RTX 5070 Ti (the cores only feed it) | ~8100 at 19k tokens (27 tok/J), ~7350 at 375k | ~158 (~140 at 284k, 0.8 tok/J); with drafts ~255 on code (~205 at 284k, 1.1 tok/J) | the BF16 checkpoint (114 GB), a `--card-build` (~20 min on the GPU, 62 GB of output of which 41 GB is the n-gram table), ~20 GB of RAM while running, plus up to 22 GiB for keys and values at the full context |
 
 - NPU + iGPU would be more than 10 times slower in both phases, so the model
   runs on the GPU only ([docs/qwen4.md](docs/qwen4.md) "Placement").
@@ -85,24 +91,35 @@ and iGPU were measured too and lose in both.
 
 | Setup | Devices | Prefill tok/s | Decode tok/s | What you need |
 |---|---|---|---|---|
-| **GPU** (recommended) | RTX 5070 Ti | ~2600 (~2100 at 16k tokens), 7 tok/J | ~135 code / ~117 prose with DFlash2, 0.46 / 0.40 tok/J | the BF16 checkpoint (52 GB), a `--card-build` (36 min) with the DFlash2 drafter (3.8 GB). Up to 262144 tokens of context, ~1150 tok/s prefill at 64k and ~400 at 262k; the keys and values VRAM cannot hold take 1 GB of RAM per 32k tokens ([docs/qwen38-27b.md](docs/qwen38-27b.md)) |
+| **GPU** (recommended) | RTX 5070 Ti | ~2600 (~2100 at 16k tokens), 7 tok/J | ~196 code / ~128 prose with DFlash2, 0.70 / 0.44 tok/J | the BF16 checkpoint (52 GB), a `--card-build` (36 min) with the DFlash2 drafter (3.8 GB). Up to 262144 tokens of context, ~1150 tok/s prefill at 64k and ~400 at 262k; the keys and values VRAM cannot hold take 1 GB of RAM per 32k tokens ([docs/qwen38-27b.md](docs/qwen38-27b.md)) |
 
 - Build it with `--card-drafter`: the DFlash2 drafter is faster and more
-  efficient than the MTP layer (118 tok/s and 0.41 tok/J on code), which the
+  efficient than the MTP layer (177 tok/s and 0.65 tok/J on code), which the
   engine takes when the context leaves no room for DFlash2.
+
+**Loyal-6GB:**
+
+| Setup | Devices | Prefill tok/s | Decode tok/s | What you need |
+|---|---|---|---|---|
+| **GPU** | RTX 5070 Ti | ~3300 (~2600 at 16k tokens), 8 tok/J | ~290 code / ~185 prose with DFlash2, 1.0 / 0.65 tok/J; 91 without drafts | the GGUF (6.2 GB), no build; the DFlash2 drafter of a Qwen3.8-27B build for the drafts (1.1 GB). 6.1 GiB of VRAM, 7 with the drafter, plus 1 per 32k tokens ([docs/loyal.md](docs/loyal.md)) |
+
+- About 1.4 times as fast as Qwen3.8-27B in half the VRAM, but another model: its next-token
+  choice differs from the 27B's at one position in six on code and one in three on
+  multilingual text. Text only.
 
 **Qwen3.8-Flash-Next**:
 
 | Setup | Devices | Prefill tok/s | Decode tok/s | What you need |
 |---|---|---|---|---|
-| **GPU** (recommended) | RTX 5070 Ti | ~2600 at 3.2k (10 tok/J), ~2800 at 131k | ~31-46 in agentic coding, 0.27 tok/J | the BF16 checkpoint (336 GB), a `--card-build` (71 min, 170 GB of output with the n-gram table), ~65 GB of RAM for the experts and embeddings ([docs/flash-next.md](docs/flash-next.md)) |
+| **GPU** (recommended) | RTX 5070 Ti | ~3200 at 19k tokens (11 tok/J), ~3000 at 131k | ~31-46 in agentic coding, 0.27 tok/J | the BF16 checkpoint (336 GB), a `--card-build` (71 min, 170 GB of output with the n-gram table), ~65 GB of RAM for the experts and embeddings ([docs/flash-next.md](docs/flash-next.md)) |
 
 - The NPU engine was 10x slower in prefill and 15 % slower in decode, with
   40 % and 60 % of the tokens per joule.
-- **Images in the conversation** work on every chat model.
+- **Images in the conversation** work on every chat model but Loyal-6GB.
 
-The image models run on the GPU too: Qwen-Image-2.1 5x and MiniMax-H3-Image
-7.5x as fast as on the NPU, at a half and a third of the energy ([Image generation](#image-generation-qwen-image-21)).
+The image models run on the GPU too: Qwen-Image-2.1 21x and MiniMax-H3-Image
+26x as fast as on the NPU, at an eighth and a tenth of the energy ([Image generation](#image-generation-qwen-image-21)).
+ACE Music writes a minute of music in 7.7 s there ([Music generation](#music-generation-ace-music-v1-flash)).
 
 ## Quick start
 
@@ -197,6 +214,16 @@ Flash-Next's build takes 71 minutes and writes 170 GB, of which the n-gram table
 frozen texts in `crates/cardbuild/calib`, built into the binary, resume after
 an interruption and write the same bytes on every run.
 
+### Loyal-6GB
+
+| File | Bytes | SHA-256 |
+|---|---|---|
+| [`loyal-6gb.gguf`](https://huggingface.co/LoyalAI/loyal-6gb) | 6163839520 | `fd6c4ab8bad7bd626b70c14fe139818b2501c54ced96130672afc01aed8ec079` |
+
+It runs as it is, without a build. For drafts, put the `dflash.safetensors` of a
+[Qwen3.8-27B build](#qwen38-27b-and-qwen38-flash-next) beside it or name it with
+`--dflash`. No other GGUF is read.
+
 ### Qwen-Image
 
 | File | Download |
@@ -219,6 +246,18 @@ files); the native layout (`transformer/`, `vae/`,
 `pdd_fused_heads.safetensors`) can be left out. `--card-build` on it writes the
 discrete GPU's set (`image.card`, ~2 h), which reads the tokenizer, the
 embeddings, the refiner, the small parts and the VAE from the checkpoint.
+
+### ACE Music v1 Flash
+
+| File | Download |
+|---|---|
+| `ACE-Music/ACE-Music-V1-Flash` (the directories `lm/`, `dit/` and `decoder/`, 10 GB) | [ACE-Music/ACE-Music-V1-Flash](https://huggingface.co/ACE-Music/ACE-Music-V1-Flash), revision `24af681c6be5` |
+
+The quantized copies in it (`lm-int*`, `lm-fp8`, `lm-mxfp8`, `lm-mlx-*`) and `drafter/` can be
+left out. `--card-build` on it writes `music.card` and the language model in a trellis code of
+4 bits a weight (85 s, 2.2 GB); the transformer and the decoder are read from the
+checkpoint. The weights are under the *ACE Music v1 Flash Community License Agreement*
+([docs/music.md](docs/music.md) "License").
 
 ## Running
 
@@ -263,6 +302,20 @@ qcli path/to/27-card/model.card --serve 8080 --host 127.0.0.1 --ctx 262144 \
   ([docs/qwen38-27b.md](docs/qwen38-27b.md) "Drafts").
   `profiles/qwen3.8-27b-card.profile` holds this machine's settings.
 
+### Loyal-6GB
+
+```bash
+qcli path/to/loyal-6gb.gguf --dflash path/to/27-card/dflash.safetensors \
+    --serve 8080 --host 127.0.0.1 --ctx 262144 --prompt-cache-dir path/to/prompt-cache
+```
+
+- The weights fit in VRAM with the keys and values of the whole context, or of
+  about 230000 tokens beside the drafter; the rest goes to RAM.
+- `--dflash` can be left out if `dflash.safetensors` is beside the GGUF; with
+  neither, drafts come from the context only.
+- `profiles/loyal-6gb.profile` holds the model card's sampling (presence penalty
+  1.5 with thinking too) and this machine's settings; copy it beside the GGUF.
+
 ### Qwen3.8-Flash-Next
 
 ```bash
@@ -279,8 +332,8 @@ both as on Qwen4-35B-A3B.
 ### Image generation (Qwen-Image-2.1)
 
 `Qwen/Qwen-Image-2.1-Turbo` does text to image and edits with up to 10 reference
-images, 9 denoising steps by default. The `image.card` set runs all of it on the
-discrete GPU: 15 s for a 1 MP image, 22 s for an edit with one reference, with 14 GB
+images, 8 denoising steps. The `image.card` set runs all of it on the
+discrete GPU: 3.8 s for a 1 MP image, 5.5 s for an edit with one reference, with 14 GB
 of RAM and no VRAM held between jobs.
 
 ```bash
@@ -314,7 +367,7 @@ See [docs/image.md](docs/image.md) for details.
 reference images (`<Picture N>` in the prompt), 6 fixed steps, 4 MP by
 default and up to 16 MP. The same commands, MCP tools and routes as
 Qwen-Image apply; the path picks the model, one image model per server. The
-`image.card` set runs all of it on the discrete GPU: a 4 MP image in 29 s.
+`image.card` set runs all of it on the discrete GPU: a 4 MP image in 8 s.
 
 ```bash
 # the discrete GPU's set (~2 h; needs the BF16 checkpoint only)
@@ -325,6 +378,42 @@ qcli path/to/qwen4/model.card --serve 8080 --image-model path/to/h3-card/image.c
 ```
 
 See [docs/h3image.md](docs/h3image.md) for details.
+
+### Music generation (ACE Music v1 Flash)
+
+ACE Music v1 Flash ([acemusic.ai](https://acemusic.ai)) makes songs with vocals and instrumentals as 48 kHz
+stereo files from a description and lyrics, all on the discrete GPU: a minute of music takes
+7.7 s, a song of 3:50 minutes 24 s.
+
+```bash
+# the discrete GPU's build (85 s)
+qcli path/to/ACE-Music-V1-Flash --card-build path/to/music-card
+
+# a song with its score (song.abc) and what a retake needs (song.song) beside it
+qcli path/to/music-card/music.card --txt2music "warm acoustic folk, fingerpicked guitar, soft female vocal" --lyrics words.txt -o song.flac
+
+# the score first, to edit it, then the song that follows it
+qcli path/to/music-card/music.card --txt2music "warm acoustic folk" --lyrics words.txt -o song.abc
+qcli path/to/music-card/music.card --txt2music "warm acoustic folk" --lyrics words.txt --score song.abc -o song.flac
+
+# what is played as a MIDI file too (song.mid); plan, score and the transformer's texts on the standard output
+qcli path/to/music-card/music.card --txt2music "warm acoustic folk" --lyrics words.txt --midi --print-text -o song.flac
+
+# a score, edited or not, as a MIDI file, without the model
+qcli path/to/music-card/music.card --score song.abc -o song.mid
+
+# a voice that still has synthetic noise: filter more than by default
+qcli path/to/music-card/music.card --txt2music "warm acoustic folk" --lyrics words.txt --noise-filter strong -o song.flac
+
+# keep the first 42 seconds and go on from there in another way
+qcli path/to/music-card/music.card --retake song.song --from 42 -o other.flac
+
+# served next to a chat model: the MCP tool generate_music
+qcli path/to/qwen4/model.card --serve 8080 --music-model path/to/music-card/music.card --image-out-dir path/to/files
+```
+
+One job runs at a time, as for images, and the model leaves the VRAM after each. See
+[docs/music.md](docs/music.md) for details.
 
 ## Clients
 
@@ -363,14 +452,15 @@ and effort, thinking blocks, tools, images, `count_tokens`). In
 - The same entry serves every model. The server does not check the request's
   `model` and echoes it back.
 - Without `mode`, Zed shows no thinking toggle.
-- The API key (Settings > AI > LLM Providers > qwen.rs) can be any text.
+- The API key (Settings > AI > LLM Providers > qwen.rs) can be any text, or is
+  one of the server's with `--api-key`.
 - Zed sends `temperature: 1.0` on every request. The server drops it by
   default (`--client-ignore`), so the profile's temperature applies.
 
 The **llama.cpp** provider works too (API URL `http://localhost:8080`, and Zed
 reads the context window from `/props`), without the thinking toggle.
 
-**Image generation as Zed tools.** Start the server with `--image-model` and
+**Image and music generation as Zed tools.** Start the server with `--image-model` or `--music-model` and
 with `--image-out-dir DIR` pointing at a directory that holds your projects
 (Zed declares no MCP roots, so without it no `output_path` is writable), and
 add:
@@ -381,7 +471,8 @@ add:
 ```
 
 Zed's default timeout of 60 s cancels 1-megapixel jobs. 600 s is its
-maximum.
+maximum. A server with `--api-key` also needs
+`"headers": { "Authorization": "Bearer KEY" }` beside the `url`.
 
 ### Claude Code
 
@@ -397,6 +488,7 @@ claude
 - `ANTHROPIC_MODEL` must be an id **Claude Code recognizes**, because it rejects
   unknown ones before any HTTP call. The server ignores the field and echoes
   it back.
+- `ANTHROPIC_API_KEY` can be any text, or is one of the server's with `--api-key`.
 - On Windows Claude Code runs commands through PowerShell, so allow rules
   for them are written `PowerShell(python:*)`; `Bash(...)` rules do not match.
 - Claude Code sizes its context to the Claude model it thinks it is talking
@@ -423,7 +515,8 @@ with the loaded model (`qwen-rs/Qwen4-35B-A3B`, `qwen-rs/Qwen3.8-27B`, ...):
   `xhigh`; the 27B and Flash-Next `low`, `medium`, `xhigh`), chosen in the TUI
   or with `opencode run --variant high` (`--thinking` shows the thinking
   blocks). Without a variant thinking is off;
-- with `--image-model`, the image tools as the MCP server `qwen-image`.
+- with `--image-model` or `--music-model`, their tools as the MCP server
+  `qwen-image` (`ace-music` when only music is served).
 
 Notes:
 
@@ -436,10 +529,13 @@ Notes:
   always running.
 - The login runs `opencode --version` on the client, as the credential is
   not checked.
+- With `--api-key`, set the environment variable `QWEN_RS_API_KEY` to one of the
+  keys where OpenCode runs, permanently: it is read at every start. A login made
+  before the server had keys has to be made again once.
 - The URL is the one OpenCode reaches the server at. From another machine,
-  start the server with `--host` on an address that machine reaches; the
-  server has no authentication, so do that only on a trusted network.
-- Generated images are written on the server's machine: an `output_path`
+  start the server with `--host` on an address that machine reaches, and with
+  `--api-key`. Nothing is encrypted, so do that only on a trusted network.
+- Generated images and songs are written on the server's machine: an `output_path`
   from a client elsewhere names a file there.
 - A prompt longer than the context is refused with a 400 that OpenCode
   recognizes as a context overflow: it compacts the conversation and goes on.
@@ -484,13 +580,14 @@ the project's):
 ```
 
 - `baseURL` ends in `/v1`, because the package appends `/messages`. The API
-  key can be any text, and the model id any name, because the server does
-  not check it. Set `limit.context` to the server's `--ctx` (1048576 in the
+  key can be any text (with `--api-key` one of the server's, which the `mcp`
+  entry then needs too, as `"headers": { "Authorization": "Bearer KEY" }`), and
+  the model id any name, because the server does not check it. Set `limit.context` to the server's `--ctx` (1048576 in the
   Qwen4-35B-A3B example of [Running](#qwen4-35b-a3b)).
 - With the server down OpenCode still starts and its other providers work;
   a request to `qwen-rs` fails and is retried. The `mcp` entry, though, makes
   every session wait for the connection where a firewall drops it (another
-  machine's server), so leave it out there unless image generation is served.
+  machine's server), so leave it out there unless image or music generation is served.
 - `effort` takes Anthropic's names: `low`, `medium`, `high` and `max` (the
   template's `xhigh`); on the 27B and Flash-Next `high` is `xhigh` too.
 - The **OpenAI-compatible** package (`"npm": "@ai-sdk/openai-compatible"`
@@ -505,6 +602,7 @@ the project's):
 | Flag | Default | Effect |
 |---|---|---|
 | `--serve [PORT]`, `--host H` | 8080, 127.0.0.1 | HTTP server |
+| `--api-key KEY` | none | on the server, refuse requests without one of the given keys (repeatable, all with the same scope), sent as `x-api-key` or `Authorization: Bearer`; [docs/server.md](docs/server.md#api-keys) |
 | `--interactive`, `--generate [PROMPT]` | | terminal chat / one answer (`@FILE` reads the prompt from a file) |
 | `--system TEXT` | | system prompt (CLI) |
 | `--think off\|low\|medium\|high\|xhigh`, `--no-preserve-thinking` | CLI `medium` (Qwen4-35B-A3B's `high`, which it also takes as `medium`), server off on `/v1/messages` and on on `/v1/chat/completions` | thinking and its effort. With `--serve`, the default of requests that do not say |
@@ -519,6 +617,7 @@ the project's):
 | `--prompt-cache-disk-mb N` | `--prompt-cache-mb` | disk tier budget |
 | `--prompt-cache-spill` | off | states evicted from RAM go to the disk tier (only those worth their SSD wear) |
 | `--image-model image.card`, `--image-out-dir DIR`, `--image-idle SECS` | off, none, 300 | image generation next to chat on the server |
+| `--music-model music.card` | off | music generation next to chat on the server; writes into the same `--image-out-dir` |
 | `--progress`, `--no-keep-awake` | off, keep awake | progress bars on stderr, and let Windows sleep (by default the process keeps the display and the system on) |
 | `--record-requests DIR` | off | save every POST request to `DIR` on the server (`crates/server/examples/replay.rs` posts them again) |
 | `--ctx N` | 262144 | context window. **Always set it for the server** (Zed reads it from `/props`) |
@@ -540,7 +639,7 @@ by default so the profile's applies (`--serve --client-ignore off` honors it,
 as `docs/server.md` explains).
 
 `profiles/` holds the profiles tuned on this machine
-(`qwen4-35b-a3b.profile`, `qwen3.8-27b-card.profile`,
+(`qwen4-35b-a3b.profile`, `qwen3.8-27b-card.profile`, `loyal-6gb.profile`,
 `qwen3.8-flash-next-card.profile`); measure new ones with `--tune-profile`. A file named like the
 model with `.profile` beside it is picked up by `--serve`, `--generate` and
 `--interactive`. To measure a new one (it runs a coding-agent conversation
@@ -569,22 +668,23 @@ false`. `--serve --think off` makes off the default of both.
   per session.
 - **Decode slows as the context grows**, since every token reads the keys of
   the attention layers.
-- **One request at a time**, and a second one waits. An image job holds the
+- **One request at a time**, and a second one waits. An image or music job holds the
   GPU, so chat waits while it runs.
 - **Parallel tool calls are parsed but rarely produced.** The model nearly
   always emits one call per turn.
 - **No server-side tools.** `web_search` and other tools declared by `type`
   without an `input_schema` are skipped, since nothing here could run them.
-- **Five models only.** The graphs, the chat templates and the vision towers
-  are written for Qwen4-35B-A3B, Qwen3.8-27B, Qwen3.8-Flash-Next,
-  Qwen-Image-2.1-Turbo and MiniMax-H3-Image.
+- **These models only.** The graphs, the chat templates and the vision towers
+  are written for Qwen4-35B-A3B, Qwen3.8-27B, Loyal-6GB, Qwen3.8-Flash-Next,
+  Qwen-Image-2.1-Turbo, MiniMax-H3-Image and ACE Music v1 Flash.
   Other checkpoints will not load usefully.
 - **Vision limitations.** Images are resized with a Pillow-compatible bicubic filter (as
   the Hugging Face processor does) where llama.cpp uses bilinear, so
   pixel-exact agreement with llama.cpp is not expected.
 - **The server does not fetch.** Remote `http(s)` image URLs are refused, so
-  send base64 or a `data:` URL. There is no authentication, no rate limiting
-  and no request size policy, so bind the server to localhost.
+  send base64 or a `data:` URL. There is no encryption, no rate limiting, no
+  request size policy and, without `--api-key`, no authentication, so bind the
+  server to localhost or use keys on a trusted network.
 
 ## Development
 
@@ -604,7 +704,7 @@ Needed only for specific tasks:
 
 | Task | Needs |
 |---|---|
-| Editing a compute shader (`crates/{chat,cardbuild,imagegen}/src/shaders/*.glsl`) | `glslc` (shaderc v2026.3 or newer), then the directory's `build.sh` |
+| Editing a compute shader (`crates/{chat,cardbuild,imagegen,musicgen}/src/shaders/*.glsl`) | `glslc` (shaderc v2026.3 or newer), then the directory's `build.sh` |
 | GPU tests and benchmarks (`--features vulkan`, `matbench`, `spvstats`) | a Vulkan device, and for `spvstats` also `VK_KHR_pipeline_executable_properties` |
 | Regenerating test fixtures (`crates/*/tests/*.py`) | Python 3 with `jinja2` (chat template), `Pillow` and `numpy` (image / vision references) |
 | Image generation reference dumps (`crates/imagegen/scripts/qimage_refdump.py`) | Python 3 with `diffusers` 0.42 and `transformers` 5 (ComfyUI's embedded Python has both) |
@@ -620,9 +720,11 @@ Needed only for specific tasks:
 | [docs/qwen4.md](docs/qwen4.md) | Qwen4-35B-A3B on the GPU: requirements, sizes, placement, the engine and its speed, reference points, quantization, chat format |
 | [docs/flash-next.md](docs/flash-next.md) | Qwen3.8-Flash-Next on the GPU: build, precisions, accuracy, speed |
 | [docs/qwen38-27b.md](docs/qwen38-27b.md) | Qwen3.8-27B on the GPU: formats and their accuracy, build, drafts, speed, memory |
+| [docs/loyal.md](docs/loyal.md) | Loyal-6GB on the GPU: the ternary format, accuracy, drafts, speed, memory |
 | [docs/server.md](docs/server.md) | The HTTP APIs, tool use and the model's call format, the prefix cache, clients |
 | [docs/image.md](docs/image.md) | Image generation, covering the model, the card backend and its build, MCP and the Images API |
 | [docs/h3image.md](docs/h3image.md) | Image generation with MiniMax-H3-Image, covering the model, the card backend and its measurements |
+| [docs/music.md](docs/music.md) | Music generation with ACE Music v1 Flash, covering its use, the model, accuracy, speed and license |
 | [docs/vision.md](docs/vision.md) | Running images through the model, and the invariants of the vision path |
 | [docs/optimizations.md](docs/optimizations.md) | Optimization techniques that proved successful and those measured and rejected, with relative gains, to shorten work on a new model path |
 

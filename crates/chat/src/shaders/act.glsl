@@ -24,6 +24,9 @@
 //       2  f16
 //       3  int8 to `q`, of every 32 elements the even ones first, the scales to `ts`; f32 to
 //          `o` too unless it is null
+//       4  the same with int8 in place of the f32
+// With -DSUMS, OUT 0 only: also the sums of each 256 of the int8 values, [K / 256][XS] by position,
+// to `sw`, which no PRE of these reads.
 // Grid: y = positions.
 layout(local_size_x_id = 0) in;
 layout(constant_id = 1) const uint SGS = 16;
@@ -32,6 +35,9 @@ layout(constant_id = 3) const uint OUT = 0;
 layout(constant_id = 4) const uint K = 2048;
 layout(constant_id = 5) const uint B = 2048;
 layout(constant_id = 6) const uint V = 1;
+#ifdef SUMS
+layout(constant_id = 7) const uint XS = 1152;
+#endif
 // vec4 of a row, subgroups a block takes
 const uint K4 = K / 4u;
 const uint BS = B < 128u ? 1u : B / 128u;
@@ -42,6 +48,9 @@ layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer U2
 layout(push_constant) uniform Pc { V4 a; V4 b; V4 c; U1 o; F1 ts; F1 sw; U2 q; };
 shared vec4 ex[V * SGS * 32u];
 shared float mx[SGS];
+#ifdef SUMS
+shared int sums[V * SGS];
+#endif
 
 vec4 sig(vec4 v) { return 1.0 / (1.0 + exp(-v)); }
 
@@ -76,6 +85,13 @@ void hadamard(inout vec4 a[V]) {
 void main() {
     uint t = gl_WorkGroupID.y, i = LANE;
     vec4 v[V];
+#ifdef NORM
+    // (before the row's sum: behind it they would be waited for once more)
+    vec4 w[V];
+    if (PRE == 9u || PRE == 11u) {
+        [[unroll]] for (uint u = 0u; u < V; u++) { w[u] = c.v[LOOSE ? min(u * SGS * 32u + i, K4 - 1u) : u * SGS * 32u + i]; }
+    }
+#endif
     [[unroll]] for (uint u = 0u; u < V; u++) {
         uint e = u * SGS * 32u + i, at = t * K4 + e;
         if (LOOSE) { v[u] = vec4(0.0); }
@@ -141,12 +157,12 @@ void main() {
         for (uint j = 0u; j < SGS; j++) { s += mx[j]; }
         barrier();
         s = inversesqrt(s / float(K) + EPS);
-        [[unroll]] for (uint u = 0u; u < V; u++) { v[u] *= s * c.v[LOOSE ? min(u * SGS * 32u + i, K4 - 1u) : u * SGS * 32u + i]; }
+        [[unroll]] for (uint u = 0u; u < V; u++) { v[u] *= s * w[u]; }
     }
 #endif
     hadamard(v);
     float f = PRE == 5u ? sw.v[t] : 1.0, m = 1e-20;
-    if (OUT == 0u || OUT == 3u) {
+    if (OUT == 0u || OUT >= 3u) {
         vec4 m4 = vec4(0.0);
         [[unroll]] for (uint u = 0u; u < V; u++) { m4 = max(m4, abs(v[u])); }
         mx[gl_SubgroupID] = subgroupMax(max(max(m4.x, m4.y), max(m4.z, m4.w)));
@@ -164,13 +180,27 @@ void main() {
         } else {
             if (OUT == 3u && any(notEqual(uvec2(o), uvec2(0u)))) { V4(uvec2(o)).v[at] = v[u] * f; }
             i8vec4 b = i8vec4(roundEven(v[u] * (127.0 / m)));
-            if (OUT == 3u) {
+            if (OUT >= 3u) {
                 uint to = (at & ~7u) * 2u + (at & 7u);
                 q.v[to] = pack16(u8vec2(b.xz));
                 q.v[to + 8u] = pack16(u8vec2(b.yw));
-            } else {
+            }
+            if (OUT != 3u) {
                 o.v[at] = pack32(b);
+#ifdef SUMS
+                sums[u * SGS + gl_SubgroupID] = subgroupAdd(int(b.x) + int(b.y) + int(b.z) + int(b.w));
+#endif
             }
         }
     }
+#ifdef SUMS
+    // (a block is two subgroups' part)
+    barrier();
+    if (gl_SubgroupInvocationID == 0u) {
+        [[unroll]] for (uint u = 0u; u < V; u++) {
+            uint at = u * SGS + gl_SubgroupID;
+            if (at % 2u == 0u) { U1(uvec2(sw)).v[(at / 2u) * XS + t] = uint(sums[at] + sums[at + 1u]); }
+        }
+    }
+#endif
 }

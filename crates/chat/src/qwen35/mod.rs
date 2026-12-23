@@ -9,4 +9,9 @@
 
 pub mod engine;
 pub mod layers;
+mod loyal;
 pub mod weights;
+
+/// How the saved states of this engine lie in their files (`shaders/pages.glsl`). To be changed with that: the
+/// server takes no state from disk that was saved under another name.
+pub const STATES: &str = "values in blocks of 64";

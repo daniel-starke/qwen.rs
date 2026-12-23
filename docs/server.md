@@ -5,8 +5,27 @@ HTTP/1.1, one thread per connection. The server crate has no third-party
 dependencies. Routing, JSON and SSE are hand-written
 (`crates/server/src`: `http.rs`, `json.rs`, `wire.rs`).
 
-There is no authentication, rate limiting or request-size policy, so bind
-the server to localhost.
+By default there is no authentication, and there is never encryption, rate
+limiting or a request-size policy, so bind the server to localhost, or start
+it with API keys on a network you trust.
+
+## API keys
+
+`--api-key KEY` (repeatable) makes every request need one of the given keys.
+All keys have the same scope: each opens every route. A key is printable ASCII
+without spaces; an empty one is an error at the start.
+
+- A request carries its key as `x-api-key: KEY` (Anthropic clients) or
+  `Authorization: Bearer KEY` (OpenAI and MCP clients).
+- Without a valid one it gets a 401 of the type `authentication_error`
+  (`error.code` `invalid_api_key`), and the server logs the route and the
+  client's address. It is neither recorded by `--record-requests` nor parsed.
+- `GET /health` and `GET /.well-known/opencode` need no key. The latter tells
+  the model's name, its context and its abilities.
+- `qcli --mcp-stdio [URL] --api-key KEY` sends the key to such a server.
+- Keys go over the network in clear text, as everything else does, and stand
+  in the server's command line, where other programs of the machine can read
+  them.
 
 ## Endpoints
 
@@ -15,12 +34,12 @@ the server to localhost.
 | `POST /v1/messages` | Anthropic Messages API with `model`, `messages`, `system`, `max_tokens`, `temperature`, `top_p`, `top_k`, `stream`, `stop_sequences`, `tools`, `tool_choice`, `thinking`. Streamed as `message_start`, `content_block_start`, `content_block_delta` (`text_delta` / `input_json_delta`), `content_block_stop`, `message_delta`, `message_stop`. |
 | `POST /v1/messages/count_tokens` | `{"input_tokens": N}` for the prompt the request would render, tools included. Image blocks are not encoded for the count, so images undercount. |
 | `POST /v1/chat/completions` (also `/chat/completions`) | OpenAI Chat Completions as llama-server serves it, streamed or whole, with `tools` / `tool_calls` / `tool` messages, `image_url` parts (`data:` URLs), `stream_options.include_usage` (with `cached_tokens`), `stop`. Without `max_tokens` it generates until the context is full. |
-| `GET /v1/models` (also `/models`) | The model id plus llama-server's `meta` (`n_ctx`, `n_ctx_train`, …). The id is the model's name: `Qwen4-35B-A3B` or `Qwen3.8-Flash-Next` (`arch = qwen4`, by the checkpoint's `model_type`), `Qwen3.8-27B` (`arch = qwen35`). `/props` and a response to a request that names no model carry the same id. A server of an image model alone lists that model's id (`qwen-image-2.1-turbo`, `minimax-h3-image`). |
+| `GET /v1/models` (also `/models`) | The model id plus llama-server's `meta` (`n_ctx`, `n_ctx_train`, …). The id is the model's name: `Qwen4-35B-A3B` or `Qwen3.8-Flash-Next` (`arch = qwen4`, by the checkpoint's `model_type`), `Qwen3.8-27B` (`arch = qwen35`). `/props` and a response to a request that names no model carry the same id. A server of an image model alone lists that model's id (`qwen-image-2.1-turbo`, `minimax-h3-image`), one of music alone `ace-music-v1-flash`. |
 | `GET /props` | `default_generation_settings.n_ctx`, `modalities.vision`, `chat_template_caps`. |
 | `GET /health` | `{"status":"ok"}` |
 | `GET /.well-known/opencode` | OpenCode's configuration for the loaded model (`opencode auth login URL`), see "Clients". |
-| `POST /mcp` | MCP (Streamable HTTP) with the image tools `generate_image` / `edit_image`, with `--image-model` or an image model as the first argument. See [image.md](image.md). |
-| `POST /v1/images/generations`, `POST /v1/images/edits` | OpenAI Images API, under the same conditions as `/mcp`. |
+| `POST /mcp` | MCP (Streamable HTTP) with the image tools `generate_image` / `edit_image`, with `--image-model` or an image model as the first argument ([image.md](image.md)), and `generate_music`, with `--music-model` or a `music.card` as the first argument ([music.md](music.md)). |
+| `POST /v1/images/generations`, `POST /v1/images/edits` | OpenAI Images API, under the same conditions as the image tools. |
 
 Both APIs translate into one internal request and share the prompt
 rendering, the tool format and the prefix cache, so a request through one
@@ -193,11 +212,15 @@ also from earlier responses. Two more mechanisms apply to them:
 - llama.cpp uses the API URL `http://localhost:8080`. Zed reads the context window
   from `/props`, so start the server with `--ctx`. There is no thinking
   toggle, so the server's default applies.
-- For image tools, use `"context_servers": {"qwen-image": {"url":
+- For image and music tools, use `"context_servers": {"qwen-image": {"url":
   "http://localhost:8080/mcp"}}` with `"context_server_timeout": 600` (Zed's
-  default of 60 s cancels image jobs, and 600 is its maximum). Zed declares
+  default of 60 s cancels long jobs, and 600 is its maximum). Zed declares
   no MCP roots, so start the server with `--image-out-dir DIR` (a directory
   that holds the projects). Otherwise every `output_path` is refused.
+
+With `--api-key`, both providers take the key in Zed's settings, and the
+context server needs `"headers": {"Authorization": "Bearer KEY"}` beside its
+`url`.
 
 `/v1/models` carries no `status` field on purpose. That field tells Zed it is
 talking to a multi-model router, which would make Zed poll routes this
@@ -217,8 +240,16 @@ credential, here `opencode --version`, and the variable it puts it in) and
 header (without one, the address the connection reached), the loaded model with `--ctx` as its context limit, vision when the
 engine has it, the template's efforts as variants (Anthropic's `effort`,
 `max` for `xhigh`, with a thinking budget), and the MCP server `qwen-image`
-when image generation is served. OpenCode compacts a conversation on the
+when image generation is served (`ace-music` for music alone). OpenCode compacts a conversation on the
 overflow 400 and goes on.
+
+OpenCode reads the document without credentials and runs `auth`'s command
+without input, so neither can hand over a key. With `--api-key` the
+configuration therefore takes the key from the variable `QWEN_RS_API_KEY` of
+OpenCode's environment, for the provider and for the MCP server, and the login's
+credential goes to `QWEN_RS_LOGIN`, which nothing reads. OpenCode keeps the
+credential's variable from the login, so log in again after starting to use
+keys: the older login would replace the key.
 
 OpenCode works with either API. Its `@ai-sdk/anthropic` package (with
 `baseURL` `http://127.0.0.1:8080/v1`) posts to `/v1/messages`. It sends no
@@ -233,7 +264,7 @@ packages send `max_tokens` (32000 with an output limit of 32768) and no
 
 The engines run one request at a time, and a second request waits.
 
-An image job holds every device. Chat requests wait while it runs, and it
+An image or music job holds every device. Chat requests wait while it runs, and it
 waits for running chat requests.
 
 Every SSE response closes its connection (`Connection: close`), so a client

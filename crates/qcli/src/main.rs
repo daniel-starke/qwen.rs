@@ -26,6 +26,7 @@ mod engchat;
 mod getopt;
 mod imagecmd;
 mod mcpstdio;
+mod musiccmd;
 mod tst;
 
 use chat::GenOptions;
@@ -37,8 +38,7 @@ use tokenizer::Thinking;
 fn not_a_model(path: &str) -> Box<dyn std::error::Error> {
 	match cardbuild::cardfile::kind(path) {
 		Err(e) => {
-			format!("{e} (a chat model is a model.card of --card-build; GGUF files are not read)")
-				.into()
+			format!("{e} (a chat model is a model.card of --card-build or Loyal-6GB's GGUF)").into()
 		}
 		Ok(_) => format!("{path}: not a chat model (a model.card of --card-build)").into(),
 	}
@@ -82,14 +82,19 @@ fn main() {
              \n\
              generation : [--chat] [--system <text>] [--think off|low|medium|xhigh] [--no-preserve-thinking] [--progress] [--no-keep-awake] [--max-new N --temp T --top-k K --top-p P --min-p P --presence-penalty X --rep R --seed S --ctx N]\n\
              profile    : [--profile FILE]  (sampling and decode knobs per thinking mode and depth; else QWEN_PROFILE, else <model>.profile beside the model, else built in)\n\
+             drafts     : [--dflash FILE]  (a GGUF's DFlash2 drafter; else dflash.safetensors beside the GGUF, if there is one)\n\
              vision     : [--image <png|jpg|bmp|ppm>]... [--image-max-tokens N]  (with `vision = FILE` in model.card)\n\
              profiles   : {0} <model.card> --tune-profile OUT [--ctx N] [--tune-depths D,D,..] [--tune-tokens N] [--tune-rounds N]\n             \
              [--tune-modes think,nothink] [--tune-corpus DIR] [--tune-quick]  (measure this machine's decode knobs per mode and depth, write a profile)\n\
-             server     : --serve [PORT] [--host H --ctx N] [--prompt-cache-mb N] [--prompt-cache-dir DIR [--prompt-cache-disk-mb N] [--prompt-cache-spill]] [--client-ignore PREFIX=FIELD[,FIELD...]|off]...  (drop request fields of clients whose User-Agent starts with PREFIX, * = all; default *=temperature) [--stream-ms N]  (streamed text at most once per N ms, default 500, 0 = per token) [--record-requests DIR]  (save each POST, for `examples/replay.rs`)\n\
+             server     : --serve [PORT] [--host H --ctx N] [--api-key KEY]...  (requests need one of the keys) [--prompt-cache-mb N] [--prompt-cache-dir DIR [--prompt-cache-disk-mb N] [--prompt-cache-spill]] [--client-ignore PREFIX=FIELD[,FIELD...]|off]...  (drop request fields of clients whose User-Agent starts with PREFIX, * = all; default *=temperature) [--stream-ms N]  (streamed text at most once per N ms, default 500, 0 = per token) [--record-requests DIR]  (save each POST, for `examples/replay.rs`)\n\
              image      : {0} <image.card> --txt2img PROMPT -o FILE.png [--image FILE]... [--resolution N] [--size WxH] [--seed N] [--steps N] [--noise FILE.f32] [--progress]
              image server: any --serve above, or {0} <image.card> --serve [PORT] (images only), with [--image-model image.card] [--image-out-dir DIR]... [--image-idle SECS]  (MCP at /mcp, /v1/images/*)
-             mcp stdio  : {0} --mcp-stdio [URL]  (stdio <-> URL/mcp bridge for clients that only start commands; default http://127.0.0.1:8080)
-             card build : {0} <bf16-checkpoint-dir> --card-build OUT  (the model's files for the discrete GPU: OUT/model.card or OUT/image.card)
+             music server: any --serve above, or {0} <music.card> --serve [PORT] (music only), with [--music-model music.card] [--image-out-dir DIR]...  (MCP at /mcp)
+             music      : {0} <music.card> --txt2music DESCRIPTION -o FILE.flac|.wav|.abc|.mid [--lyrics FILE|TEXT] [--duration S] [--bpm N] [--key K] [--metre N] [--language CODE] [--score FILE.abc | --no-score] [--midi]  (melodies, chords, bass and drums as FILE.mid too) [--print-text]  (plan, score and the transformer's texts on stdout) [--seed N] [--steps N] [--noise-filter off|balanced|strong] [--progress]
+                          {0} <music.card> --retake FILE.song --from S -o FILE.flac [--duration S] [--midi] [--print-text] [--seed N]  (the model is ACE Music v1 Flash, acemusic.ai)
+                          {0} <music.card> --score FILE.abc -o FILE.mid [--bpm N]  (a score as a MIDI file, without the model)
+             mcp stdio  : {0} --mcp-stdio [URL] [--api-key KEY]  (stdio <-> URL/mcp bridge for clients that only start commands; default http://127.0.0.1:8080)
+             card build : {0} <bf16-checkpoint-dir> --card-build OUT  (the model's files for the discrete GPU: OUT/model.card, image.card or music.card)
                           chat models: [--card-steps STEP,..] [--card-no-gpu] [--card-drafter DFLASH2_DIR]  (steps by arch: {1}; a drafter for {2})
                           image models: [--card-parts {3}]",
 			args.first().map(|s| s.as_str()).unwrap_or("qwen-rs"),
@@ -113,14 +118,15 @@ fn main() {
 		return;
 	}
 	if args[1] == "--mcp-stdio" {
-		exit(mcpstdio::main(
-			args.get(2).map_or("http://127.0.0.1:8080", |s| s.as_str()),
-		));
+		exit(mcpstdio::main(&args[2..]));
 	}
 	let path = args[1].clone();
 	if let Some(i) = args.iter().position(|a| a == "--card-build") {
 		if cardbuild::st::Checkpoint::is_checkpoint(std::path::Path::new(&path)) {
 			exit(cardbuildcmd::main(&path, &args[2..]));
+		}
+		if musicgen::is_checkpoint(std::path::Path::new(&path)) {
+			exit(musiccmd::card_build(&path, args.get(i + 1)));
 		}
 		let p = args.iter().position(|a| a == "--card-parts");
 		let parts = p.and_then(|p| args.get(p + 1));
@@ -133,12 +139,17 @@ fn main() {
 	if args.iter().any(|a| a == "--txt2img") {
 		exit(imagecmd::main(&path, &args[2..]));
 	}
+	let music = ["--txt2music", "--retake", "--score"];
+	if args.iter().any(|a| music.contains(&a.as_str())) {
+		exit(musiccmd::main(&path, &args[2..]));
+	}
 
 	let opts = vec![
 		Config::new_long("generate", Arg::Optional),
 		Config::new_long("tokenize", Arg::Required),
 		Config::new_long("serve", Arg::Optional),
 		Config::new_long("host", Arg::Required),
+		Config::new_long("api-key", Arg::Required),
 		Config::new_long("chat", Arg::None),
 		Config::new_long("progress", Arg::None),
 		Config::new_long("no-keep-awake", Arg::None),
@@ -170,9 +181,11 @@ fn main() {
 		Config::new_long("tune-corpus", Arg::Required),
 		Config::new_long("tune-quick", Arg::None),
 		Config::new_long("profile", Arg::Required),
+		Config::new_long("dflash", Arg::Required),
 		Config::new_long("min-p", Arg::Required),
 		Config::new_long("presence-penalty", Arg::Required),
 		Config::new_long("image-model", Arg::Required),
+		Config::new_long("music-model", Arg::Required),
 		Config::new_long("image-out-dir", Arg::Required),
 		Config::new_long("image-idle", Arg::Required),
 	];
@@ -190,6 +203,7 @@ fn main() {
 	let mut tokenize_text = String::new();
 	let mut host = String::from("127.0.0.1");
 	let mut port = 8080u16;
+	let mut api_keys = server::ApiKeys::default();
 	let mut chat_mode = false;
 	let mut keep_awake = awake::from_env();
 	let mut system: Option<String> = None;
@@ -203,6 +217,7 @@ fn main() {
 	let mut stream_ms = server::DEFAULT_STREAM_MS;
 	let mut record_dir: Option<std::path::PathBuf> = None;
 	let mut image_model: Option<String> = None;
+	let mut music_model: Option<String> = None;
 	let mut image_out: Vec<std::path::PathBuf> = Vec::new();
 	let mut image_idle = 300u64;
 	let mut images: Vec<String> = Vec::new();
@@ -235,21 +250,27 @@ fn main() {
 	let mut tune_corpus: Option<String> = None;
 	let mut tune_quick = false;
 	// the chat model of the card file, read once (`None`: no chat model's file)
-	let model = ::chat::config::is_card(&path).then(|| chatcmd::Model::open(&path));
+	let mut model = ::chat::config::is_card(&path).then(|| chatcmd::Model::open(&path));
 	// the chat family's levels and defaults (Qwen3.8's without a chat model)
 	let format = match &model {
 		Some(Ok(m)) => m.chat.format(),
 		_ => &tokenizer::chat::QWEN38,
 	};
-	let chat_model = || match &model {
-		Some(Ok(m)) => Ok(m),
-		Some(Err(e)) => Err(Box::<dyn std::error::Error>::from(e.clone())),
-		None => Err(not_a_model(&path)),
-	};
 
 	loop {
 		match parser.next_opt() {
-			Ok(Command::Rest(_)) => break,
+			Ok(Command::Rest(rest)) => {
+				// a stray word ends the options: never serve without the keys
+				// that stand behind it
+				if rest.iter().any(|a| a == "--api-key") {
+					eprintln!(
+						"error: {:?} is no option, --api-key after it would be ignored",
+						rest[0]
+					);
+					exit(2);
+				}
+				break;
+			}
 			Ok(Command::Opt(cfg, val)) => match cfg.long.as_str() {
 				"generate" => {
 					mode = Mode::Generate;
@@ -328,6 +349,7 @@ fn main() {
 					record_dir = Some(d);
 				}
 				"image-model" => image_model = Some(val.expect("image-model")),
+				"music-model" => music_model = Some(val.expect("music-model")),
 				"image-out-dir" => {
 					let d = std::path::PathBuf::from(val.expect("image-out-dir"));
 					let d = std::fs::canonicalize(&d).unwrap_or_else(|e| {
@@ -347,6 +369,12 @@ fn main() {
 						.expect("image-max-tokens")
 				}
 				"host" => host = val.expect("host").to_string(),
+				"api-key" => {
+					if let Err(e) = api_keys.add(&val.expect("api-key")) {
+						eprintln!("error: {e}");
+						exit(2);
+					}
+				}
 				"serve" => {
 					mode = Mode::Serve;
 					match val {
@@ -371,6 +399,15 @@ fn main() {
 					)
 				}
 				"rep" => rep = Some(val.expect("rep").parse().expect("rep")),
+				"dflash" => {
+					let f = val.expect("dflash");
+					if let Some(Ok(m)) = &mut model {
+						if let Err(e) = m.config.draft_with(&f) {
+							eprintln!("error: {e}");
+							exit(2);
+						}
+					}
+				}
 				"profile" => profile_path = Some(val.expect("profile")),
 				"seed" => seed = val.expect("seed").parse().expect("seed"),
 				"ctx" => ctx = val.expect("ctx").parse().expect("ctx"),
@@ -434,6 +471,11 @@ fn main() {
 			}
 		}
 	}
+	let chat_model = || match &model {
+		Some(Ok(m)) => Ok(m),
+		Some(Err(e)) => Err(Box::<dyn std::error::Error>::from(e.clone())),
+		None => Err(not_a_model(&path)),
+	};
 	if keep_awake {
 		if awake::keep_awake() {
 			eprintln!("keep-awake: display and system held on until exit");
@@ -469,6 +511,7 @@ fn main() {
 	// medium, the template's open `<think>` with no instruction).
 	let mut srv_cfg = server::ServerConfig {
 		profile: profile.clone(),
+		api_keys,
 		client_ignore: client_ignore.unwrap_or_else(server::ClientIgnore::defaults),
 		stream_ms,
 		thinking: (think.is_some() || !preserve_thinking).then(|| Thinking {
@@ -477,6 +520,7 @@ fn main() {
 		}),
 		record_dir,
 		images: None,
+		music: None,
 		tune: None,
 	};
 	let think = Thinking {
@@ -501,8 +545,24 @@ fn main() {
 			idle_secs: image_idle,
 		});
 	}
-	if let (Mode::Serve, true) = (&mode, image_only) {
-		server::serve_images(srv_cfg, &host, port);
+	let is_music =
+		|p: &str| cardbuild::cardfile::kind(p).is_ok_and(|k| k == cardbuild::cardfile::Kind::Music);
+	let music_only = is_music(&path);
+	if music_only && music_model.is_none() {
+		music_model = Some(path.clone());
+	}
+	if let (Mode::Serve, Some(card)) = (&mode, &music_model) {
+		if !is_music(card) {
+			eprintln!("error: --music-model {card}: not a music model (a music.card)");
+			exit(2);
+		}
+		srv_cfg.music = Some(server::music::MusicCfg {
+			card: card.into(),
+			out_dirs: image_out.clone(),
+		});
+	}
+	if let (Mode::Serve, true) = (&mode, image_only || music_only) {
+		server::serve_media(srv_cfg, &host, port);
 		exit(0);
 	}
 	let cache_opts = server::CacheOpts {

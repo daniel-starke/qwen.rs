@@ -20,10 +20,11 @@ vision = { path = "../vision" }
 cardbuild = { path = "../cardbuild" }
 chat = { path = "../chat" }
 imagegen = { path = "../imagegen" }
+musicgen = { path = "../musicgen" }
 offload = { path = "../offload" }
 
 [features]
-vulkan = ["offload/vulkan", "cardbuild/vulkan", "chat/vulkan", "imagegen/vulkan"]
+vulkan = ["offload/vulkan", "cardbuild/vulkan", "chat/vulkan", "imagegen/vulkan", "musicgen/vulkan"]
 
 [lints]
 workspace = true

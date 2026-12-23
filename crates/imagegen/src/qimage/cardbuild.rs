@@ -192,7 +192,7 @@ fn draw(
 			d.embed_target(&x)?;
 			xs.push(d.rows(h * w)?);
 			let v = d.velocity(s, &x)?;
-			sched.step(s, &mut x, &v);
+			sched.step(s, &mut x, &v, &[]);
 		}
 		d.end();
 		let img = cv.decode(&vae, &x, h, w)?;

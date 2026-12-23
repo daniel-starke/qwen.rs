@@ -31,6 +31,10 @@
 //! `--layer FILE` gives `expert` and `token` the experts of a quantized layer
 //! (`cardbuild::qwen4::layer`) instead of random ones.
 //!
+//! and with `--gguf FILE` a ternary GGUF's matrices (`tern.rs`):
+//!
+//!   tern     its first layers' ternary GEMVs in several layouts, 1 to 8 positions
+//!
 //! `--trellis` lets `expert` read the weights as a trellis code of the same size
 //! (`trellis.glsl` of the engine).
 //!
@@ -53,6 +57,7 @@ macro_rules! spv {
 }
 
 mod q4;
+mod tern;
 
 const MB: f64 = 1e6;
 const GB: f64 = 1e9;
@@ -703,13 +708,14 @@ fn xfer(vk: &Vk, secs: f64) -> Res<()> {
 
 /// The multiply-add ceilings, without memory traffic.
 fn peak(vk: &Vk, secs: f64) -> Res<()> {
-	const N: u32 = 4096;
+	const N: u32 = 1024;
 	const GROUPS: u32 = 4096;
 	let y = vk.upload(&vec![1u32; 1 << 20])?;
 	for (name, spv, per_thread) in [
 		// MACs of a loop step per thread
-		("coopmat I8", spv!("peak_i8"), 8 * 16 * 16 * 32 / 32),
-		("coopmat F16", spv!("peak_f16"), 8 * 16 * 16 * 16 / 32),
+		("coopmat I8", spv!("peak_i8"), 32 * 16 * 16 * 32 / 32),
+		("F16, F32 sums", spv!("peak_f16"), 32 * 16 * 16 * 16 / 32),
+		("F16, F16 sums", spv!("peak_f16h"), 32 * 16 * 16 * 16 / 32),
 		("dp4a", spv!("peak_dp"), 32 * 4),
 	] {
 		let p = vk.pipe(spv, &[])?;
@@ -723,7 +729,7 @@ fn peak(vk: &Vk, secs: f64) -> Res<()> {
 		let job = vk.record(&d, 4, false)?;
 		let (t, w) = sustained(&job, secs)?;
 		let macs = 4.0 * (128 * GROUPS * N) as f64 * per_thread as f64;
-		println!("{name:<12} {:>6.1} TMAC/s  {w:.0} W", macs / t / 1e12);
+		println!("{name:<13} {:>6.1} TMAC/s  {w:.0} W", macs / t / 1e12);
 		drop(job);
 		vk.drop_pipe(p);
 	}
@@ -934,6 +940,13 @@ fn main() -> Res<()> {
 		layer = Some(a.get(i + 1).ok_or("--layer needs a file")?.into());
 		a.drain(i..i + 2);
 	}
+	let mut gguf = None;
+	if let Some(i) = a.iter().position(|s| s == "--gguf") {
+		gguf = Some(std::path::PathBuf::from(
+			a.get(i + 1).ok_or("--gguf needs a file")?,
+		));
+		a.drain(i..i + 2);
+	}
 	let trellis = a.iter().any(|s| s == "--trellis");
 	a.retain(|s| s != "--trellis");
 	let o = q4::Opts {
@@ -943,7 +956,7 @@ fn main() -> Res<()> {
 		trellis,
 	};
 	if a.is_empty() {
-		return Err("modes: shapes peak xfer vread gemm tune gemv chain steady contend expert token recur attn index swap place rerecord".into());
+		return Err("modes: shapes peak xfer vread gemm tune gemv chain steady contend expert token recur attn index swap place rerecord tern".into());
 	}
 	let vk = Vk::new(None)?;
 	for m in a {
@@ -971,6 +984,26 @@ fn main() -> Res<()> {
 				vk.drop_pipe(p);
 				vk.free(x);
 				vk.free(y);
+				let lo = vk.upload(&(0..512).map(|i| i as u8).collect::<Vec<_>>())?;
+				let hi = vk.upload(&(0..512).map(|i| (i >> 8) as u8).collect::<Vec<_>>())?;
+				let y = vk.buf(32 * 24 * 4, Mem::Vram)?;
+				let p = vk.pipe(spv!("cmmap8"), &[])?;
+				let d = [Disp {
+					pipe: &p,
+					bufs: vec![lo, hi, y],
+					push: Vec::new(),
+					grid: [1, 1, 1],
+					args: None,
+				}];
+				vk.record(&d, 1, false)?.run()?;
+				println!("int8 A 16 x 32 (32 row + column), then B 32 x 8 (32 column + row), the elements of each lane:");
+				for (l, e) in vk.download::<u32>(y, 32 * 24)?.chunks_exact(24).enumerate() {
+					println!("  {l:>2}: {:?} {:?}", &e[..16], &e[16..]);
+				}
+				vk.drop_pipe(p);
+				vk.free(lo);
+				vk.free(hi);
+				vk.free(y);
 			}
 			"peak" => peak(&vk, secs)?,
 			"steady" => steady(&vk, secs)?,
@@ -989,6 +1022,7 @@ fn main() -> Res<()> {
 			"swap" => q4::swap(&vk, &o)?,
 			"place" => q4::place(&vk, &o)?,
 			"rerecord" => q4::rerecord(&vk, &o)?,
+			"tern" => tern::tern(&vk, gguf.as_deref().ok_or("tern needs --gguf FILE")?, secs)?,
 			_ => return Err(format!("unknown mode {m}")),
 		}
 	}

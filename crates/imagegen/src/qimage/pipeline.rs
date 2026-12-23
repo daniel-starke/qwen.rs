@@ -263,7 +263,7 @@ impl Model {
 			if s.last() != Some(&0.0) {
 				s.push(0.0);
 			}
-			sched = Schedule { sigmas: s };
+			sched = Schedule::plain(s);
 		}
 		let mut x = match &o.noise {
 			Some(n) if n.len() == h * w * z => n.clone(),
@@ -274,7 +274,10 @@ impl Model {
 			.map(|i| sched.t(i, cfg.sched.train_steps))
 			.collect();
 		let c = &mut *card;
-		let r = (|| {
+		let decoder = c.vae.clone();
+		let r = std::thread::scope(|threads| {
+			// (an error shows when the decoder asks for them again)
+			threads.spawn(|| decoder.ready(&vae));
 			let d = &mut c.dit;
 			d.begin(&lay, &rope, super::carddit::Mods::Times(&ts))?;
 			d.prefix(&enc.hidden, &lay, &refs)?;
@@ -286,14 +289,16 @@ impl Model {
 					if d.far() { "RAM" } else { "VRAM" }
 				);
 			}
+			let mut last = Vec::new();
 			for i in 0..sched.steps() {
 				canceled()?;
 				progress("denoise", i + 1, sched.steps());
 				let v = d.velocity(i, &x)?;
-				sched.step(i, &mut x, &v);
+				sched.step(i, &mut x, &v, &last);
+				last = v;
 			}
 			Ok::<(), String>(())
-		})();
+		});
 		if timing {
 			let v = c.card.vram();
 			eprintln!("[mem] denoising held {:.2} GB of VRAM", v.used as f64 / 1e9);

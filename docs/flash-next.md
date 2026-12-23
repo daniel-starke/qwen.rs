@@ -35,7 +35,7 @@ the layer where it was, and the result is the same byte for byte, also with less
 | embeddings, n-gram table, vision tower | f16 / bf16 |
 
 **Dense matrices in the trellis code** ([qwen4.md](qwen4.md) "Dense matrices in the trellis code") were as accurate and slower. Both builds have the same
-experts; the code had 4 bits for the attention queries and the delta-net's `z`, 8 for the others:
+experts and float inputs in calls of a few positions; the code had 4 bits for the attention queries and the delta-net's `z`, 8 for the others:
 
 | | int8 | Trellis code |
 |---|---|---|
@@ -46,7 +46,7 @@ experts; the code had 4 bits for the attention queries and the delta-net's `z`, 
 | one token, 8192 / 131072 positions | 20.4 / 41.2 ms | 23.5 / 42.6 ms |
 | 256 greedy tokens, no thinking, the same drafts | 37 tokens/s | 34 tokens/s |
 
-**Prefill takes the mixers' output projections' input as f16** (`weights::ACT_OUT16`), all others as int8. That input
+**Prefill takes the mixers' output projections' input as f16** (`weights::ACT_OUT16`), calls of a few positions take it as f32, all others as int8. That input
 is 6144 wide, so the transform runs in blocks of 2048, an outlier stays in its block, and one scale per row is too coarse
 for the others: with int8 there the code text misses the gate, with a KL of 0.033. A scale per block repairs half of it.
 
@@ -58,7 +58,7 @@ Against the BF16 model's reference points: mean KL divergence and top-1 agreemen
 | | Code (3220 tokens) | Chat (6362 of 8106) | Multilingual (6685 of 7777) |
 |---|---|---|---|
 | prefill, pieces of 4096 | 0.0275, 95.7 % | 0.0319, 92.5 % | 0.0125, 94.9 % |
-| calls of 1 (code) or 8 positions | 0.0287, 95.8 % | 0.0441, 91.1 % | 0.0125, 95.1 % |
+| calls of 8 positions | 0.0290, 95.4 % | 0.0448, 91.2 % | 0.0121, 94.9 % |
 
 - **Code and multilingual text pass the gate in both phases**, code in decode by a small margin. All 48 layers and the
   MTP layer are within a layer's limits, with update errors of 0.01 to 0.08 and 0.2 to 1.1 % other experts.
@@ -75,12 +75,12 @@ Of the 14.4 GiB of VRAM in use 7.4 to 8.9 hold experts, of which there are 57.4 
 
 | Positions | Prefill, last piece of 4096 | One token on the card, no drafts |
 |---|---|---|
-| 4096 | 3230 tokens/s | 29 ms |
-| 8192 | 3020 tokens/s | 20 ms |
-| 16384 | 3000 tokens/s | 25 ms |
-| 32768 | 2900 tokens/s | 29 ms |
-| 65536 | 2840 tokens/s | 35 ms |
-| 131072 | 2760 tokens/s | 41 ms |
+| 4096 | 3450 tokens/s | 27 ms |
+| 8192 | 3260 tokens/s | 18 ms |
+| 16384 | 3170 tokens/s | 22 ms |
+| 32768 | 3150 tokens/s | 27 ms |
+| 65536 | 3100 tokens/s | 32 ms |
+| 131072 | 3010 tokens/s | 37 ms |
 
 The time of a token depends on the text more than on the depth: it is the number of experts it misses.
 
@@ -100,8 +100,8 @@ at most 2 a step (`QWEN_MTP_N`) and 41 to 42 without any.
 by bit. A token takes 50 to 64 and 72 ms. Prefill keeps its speed as long as there are slots to pass the experts through, and
 reaches 240 tokens/s without any.
 
-**Prefill is bound by the GPU's products.** The GPU is busy for 89 to 97 % of a piece, the uploads of the missing experts run beside it. The largest share, about 30 % of
-a piece, are the dense matrices' products, over half of it those with f16 activations. Shorter rounds of uploads, which leave more experts in VRAM, do not help.
+**Prefill is bound by the GPU's products.** The GPU is busy for 89 to 97 % of a piece, the uploads of the missing experts run beside it. The largest shares are the experts' products, over a
+quarter of a piece, and the dense matrices', nearly as much, half of it those with f16 activations. Shorter rounds of uploads, which leave more experts in VRAM, do not help.
 
 **Decode is bound by the bus and by the dense matrices' bytes.** Of ~480 experts a token 130 to 150 are missing, 2.5 MB each: at the bus'
 46 GB/s that is 7 to 8 ms. The dense matrices and the head are 5 GB a token, 6 ms at the memory's rate and 8 in the many small steps. Kept reads
@@ -124,6 +124,6 @@ With `q4layers` ([qwen4.md](qwen4.md)) on this model:
 - Saved states at 30459 positions: what follows is the same bit by bit after each way back.
 - The last layer's attention computed again on the host, up to 131072 positions: within 4e-5.
 - A lost card: the model is loaded again and the text fed again, mostly in 10 to 21 s, at times in 60 to 64. The logits afterwards have a KL of 0.003 from
-  those of the undisturbed run, since the replay is a prefill, with int8 activations, also for what was decoded before.
+  those of the undisturbed run, since the replay is a prefill, whose kernels round otherwise, also for what was decoded before.
 - The server: tool calls with typed arguments and their results, thinking, images and the prefix cache.
 - Images: text in test images is read back correctly. There is no comparison with the float model on images.

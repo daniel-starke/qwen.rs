@@ -479,7 +479,13 @@ fn depth(c: &Config, r: &Ref, t: &Text, n: usize, piece: usize) -> Res<()> {
 				let sh: Vec<String> = sh
 					.iter()
 					.take(10)
-					.map(|(k, t, _)| format!("{k} {:.0} %", 100.0 * t / card))
+					.map(|(k, t, n)| {
+						format!(
+							"{k} {:.1} % ({n} x {:.0} us)",
+							100.0 * t / card,
+							1e6 * t / *n as f64
+						)
+					})
 					.collect();
 				if !sh.is_empty() {
 					println!("{to:>7}: {}", sh.join(", "));

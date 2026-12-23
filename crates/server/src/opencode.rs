@@ -7,21 +7,31 @@
 //! So the provider entry follows the loaded model: its id, the context of
 //! `--ctx`, vision, the model's thinking efforts, and the image tools when an
 //! image model is served.
+//!
+//! The document is read without credentials, and `auth.command` runs without
+//! input, so neither can hand over a key of `--api-key`: with keys set, the
+//! configuration refers to the client's own [`KEY_ENV`] instead.
 
 use tokenizer::Effort;
 
 use crate::{jstr, Loaded};
 
-/// The environment variable OpenCode puts the credential in. The server checks
-/// no key; the Anthropic package needs one to send a request.
+/// The environment variable the configuration takes the key from. Without
+/// `--api-key` OpenCode puts the login's credential there: the server checks no
+/// key, but the Anthropic package needs one to send a request. With it, the
+/// user sets the variable.
 const KEY_ENV: &str = "QWEN_RS_API_KEY";
+
+/// Where the login's credential goes with `--api-key`: it would hide the user's
+/// [`KEY_ENV`] there.
+const LOGIN_ENV: &str = "QWEN_RS_LOGIN";
 
 /// Output tokens OpenCode may ask for, at most the context.
 const MAX_OUTPUT: usize = 32768;
 
 /// The document for a client that reached the server at `host` (the request's
-/// `Host` header), with `images` when the image tools are served.
-pub fn well_known_json(loaded: &Loaded, host: &str, images: bool) -> String {
+/// `Host` header); `media`: whether the image tools and those for music are served.
+pub fn well_known_json(loaded: &Loaded, host: &str, media: [bool; 2]) -> String {
 	let base = format!("http://{host}");
 	let id = loaded.model_id();
 	let ctx = loaded.ctx();
@@ -62,18 +72,30 @@ pub fn well_known_json(loaded: &Loaded, host: &str, images: bool) -> String {
 		url = jstr(&format!("{base}/v1")),
 		id = jstr(id),
 	);
-	let mcp = if images {
-		format!(
-			",\"mcp\":{{\"qwen-image\":{{\"type\":\"remote\",\"url\":{}}}}}",
-			jstr(&format!("{base}/mcp"))
-		)
-	} else {
+	let name = match media {
+		[true, _] => "qwen-image",
+		[_, true] => "ace-music",
+		_ => "",
+	};
+	let keys = !loaded.cfg.api_keys.is_empty();
+	let auth_env = if keys { LOGIN_ENV } else { KEY_ENV };
+	let mcp = if name.is_empty() {
 		String::new()
+	} else {
+		format!(
+			",\"mcp\":{{\"{name}\":{{\"type\":\"remote\",\"url\":{}{}}}}}",
+			jstr(&format!("{base}/mcp")),
+			if keys {
+				format!(",\"headers\":{{\"Authorization\":\"Bearer {{env:{KEY_ENV}}}\"}}")
+			} else {
+				String::new()
+			}
+		)
 	};
 	// `auth.command` runs on the client and only has to print something: the
 	// credential is not checked. `opencode --version` exists wherever OpenCode
 	// runs, unlike a shell's `echo`.
 	format!(
-		"{{\"auth\":{{\"command\":[\"opencode\",\"--version\"],\"env\":\"{KEY_ENV}\"}},\"config\":{{\"provider\":{{{provider}}}{mcp}}}}}"
+		"{{\"auth\":{{\"command\":[\"opencode\",\"--version\"],\"env\":\"{auth_env}\"}},\"config\":{{\"provider\":{{{provider}}}{mcp}}}}}"
 	)
 }

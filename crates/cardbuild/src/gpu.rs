@@ -81,7 +81,8 @@ impl At {
 		}
 	}
 
-	fn addr(self) -> u64 {
+	/// As a kernel takes it.
+	pub fn addr(self) -> u64 {
 		self.buf.addr + self.off
 	}
 }
@@ -243,8 +244,9 @@ impl Steps {
 	/// `rows`: a multiple of 256; `x` and `y` have room for a multiple of 64 positions.
 	pub fn mul(&mut self, x: At, w: At, y: At, [n, rows, k]: [usize; 3]) -> &mut Self {
 		assert!(rows.is_multiple_of(256) && k.is_multiple_of(64));
-		let p = [P::A(x), P::A(w), P::A(y), P::N(rows)];
-		let g = [rows as u32 / 256, n.div_ceil(64) as u32, 1];
+		let p = [P::A(x), P::A(w), P::A(y), P::N(rows), P::N(n)];
+		// (runs of 16 tiles of 64 positions)
+		let g = [16, rows as u32 / 256, n.div_ceil(16 * 64) as u32];
 		self.op(
 			Kernel::MulH,
 			&[k as u32],
@@ -267,14 +269,28 @@ impl Steps {
 	/// The Hadamard transform of the `n` rows of `k` values at `x`, to `y`, over
 	/// blocks of [`la::block`].
 	pub fn hadamard(&mut self, x: At, y: At, n: usize, k: usize, bf: bool) -> &mut Self {
+		self.hadamard_in(x, y, n, k, la::block(k), bf)
+	}
+
+	/// The same in blocks of `b` values.
+	pub fn hadamard_in(
+		&mut self,
+		x: At,
+		y: At,
+		n: usize,
+		k: usize,
+		b: usize,
+		bf: bool,
+	) -> &mut Self {
+		assert!(b.is_power_of_two() && k.is_multiple_of(b));
 		// (a row longer than a workgroup's memory: its blocks as rows)
 		let (n, k) = match k > 8192 {
-			true => (n * (k / la::block(k)), la::block(k)),
+			true => (n * (k / b), b),
 			false => (n, k),
 		};
 		let cost = (n * k * 30) as f64;
 		let p = [P::A(x), P::A(y), P::N(n)];
-		let spec = [k as u32, bf as u32, la::block(k) as u32];
+		let spec = [k as u32, bf as u32, b as u32];
 		self.op(Kernel::Had, &spec, &p, grid(n), cost)
 	}
 
@@ -342,6 +358,12 @@ impl Steps {
 		self.op(Kernel::Conv, &[], &p, grid(n * nq / 128), cost)
 	}
 
+	/// Its query heads alone, `[n][16][128]`, without their norm.
+	pub fn conv_queries(&mut self, x: At, w: At, y: At, [n, nq]: [usize; 2]) -> &mut Self {
+		let p = [P::A(x), P::A(w), P::A(y), P::N(n), P::N(nq)];
+		self.op(Kernel::Conv, &[1], &p, grid(n * 16), (n * 20480) as f64)
+	}
+
 	/// The delta-net's recurrence with `h` value heads: `x`, `pa`, `pb`, `bias`, `coef`, result.
 	pub fn recur(&mut self, at: [At; 6], n: usize, h: usize) -> &mut Self {
 		let mut p = at.map(P::A).to_vec();
@@ -360,6 +382,12 @@ impl Steps {
 	/// seeing those up to its own.
 	pub fn soft_causal(&mut self, s: At, t0: usize, [m, n]: [usize; 2]) -> &mut Self {
 		let p = [P::A(s), P::Null, P::N(n), P::N(t0)];
+		self.op(Kernel::Soft, &[], &p, grid(m), (m * n * 20) as f64)
+	}
+
+	/// The same with each of the `m` queries seeing all `n` keys.
+	pub fn soft_all(&mut self, s: At, [m, n]: [usize; 2]) -> &mut Self {
+		let p = [P::A(s), P::N(m), P::N(0), P::N(n), P::N(u32::MAX as usize)];
 		self.op(Kernel::Soft, &[], &p, grid(m), (m * n * 20) as f64)
 	}
 
@@ -695,6 +723,11 @@ impl Gpu {
 		self.used.clone()
 	}
 
+	/// Give back everything that was taken.
+	pub fn clear(&mut self) {
+		self.used.0.fill(0);
+	}
+
 	/// Give back what was taken since `m`.
 	pub fn reset(&mut self, m: &Mark) {
 		self.used = m.clone();
@@ -947,4 +980,44 @@ fn small(mut h: Vec<f32>, k: usize, damp: f32) -> Result<Factor, String> {
 	la::factor_inverse(&mut a, k)?;
 	p.hr.clear();
 	Ok(p.finish(a.iter().map(|&v| v as f32).collect()))
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	/// Every position and row, also where the last run of positions is not full: small whole
+	/// numbers, whose sums are exact.
+	#[test]
+	fn products_cover_every_position() {
+		let Ok(mut g) = Gpu::new() else {
+			eprintln!("no card: skipped");
+			return;
+		};
+		let (rows, k) = (512, 192);
+		let whole = |i: usize, by: usize| (i.wrapping_mul(by) >> 7) as i32 % 5 - 2;
+		for n in [1, 64, 1000, 1024, 2100] {
+			let m = g.mark();
+			let x: Vec<f32> = (0..n * k).map(|i| whole(i, 40503) as f32).collect();
+			let w: Vec<f32> = (0..rows * k).map(|i| whole(i, 7919) as f32).collect();
+			let mut h = vec![0u16; w.len()];
+			quant::f32_to_f16_slice(&w, &mut h);
+			let all = n.next_multiple_of(64);
+			let (xb, yb) = (g.alloc(all * k).unwrap(), g.alloc(all * rows).unwrap());
+			g.upload(xb, &x).unwrap();
+			let wb = g.put(&h).unwrap();
+			let mut s = Steps::default();
+			s.mul(xb, wb, yb, [n, rows, k]);
+			g.run(&s).unwrap();
+			let got: Vec<f32> = g.download(yb, n * rows).unwrap();
+			for t in 0..n {
+				for r in 0..rows {
+					let p = x[t * k..][..k].iter().zip(&w[r * k..][..k]);
+					let want: f32 = p.map(|(a, b)| a * b).sum();
+					assert_eq!(got[t * rows + r], want, "{n} positions: {t}, row {r}");
+				}
+			}
+			g.reset(&m);
+		}
+	}
 }

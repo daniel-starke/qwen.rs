@@ -121,17 +121,25 @@ submit.
   5376 here, 4096 for Qwen-Image); a matrix' inputs are transformed by Hadamard
   matrices of the largest power of 4 up to 4096 that divides their width (256 for
   5376, 1024 for 5120, 7168, 14336 and 25600).
-- **The SwiGLU's hidden state is scaled by 1/256** before the down product and the
-  residual's addition undoes it: it reaches 3e5, past f16 (without it every step but
-  the first was NaN).
+- **Products and attention of the transformer are int8**, as Qwen-Image's: weights decoded to
+  int8 with a scale a row, activations (`pre.glsl`, the modulated RMSNorm with the gated residual
+  before it) with a scale a row, queries and keys after a Hadamard transform. As many decoded
+  layers as fit into free VRAM stay there for a job, once the refiner has run. The refiner and the
+  text encoder, whose outliers int8 does not allow, take f16.
+- **The scales of the attention's result and of the SwiGLU's hidden state carry a factor of
+  1/256**, which the residual's addition undoes: the hidden state reaches 3e5, and the
+  products' f16 results would overflow in some steps.
 - **AdaLN tables.** Made on the card from the checkpoint's projections at load, or
   read from the build's `dit/tables.safetensors` (136 MB); a row takes its timestep's
   and modality's entry, and every modulated step runs once per run of rows of one
   entry.
 - **Weights stay in RAM and stream** through two slots per layer, as Qwen-Image's.
-- **VAE decoder:** all tiles of an image at once, each tile's attention over its own
-  rows; a head of 64 sits in rows of 128 with the rest 0. **Encoder:** convolutions
-  with reflect padding and the group norm + SiLU of their input inside.
+- **VAE decoder:** up to 240 tiles at once (all of a 4 MP image, two batches at 9 and 16 MP: a
+  dispatch has at most 65535 workgroups, a row each), each tile's attention over its own rows; a head of 64 sits in rows of 128 with the rest 0. **Encoder:** 16 tiles at once, all
+  layers in one submission. `gn.glsl` gives the group norms per tile, `vae_act.glsl` a
+  convolution's f16 input with norm, SiLU and mirrored border, `vae_mm.glsl` the product;
+  `quant_conv` is folded into `conv_out`. The weights of both halves are read from the checkpoint
+  while the stages before them compute.
 - **Build:** the checkpoint's weights as f16 draw 14 calibration jobs at 1 MP (ten
   prompts, four edits of their images), then each layer of the text encoder and the
   transformer is encoded in the trellis code with two codes (8 bits) from the second
@@ -144,11 +152,16 @@ submit.
 
 | | card (8 bits) |
 |---|---|
-| 4 MP text to image, after the load | 29.4 s, 7.2 kJ |
-| of it: text encoder / transformer, 6 steps / VAE decoder | 1.1 / 23.1 / 2.5 s |
-| 4 MP edit with one 2048x2048 reference | 108 s, 22.1 kJ (VAE encoder 17.8 s, transformer 83 s) |
-| 1 MP text to image (`QWEN_IMAGE_MIN_AREA`) | 6.4 s (transformer 5.5 s) |
+| 4 MP text to image, after the load | **8.3 s, 2.33 kJ** |
+| of it: text encoder / transformer, 6 steps / VAE decoder | 1.1 / 6.6 / 0.7 s |
+| next to Qwen4-35B-A3B, once loaded | 7.9 s |
+| 4 MP edit with one 2048x2048 reference | 19.3 s, 5.7 kJ (VAE encoder 0.6 s, transformer 16.0 s) |
+| 1 MP edit with one / two references of 1 MP | 6.7 / 12.7 s |
+| 9 / 16 MP text to image: transformer / VAE decoder | 16 / 1.4 s, 35 / 2.4 s |
+| 1 MP text to image (`QWEN_IMAGE_MIN_AREA`) | 3.4 s, 0.76 kJ (transformer 2.2 s) |
 | load | 10.7 s (34 s cold) |
+
+A step at 4 MP takes 1.05 s: products 72 %, attention 16 %, decoding 2 %.
 
 **Image gate** (`docs/image.md` "Checks"; the 24 frozen jobs at 1 MP against the f16
 weights on the card, edits at their last image's size):
@@ -156,12 +169,33 @@ weights on the card, edits at their last image's size):
 | | LPIPS mean | worst | text read back |
 |---|---|---|---|
 | bf16 arithmetic, the float noise | 0.064 | 0.271 | 0.988 |
-| **trellis code, 8 bits** | **0.074** | 0.319 | 0.992 (f16: 0.992) |
+| **trellis code, 8 bits, int8 products (the default)** | **0.090** | 0.367 | 0.992 (f16: 0.992) |
+| trellis code, 8 bits, f16 products | 0.073 | 0.315 | 0.992 |
 
-The limit is the larger of 0.10 and twice the noise, 0.128: passed. The set
-(`h3ref`'s `card`, every step fed the reference's latents): text encoder 1.9e-3 /
-1.6e-2 (s512 / e512), velocity 1.5-3.1e-2 / 1.2-2.5e-2 per step, free-running
-image 22.9 / 35.4 dB.
+The limit is the larger of 0.10 and twice the noise, 0.128: passed. Velocity of the set against
+the f16 weights', every step fed the same latents (`h3bench check`):
+
+| | int8 products | f16 products |
+|---|---|---|
+| 1 MP | 1.4-8.3e-2 | 0.6-2.7e-2 |
+| 1 MP, one reference | 1.2-1.9e-2 | 0.5-0.8e-2 |
+| 4 MP | 0.9-4.2e-2 | |
+
+**Dotted weave on fabric.** Woven fabric (linen, upholstery) can show a small "C" repeated on the
+16-pixel grid of the VAE decoder's tokens. It is the model's, not the quantization's or the
+kernels': the f16 weights draw it as often and as strongly, the f32 reference decoder draws the
+same one from the same latents. Which images show it, and where, depends on the seed, and any
+rounding moves it as it moves the rest of the image. Tokens with the glyph, f16 / 8 bits: 1398 /
+1478 over 18 images of fabrics at 1 MP, more of them with f16 in nine and with 8 bits in eight;
+at 4 MP the same two of four seeds. It fades with the canvas (a woven sofa, four seeds a size,
+8 bits, images with glyphs of more than 16 grey levels):
+
+| 1 MP | 1.6 | 2.4 | 3.2 | 4 (default) | 9 | 16 |
+|---|---|---|---|---|---|---|
+| 4 of 4 | 4 | 4 | 4 | 2 | 1, five tokens | 0 |
+
+So `photo-food`, drawn at 1 MP, below the sizes the model is trained for, says nothing about a set by
+its napkin. For fabric ask for a larger canvas.
 
 The checkpoint's weights as f16 on the card against the f32 reference (`h3ref`'s
 `card`, every step fed the reference's latents):
@@ -195,8 +229,10 @@ The checkpoint's weights as f16 on the card against the f32 reference (`h3ref`'s
   energy per image. A Q6_K backend on the cores was 3x slower than that.
 - **Int8 attention on the cores** (`quant::K8`) doubled a step's velocity error
   for 5 % of a 4 MP job.
-- **Per-row int8 activations** of the out and gate / up products raised the
-  velocity error by half.
+- **A scale per 256 or 1024 activations** instead of one a row: a fifth off the error int8
+  adds to a step, but the products take 1.35x as long, since the sums of the blocks before need
+  registers. The activations have no outliers left after the transform, so what remains is
+  int8's own rounding.
 
 ## Checks
 
@@ -217,6 +253,15 @@ python h3refdump.py --model H3_DIR --out REF/s1024 --size 1024          # 1024 r
 python h3refdump.py --model H3_DIR --out REF/e512 --size 512 --image A.png --prompt "Turn <Picture 1> into ..."
 QWEN_TEST_H3_MODEL=H3_DIR QWEN_TEST_H3_REF=REF/s512 cargo test --release -p imagegen --test h3ref -- --test-threads 1 --nocapture
 QWEN_TEST_H3_CARD=OUT/image.card ... --features vulkan                  # the card backend: text encoder, blocks, every step, free-running, VAE
+```
+
+Without dumps, the card backend against the checkpoint's f16 weights on the card (89 GB of RAM,
+once):
+
+```
+h3bench F16/image.card record REF/t1024=1024 REF/e1024=1024,A.png       # F16/image.card: `checkpoint` and `vision` only
+h3bench OUT/image.card check REF/t1024 REF/e1024                        # errors and seconds a step; QWEN_CARD_SHARES=1: by kernel
+h3bench OUT/image.card vae A.png REF/vae.bin                            # both halves of the VAE against an earlier run
 ```
 
 `--pylib` puts a diffusers checkout first on `sys.path` (an embedded

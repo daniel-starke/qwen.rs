@@ -9,16 +9,16 @@
 #include "trellis.glsl"
 #endif
 // The routed experts' products of a piece, weights of 4 bits and int8 activations
-// with a scale per row, 4 x BT blocks of 16 rows x 16 positions a subgroup.
+// with a scale per row, BR x BT blocks of 16 rows x 16 positions a subgroup.
 //   -DGU  gate and up with SwiGLU between: h = silu(gate x) (up x). A subgroup
-//         computes 32 gate rows and the same 32 up rows. They are stored in the
+//         computes 8 BR gate rows and the same up rows. They are stored in the
 //         order down wants its activation, so h needs no reordering.
 //   else  down: d = down h
 //   -DTC  weights in the code of `trellis.glsl`, else int4
 // Of every 64 elements an activation row has the even ones first.
 // A tile is (expert, first activation row); its 16 BT rows are one expert's. An expert
 // whose address is 0 is another round's.
-// Grid: x = rows of a half / (32 SG) or 2048 / (64 SG), y = tiles. The subgroups of a
+// Grid: x = rows of a half / (8 BR SG) or 2048 / (16 BR SG), y = tiles. The subgroups of a
 // workgroup take the tile's activations from shared memory, 64 elements of each
 // row a step, loaded while the step before computes. 128 invocations.
 #define D W
@@ -30,9 +30,15 @@
 #define KS 32
 layout(local_size_x_id = 1) in;
 layout(constant_id = 0) const uint BT = 4;
+layout(constant_id = 2) const uint BR = 4;
 layout(push_constant) uniform Pc { Table tab; F1 rs; V2U tiles; B1 x; F1 ts; H1 o; };
-// two steps' activations, 16 bytes each: [16 BT rows][64 elements]
-shared uvec4 xs[2u * 256u];
+// two steps' activations. A tile of 16 rows x 32 elements lies in one piece: the lanes that load it
+// are in each other's way where its rows lie apart. 16 bytes from one tile to the next (with a gap,
+// for the stores' banks), of a step
+const uint TS = 34u, NS = 2u * BT * TS;
+shared uvec4 xs[2u * NS];
+// where 16 bytes i = [16 BT rows][4] go
+#define TO(i) ((((i) >> 6u) * 2u + (((i) & 3u) >> 1u)) * TS + (((i) >> 2u) & 15u) * 2u + ((i) & 1u))
 
 #define RM gl_CooperativeMatrixLayoutRowMajor
 #define CM gl_CooperativeMatrixLayoutColumnMajor
@@ -67,42 +73,43 @@ void main() {
     Bytes ex = Bytes(tab.at[e]);
     uint g = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID;
 #ifdef GU
-    uint r0 = g * 32u, wb = 0u, sb = e * SCALES;
-#define ROW(i) (r0 + ((i) & 1u) * 16u + ((i) >> 1u) * FE)
+    uint r0 = g * 8u * BR, wb = 0u, sb = e * SCALES;
+#define HR (BR / 2u)
+#define ROW(i) (r0 + ((i) % HR) * 16u + ((i) / HR) * FE)
 #else
-    uint r0 = g * 64u, wb = 2u * FE * (D / 2u), sb = e * SCALES + 2u * FE;
+    uint r0 = g * 16u * BR, wb = 2u * FE * (D / 2u), sb = e * SCALES + 2u * FE;
 #define ROW(i) (r0 + (i) * 16u)
 #endif
-    ACC acc[4u * BT];
-    [[unroll]] for (uint i = 0u; i < 4u * BT; i++) { acc[i] = ACC(0); }
+    ACC acc[BR * BT];
+    [[unroll]] for (uint i = 0u; i < BR * BT; i++) { acc[i] = ACC(0); }
 #ifdef TC
     // the codes of this step and of the next one
-    coopmat<uint8_t, gl_ScopeSubgroup, 16, KS, gl_MatrixUseA> now[4], nx;
-    [[unroll]] for (uint i = 0u; i < 4u; i++) { coopMatLoad(now[i], ex.v, wb + ROW(i) * (K / 2u), K / 2u, RM); }
+    coopmat<uint8_t, gl_ScopeSubgroup, 16, KS, gl_MatrixUseA> now[BR], nx;
+    [[unroll]] for (uint i = 0u; i < BR; i++) { coopMatLoad(now[i], ex.v, wb + ROW(i) * (K / 2u), K / 2u, RM); }
 #endif
-    // invocation `l` loads the 16 bytes `l` and `l` + 128 of a step
+    // invocation `l` loads the 16 bytes `l`, `l` + 128, .. of a step
     U4 xv = U4(x);
     uint l = gl_LocalInvocationIndex;
-    [[unroll]] for (uint m = 0u; m < 2u; m++) {
+    [[unroll]] for (uint m = 0u; m < 4u; m++) {
         uint i = l + m * 128u;
-        if (i < 64u * BT) { xs[i] = xv.v[(x0 + (i >> 2u) * K) / 16u + (i & 3u)]; }
+        if (i < 64u * BT) { xs[TO(i)] = xv.v[(x0 + (i >> 2u) * K) / 16u + (i & 3u)]; }
     }
     barrier();
     for (uint k = 0u; k < K; k += 2u * KS) {
-        uint now_at = (k & 64u) * 4u, next_at = 256u - now_at;
+        uint now_at = (k & 64u) != 0u ? NS : 0u, next_at = NS - now_at;
         // the next step's, or this one's again after the last
         uint kn = min(k + 2u * KS, K - 2u * KS);
-        uvec4 ahead[2];
-        [[unroll]] for (uint m = 0u; m < 2u; m++) {
+        uvec4 ahead[4];
+        [[unroll]] for (uint m = 0u; m < 4u; m++) {
             uint i = l + m * 128u;
             if (i < 64u * BT) { ahead[m] = xv.v[(x0 + (i >> 2u) * K + kn) / 16u + (i & 3u)]; }
         }
         BM be[BT], bo[BT];
         [[unroll]] for (uint j = 0u; j < BT; j++) {
-            coopMatLoad(be[j], xs, now_at + j * 64u, 4u, CM);
-            coopMatLoad(bo[j], xs, now_at + j * 64u + 2u, 4u, CM);
+            coopMatLoad(be[j], xs, now_at + j * 2u * TS, 2u, CM);
+            coopMatLoad(bo[j], xs, now_at + (j * 2u + 1u) * TS, 2u, CM);
         }
-        [[unroll]] for (uint i = 0u; i < 4u; i++) {
+        [[unroll]] for (uint i = 0u; i < BR; i++) {
             AM lo, hi;
 #ifdef TC
             // where what follows starts in the row, or the group's next row
@@ -132,25 +139,25 @@ void main() {
                 acc[i * BT + j] = coopMatMulAdd(hi, bo[j], acc[i * BT + j]);
             }
         }
-        [[unroll]] for (uint m = 0u; m < 2u; m++) {
+        [[unroll]] for (uint m = 0u; m < 4u; m++) {
             uint i = l + m * 128u;
-            if (i < 64u * BT) { xs[next_at + i] = ahead[m]; }
+            if (i < 64u * BT) { xs[next_at + TO(i)] = ahead[m]; }
         }
         barrier();
     }
     [[unroll]] for (uint j = 0u; j < BT; j++) {
         uint t = t0 + j * 16u;
 #ifdef GU
-        [[unroll]] for (uint i = 0u; i < 2u; i++) {
+        [[unroll]] for (uint i = 0u; i < HR; i++) {
             FAC a = scaled(acc[i * BT + j], sb + ROW(i), t);
-            FAC u = scaled(acc[(i + 2u) * BT + j], sb + ROW(i + 2u), t);
+            FAC u = scaled(acc[(i + HR) * BT + j], sb + ROW(i + HR), t);
             [[unroll]] for (uint q = 0u; q < a.length(); q++) {
                 a[q] = a[q] / (1.0 + exp(-a[q])) * u[q];
             }
             coopMatStore(HAC(a), o.v, t * FE + ROW(i), FE, CM);
         }
 #else
-        [[unroll]] for (uint i = 0u; i < 4u; i++) {
+        [[unroll]] for (uint i = 0u; i < BR; i++) {
             coopMatStore(HAC(scaled(acc[i * BT + j], sb + ROW(i), t)), o.v, t * D + ROW(i), D, CM);
         }
 #endif

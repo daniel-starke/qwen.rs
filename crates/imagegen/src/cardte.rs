@@ -12,7 +12,7 @@ pub struct CardTe {
 	pub layers: Layers,
 	rms: Pipe,
 	qkv: Pipe,
-	att: Pipe,
+	att: card::Att,
 	eps: f32,
 }
 
@@ -74,6 +74,8 @@ impl CardTe {
 			// before the attention and before the MLP, the queries' and the keys'
 			norms: 2 * cfg.dim + 256,
 			glu: 1.0,
+			// (its outliers cost int8 inputs twice the error)
+			act8: false,
 		})
 	}
 
@@ -85,7 +87,7 @@ impl CardTe {
 			layers,
 			rms: c.pipe(card::spv!("rms"), &[s.d as u32])?,
 			qkv: c.pipe(card::spv!("te_qkv"), &[h, kv, 64])?,
-			att: c.pipe(card::spv!("dit_att"), &[1, h / kv, s.inner() as u32])?,
+			att: card::Att::new(&c, s.heads / s.kv, s.inner(), false)?,
 			eps: cfg.eps,
 		})
 	}
@@ -157,7 +159,7 @@ impl CardTe {
 					w.y.addr,
 					at + (2 * d * 4) as u64,
 					cs.addr,
-					w.q.addr + (c * HP * 2) as u64,
+					w.q.addr,
 					k.addr,
 					v.addr,
 				];
@@ -235,8 +237,8 @@ fn run<'a>(
 
 impl Drop for CardTe {
 	fn drop(&mut self) {
-		for p in [self.rms, self.qkv, self.att] {
-			self.layers.card.drop_pipe(p);
+		for p in [&self.rms, &self.qkv].into_iter().chain(self.att.pipes()) {
+			self.layers.card.drop_pipe(*p);
 		}
 	}
 }

@@ -4,6 +4,32 @@ M.N.P
 | +---- minor: increased if new features were added
 +------ major: increased if elementary changes (from user's point of view) were made
 
+2.1.0 (2026-12-23)
+ - added: Loyal-6GB, a ternary model made from Qwen3.8-27B: `qcli loyal-6gb.gguf` runs its GGUF as downloaded, without a build, entirely in 6 GiB of VRAM (7 with the drafter) with a context of up to 262144 tokens; --generate, --interactive and --serve, tool use, both APIs and the prefix cache, text only; ~3300 tokens/s of prefill and ~290 tokens/s when writing code
+ - added: speculative decoding for Loyal-6GB with Qwen3.8-27B's DFlash2 drafter (`--dflash FILE`, or dflash.safetensors beside the GGUF) and from the context; the output stays the same
+ - added: profiles/loyal-6gb.profile holds the model card's sampling and this machine's drafting settings
+ - added: music generation with ACE Music v1 Flash (acemusic.ai) on the discrete GPU: `qcli music.card --txt2music DESCRIPTION --lyrics FILE -o song.flac` makes songs with vocals and instrumentals of up to ten minutes, 48 kHz stereo; a minute of music takes 7.7 s, a song of 3:50 minutes 24 s
+ - added: a song's score in ABC notation: written beside the song, alone with `-o FILE.abc`, and followed with `--score`; `--retake FILE.song --from S` keeps the beginning of a song and goes on in another way
+ - added: `--midi` saves what is played in a song as a MIDI file that runs in time with it: melodies, chords as they are struck, bass and drums on tracks of their own, as loud as in the sound, with tempo, metre, key and section markers; `-o FILE.mid` writes the score alone, and `--score FILE.abc -o FILE.mid` turns a score into a MIDI file without the model
+ - added: `--print-text` prints what ACE Music writes before the music: the plan, the score and the texts that its transformer is told
+ - added: the MCP tool `generate_music` takes `midi` and `return_text` for the same, and an `output_path` that ends in .mid
+ - added: a noise filter for ACE Music takes most of the synthetic noise off voices that the model's decoder makes; `--noise-filter strong` filters more, `off` gives the decoder's sound
+ - added: `--music-model music.card` serves the MCP tool `generate_music` next to a chat model or an image model, `qcli music.card --serve` music alone
+ - added: `qcli ACE_MUSIC_DIR --card-build OUT` builds it from the original checkpoint in 85 s
+ - added: `--api-key KEY` (repeatable) makes the server refuse requests without one of the given keys, except for /health and OpenCode's configuration; `--mcp-stdio` takes the key to send
+ - added: `steps` 7 and 6 draw Qwen-Image-2.1 drafts in 12 and 25 % less time; small text frays with them
+ - changed: Qwen4-35B-A3B checks its drafts faster: about 15 % more tokens/s when it prints a file again with changes, 1 to 2 % on new code, with at least 8 % more tokens per joule
+ - changed: Qwen4-35B-A3B reads prompts about 10 % faster at 9 % more tokens per joule, Qwen3.8-Flash-Next 7 to 9 % faster, with the same output
+ - changed: Qwen3.8-27B decodes about 5 % faster with the DFlash2 drafter and up to 13 % with the MTP layer, with the same output
+ - changed: Qwen3.8-27B does not take the conversations that 2.0.0 saved in --prompt-cache-dir: each is read once more
+ - changed: Qwen-Image-2.1 is 3 to 6 times as fast at a third of the energy: a 1 MP image in 3.8 s instead of 17, a 4 MP one in 19 s instead of 98, an edit with 10 references in 23 s instead of 148; existing image.card sets work as they are
+ - changed: Qwen-Image-2.1 takes 8 denoising steps by default instead of 9, for practically the same image; `steps` 9 gives the former default
+ - changed: Qwen-Image-2.1 loads in 2 s instead of 4.5 when its files are cached, and `--txt2img` ends without giving the model's memory back first: a 1 MP image takes 6.6 s from start to end instead of 11.5, a 4 MP one of MiniMax-H3-Image 21.5 s instead of 26
+ - changed: Qwen-Image-2.1 uses up to 14 GB of free VRAM during a job (2 GB are enough), none between jobs
+ - changed: MiniMax-H3-Image is 2.6 times as fast at a third of the energy (a 4 MP image in 8 s instead of 29), a 4 MP edit takes 19 s instead of 108; existing image.card sets work as they are
+ - changed: MiniMax-H3-Image uses up to 14 GB of free VRAM during a job, none between jobs
+ - fixed: MiniMax-H3-Image drew only the top of an image larger than about 8.5 MP, noise or a flat color below it
+
 2.0.0 (2026-12-21)
  - added: `GET /.well-known/opencode`: `opencode auth login http://127.0.0.1:8080` configures OpenCode for the loaded model (context, vision, thinking efforts, image tools); the README describes it and the configuration by hand
  - added: Qwen4-35B-A3B on the discrete GPU (RTX 5070 Ti): --generate, --interactive and --serve with a context of 262144 tokens by default and up to 1048576, images, tool use, both APIs and the prefix cache; ~7000 tokens/s of prefill and ~240 tokens/s when writing code

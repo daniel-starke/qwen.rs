@@ -1,6 +1,6 @@
 [package]
 name = "chat"
-description = "Qwen4-35B-A3B, Qwen3.8-Flash-Next and Qwen3.8-27B on the discrete GPU."
+description = "Qwen4-35B-A3B, Qwen3.8-Flash-Next, Qwen3.8-27B and Loyal-6GB on the discrete GPU."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -12,6 +12,7 @@ publish.workspace = true
 
 [dependencies]
 cardbuild = { path = "../cardbuild" }
+gguf = { path = "../gguf" }
 offload = { path = "../offload" }
 quant = { path = "../quant" }
 sampler = { path = "../sampler" }

@@ -55,6 +55,18 @@ pub(crate) fn write_error_coded(
 	respond_json(w, code, text, &body)
 }
 
+/// 401 for a request without a valid API key: Anthropic's error type, OpenAI's
+/// `error.code`.
+pub(crate) fn write_unauthorized(w: &mut dyn Write) -> std::io::Result<()> {
+	let body = "{\"type\":\"error\",\"error\":{\"type\":\"authentication_error\",\"message\":\"missing or invalid API key (x-api-key: KEY or Authorization: Bearer KEY)\",\"code\":\"invalid_api_key\"}}";
+	let resp = format!(
+		"HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nWWW-Authenticate: Bearer\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+		body.len()
+	);
+	w.write_all(resp.as_bytes())?;
+	w.flush()
+}
+
 /// The head of every SSE response. Like every other response it says
 /// `Connection: close`: the server answers one request per connection, and
 /// a stream's handler keeps the socket open after the last chunk (the

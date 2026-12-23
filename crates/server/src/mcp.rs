@@ -1,6 +1,6 @@
 //! MCP server over Streamable HTTP (`POST /mcp`, protocol 2025-06-18):
 //! `initialize`, `ping`, `tools/list`, `tools/call` (`generate_image`,
-//! `edit_image`), `notifications/cancelled`, and `roots/list` asked of the
+//! `edit_image`, `generate_music`), `notifications/cancelled`, and `roots/list` asked of the
 //! client. A `tools/call` answers as an SSE stream when the client accepts
 //! one: `notifications/progress` per stage and denoising step (with the
 //! request's `progressToken`), a `roots/list` request when a file is to be
@@ -11,6 +11,7 @@
 //! of the client's roots or an `--image-out-dir`.
 
 use crate::images::{self, Done, Images, Job};
+use crate::music::{self, Music};
 use crate::{jstr, Json};
 use imagegen::Info;
 use std::collections::HashMap;
@@ -20,6 +21,38 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+/// What has tools: at least one of them.
+#[derive(Clone, Copy)]
+pub(crate) struct Tools<'a> {
+	pub images: Option<&'a Images>,
+	pub music: Option<&'a Music>,
+}
+
+impl Tools<'_> {
+	/// What a client is told about all of them.
+	fn instructions(&self) -> String {
+		let images = self.images.map(|g| instructions_of(&g.info()));
+		let music = self.music.map(|_| music::instructions());
+		images
+			.into_iter()
+			.chain(music)
+			.collect::<Vec<_>>()
+			.join(" ")
+	}
+
+	fn json(&self) -> String {
+		let images = self.images.map(tools_json);
+		// (a list without its brackets)
+		let images = images.map(|t| t[1..t.len() - 1].to_string());
+		let music = self.music.map(|m| {
+			let what = "Where to save the sound (.flac or .wav, or .abc or .mid for a score alone)";
+			music::tool_json(&output_path_doc(what, &m.cfg.out_dirs))
+		});
+		let all: Vec<String> = images.into_iter().chain(music).collect();
+		format!("[{}]", all.join(","))
+	}
+}
 
 const PROTOCOLS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 
@@ -150,7 +183,7 @@ impl Sse<'_> {
 /// `POST /mcp` (and `GET` / `DELETE`).
 pub(crate) fn handle(
 	w: &mut dyn Write,
-	g: &Images,
+	g: Tools,
 	method: &str,
 	headers: &[(String, String)],
 	body: &[u8],
@@ -164,8 +197,9 @@ pub(crate) fn handle(
 			}
 			return reply(w, 200, "OK", None, "");
 		}
+		// (`*` does not cover `Authorization`, which has to be named)
 		"OPTIONS" => {
-			return w.write_all(b"HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: *\r\nAccess-Control-Expose-Headers: Mcp-Session-Id\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+			return w.write_all(b"HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: *, Authorization\r\nAccess-Control-Expose-Headers: Mcp-Session-Id\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
 		}
 		_ => {}
 	}
@@ -267,10 +301,10 @@ pub(crate) fn handle(
 				)
 			});
 			let result = format!(
-				"{{\"protocolVersion\":{},\"capabilities\":{{\"tools\":{{\"listChanged\":false}}}},\"serverInfo\":{{\"name\":\"qwen.rs\",\"title\":\"qwen.rs image generation\",\"version\":{}}},\"instructions\":{}}}",
+				"{{\"protocolVersion\":{},\"capabilities\":{{\"tools\":{{\"listChanged\":false}}}},\"serverInfo\":{{\"name\":\"qwen.rs\",\"title\":\"qwen.rs media generation\",\"version\":{}}},\"instructions\":{}}}",
 				jstr(ver),
 				jstr(env!("CARGO_PKG_VERSION")),
-				jstr(&instructions_of(&g.info()))
+				jstr(&g.instructions())
 			);
 			reply(w, 200, "OK", Some(&s), &rpc_result(&id, &result))
 		}
@@ -280,7 +314,7 @@ pub(crate) fn handle(
 			200,
 			"OK",
 			None,
-			&rpc_result(&id, &format!("{{\"tools\":{}}}", tools_json(g))),
+			&rpc_result(&id, &format!("{{\"tools\":{}}}", g.json())),
 		),
 		"tools/call" => {
 			let sse = header(headers, "accept").is_some_and(|a| a.contains("text/event-stream"));
@@ -361,7 +395,7 @@ fn tools_of(i: &Info, dirs: &[PathBuf]) -> String {
 	}
 	props += &format!(
 		r#","output_path":{{"type":"string","description":{}}},"return":{{"type":"string","enum":["path","inline","both"],"description":"path: only save the file; inline: only return the image; both (default when output_path is given, else inline)."}}"#,
-		jstr(&output_path_doc(dirs))
+		jstr(&output_path_doc("Where to save the PNG", dirs))
 	);
 	let (refer, order) = match t.refs {
 		Some(r) => (
@@ -536,7 +570,7 @@ fn roots(sid: Option<&str>, sse: &mut Sse) -> Vec<PathBuf> {
 /// A refused `output_path`, with what to do about it when nothing at all
 /// is writable: the agent relays this to the user, and "not inside the
 /// client's roots" alone sent it guessing at path spellings.
-fn write_error(e: String, sid: Option<&str>, allowed: &[PathBuf]) -> String {
+fn write_error(e: String, sid: Option<&str>, allowed: &[PathBuf], image: bool) -> String {
 	if !allowed.is_empty() {
 		return e;
 	}
@@ -549,16 +583,19 @@ fn write_error(e: String, sid: Option<&str>, allowed: &[PathBuf]) -> String {
 	format!(
 		"{e}. Nothing is writable: {why} and the server was started without --image-out-dir. \
 		 The user has to restart the server with --image-out-dir DIR (a directory containing \
-		 the project); retrying with another path spelling will not help. Without output_path \
-		 the image is returned inline."
+		 the project); retrying with another path spelling will not help.{}",
+		match image {
+			true => " Without output_path the image is returned inline.",
+			false => "",
+		}
 	)
 }
 
-/// `output_path`'s description, naming the server's `--image-out-dir`s so
+/// `output_path`'s description (`what` it is for), naming the server's `--image-out-dir`s so
 /// an agent picks a path that will be accepted.
-fn output_path_doc(dirs: &[PathBuf]) -> String {
-	let mut d = String::from(
-		"Where to save the PNG: absolute, or relative to the first workspace root; must lie inside the client's roots or the server's --image-out-dir",
+fn output_path_doc(what: &str, dirs: &[PathBuf]) -> String {
+	let mut d = format!(
+		"{what}: absolute, or relative to the first workspace root; must lie inside the client's roots or the server's --image-out-dir",
 	);
 	if dirs.is_empty() {
 		d.push_str(" (none configured)");
@@ -570,40 +607,57 @@ fn output_path_doc(dirs: &[PathBuf]) -> String {
 	d
 }
 
+/// What a call asks for.
+enum Work<'a> {
+	/// `return`, and whether the alpha channel stays
+	Image(&'a Images, Job, &'a str, bool),
+	Music(&'a Music, Box<music::Job>),
+}
+
+/// The extension of the file `p`.
+fn ext(p: Option<&str>) -> String {
+	let e = p.and_then(|p| std::path::Path::new(p).extension());
+	e.map_or(String::new(), |e| e.to_string_lossy().to_lowercase())
+}
+
 fn call(
 	w: &mut dyn Write,
-	g: &Images,
+	g: Tools,
 	sid: Option<String>,
 	id: &Json,
 	params: &Json,
 	use_sse: bool,
 ) -> std::io::Result<()> {
 	let name = params.get("name").and_then(Json::as_str).unwrap_or("");
-	if name != "generate_image" && name != "edit_image" {
-		return reply(
-			w,
-			200,
-			"OK",
-			None,
-			&rpc_error(id, -32602, &format!("unknown tool {name:?}")),
-		);
-	}
 	let empty = Json::Obj(Vec::new());
 	let args = params.get("arguments").unwrap_or(&empty);
 	let token = params
 		.get("_meta")
 		.and_then(|m| m.get("progressToken"))
 		.cloned();
-	let job = match job_of(g, name, args) {
-		Ok(j) => j,
-		Err(e) => return reply(w, 200, "OK", None, &tool_error(id, &e)),
-	};
 	let want = args
 		.get("output_path")
 		.and_then(Json::as_str)
 		.map(str::to_string);
 	let ret = args.get("return").and_then(Json::as_str).unwrap_or("");
-	let transparent = job.transparent;
+	let work = match (name, g.images, g.music) {
+		("generate_image" | "edit_image", Some(g), _) => job_of(g, name, args).map(|j| {
+			let alpha = j.transparent;
+			Work::Image(g, j, ret, alpha)
+		}),
+		(music::TOOL, _, Some(m)) => {
+			let j = music::job_of(args, &ext(want.as_deref()));
+			j.map(|j| Work::Music(m, Box::new(j)))
+		}
+		_ => {
+			let e = rpc_error(id, -32602, &format!("unknown tool {name:?}"));
+			return reply(w, 200, "OK", None, &e);
+		}
+	};
+	let work = match work {
+		Ok(j) => j,
+		Err(e) => return reply(w, 200, "OK", None, &tool_error(id, &e)),
+	};
 
 	let mut sse = Sse {
 		w,
@@ -616,9 +670,14 @@ fn call(
 	let need_dirs = want.is_some();
 	if need_dirs {
 		allowed = roots(sid.as_deref(), &mut sse);
-		allowed.extend(g.cfg().out_dirs.iter().cloned());
-		if let Err(e) = images::out_path(g, want.as_deref(), &allowed, 0) {
-			return sse.finish(&tool_error(id, &write_error(e, sid.as_deref(), &allowed)));
+		allowed.extend(match &work {
+			Work::Image(g, ..) => g.cfg().out_dirs.clone(),
+			Work::Music(m, _) => m.cfg.out_dirs.clone(),
+		});
+		if let Err(e) = images::path_in(want.as_deref().unwrap_or(""), &allowed) {
+			let image = matches!(work, Work::Image(..));
+			let e = write_error(e, sid.as_deref(), &allowed, image);
+			return sse.finish(&tool_error(id, &e));
 		}
 	}
 
@@ -630,10 +689,21 @@ fn call(
 		.get_or_insert_with(HashMap::new)
 		.insert(rkey.clone(), cancel.clone());
 	let mut last = -1f64;
-	let total = 3.0 + 8.0;
 	let t0 = std::time::Instant::now();
-	let r = {
-		let cancel2 = cancel.clone();
+	let cancel2 = cancel.clone();
+	let mut report = |at: f64, total: f64, msg: &str| {
+		let Some(t) = &token else { return };
+		let n = format!(
+			"{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{{\"progressToken\":{},\"progress\":{at},\"total\":{total},\"message\":{}}}}}",
+			t.to_string(),
+			jstr(msg)
+		);
+		if sse.send(&n).is_err() {
+			// the client went away
+			cancel2.store(true, Ordering::Relaxed);
+		}
+	};
+	let mut image = |g: &Images, job: Job, report: &mut dyn FnMut(f64, f64, &str)| {
 		let mut progress = |stage: &str, i: usize, n: usize| {
 			let at = match stage {
 				s if s.starts_with("load") => {
@@ -656,19 +726,31 @@ fn call(
 			} else {
 				format!("{stage} ({:.0} s)", t0.elapsed().as_secs_f64())
 			};
-			if let Some(t) = &token {
-				let n = format!(
-					"{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{{\"progressToken\":{},\"progress\":{at},\"total\":{total},\"message\":{}}}}}",
-					t.to_string(),
-					jstr(&msg)
-				);
-				if sse.send(&n).is_err() {
-					// the client went away
-					cancel2.store(true, Ordering::Relaxed);
-				}
-			}
+			report(at, 3.0 + 8.0, &msg);
 		};
 		images::run(g, job, cancel.clone(), &mut progress)
+	};
+	let r = match work {
+		Work::Image(g, job, ret, alpha) => {
+			image(g, job, &mut report).map(|d| finish(g, &d, want.as_deref(), &allowed, ret, alpha))
+		}
+		Work::Music(m, j) => {
+			let out = images::path_in(want.as_deref().unwrap_or(""), &allowed);
+			let out = out.and_then(|p| match p.parent() {
+				Some(d) => std::fs::create_dir_all(d)
+					.map(|_| p.clone())
+					.map_err(|e| format!("{}: {e}", d.display())),
+				None => Ok(p),
+			});
+			out.and_then(|p| {
+				let mut progress = |at: f64, msg: &str| report(at, music::TOTAL, msg);
+				let text = music::run(m, &j, &p, &cancel, &mut progress)?;
+				Ok(Ok(format!(
+					"{{\"content\":[{{\"type\":\"text\",\"text\":{}}}],\"isError\":false}}",
+					jstr(&text)
+				)))
+			})
+		}
 	};
 	RUNNING
 		.lock()
@@ -676,10 +758,8 @@ fn call(
 		.get_or_insert_with(HashMap::new)
 		.remove(&rkey);
 	let msg = match r {
-		Ok(d) => match finish(g, &d, want.as_deref(), &allowed, ret, transparent) {
-			Ok(result) => rpc_result(id, &result),
-			Err(e) => tool_error(id, &e),
-		},
+		Ok(Ok(result)) => rpc_result(id, &result),
+		Ok(Err(e)) => tool_error(id, &e),
 		// a canceled request gets no response (the spec's SHOULD); a
 		// stream just ends
 		Err(_) if cancel.load(Ordering::Relaxed) && sse.stream => return sse.end(),
@@ -770,7 +850,15 @@ mod tests {
 			.collect();
 		let mut out = Vec::new();
 		let g = images::Images::new(images::qwen_image_test());
-		handle(&mut out, &g, "POST", &h, body.as_bytes()).unwrap();
+		let m = Music::new(music::MusicCfg {
+			card: PathBuf::new(),
+			out_dirs: Vec::new(),
+		});
+		let tools = Tools {
+			images: Some(&g),
+			music: Some(&m),
+		};
+		handle(&mut out, tools, "POST", &h, body.as_bytes()).unwrap();
 		String::from_utf8(out).unwrap()
 	}
 
@@ -794,7 +882,7 @@ mod tests {
 				.as_array()
 				.unwrap()
 				.len(),
-			2
+			3
 		);
 		let r = post(
 			r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
@@ -820,6 +908,16 @@ mod tests {
 			&[],
 		);
 		assert!(r.contains("absolute path"), "{r}");
+		let music = |a: &str, h: &[(&str, &str)]| {
+			let p = format!(
+				r#"{{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{{"name":"generate_music","arguments":{a}}}}}"#
+			);
+			post(&p, h)
+		};
+		let r = music(r#"{"description":"a","output_path":"a.mp3"}"#, &[]);
+		assert!(r.contains(".flac, .wav, .abc or .mid"), "{r}");
+		let r = music(r#"{"description":"a","output_path":"a.wav"}"#, &[]);
+		assert!(r.contains("--image-out-dir DIR"), "{r}");
 	}
 
 	/// A streamed call opens its stream at once, closes the connection (a

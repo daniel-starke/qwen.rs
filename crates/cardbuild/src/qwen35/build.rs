@@ -235,7 +235,7 @@ fn part(
 }
 
 /// The matrices `mats` of layer `l` in `fmt`, a delta-net's two small ones in int8.
-fn named(d: &Dims, l: usize, mats: Vec<Vec<f32>>, fmt: Format) -> Vec<Job> {
+pub(super) fn named(d: &Dims, l: usize, mats: Vec<Vec<f32>>, fmt: Format) -> Vec<Job> {
 	let job = |(m, w): (&Matrix, _)| {
 		let fmt = match m.name == "delta.a" || m.name == "delta.b" {
 			true => Format::I8,

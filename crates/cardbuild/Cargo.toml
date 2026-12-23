@@ -15,6 +15,7 @@ publish.workspace = true
 # reference forward, weights in the trellis code, the tokenizer, the
 # embedding, the n-gram table and the vision tower.
 [dependencies]
+gguf = { path = "../gguf" }
 quant = { path = "../quant" }
 offload = { path = "../offload" }
 tokenizer = { path = "../tokenizer" }

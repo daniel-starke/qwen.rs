@@ -235,7 +235,7 @@ impl Engine {
 		}
 		// (beside the weights, whose reads take longer)
 		let (w, emb) = std::thread::scope(|s| {
-			let emb = s.spawn(|| Embeds::read(&c.emb, d.vocab, d.w));
+			let emb = s.spawn(|| Embeds::read(&c.emb, d.vocab, d.w, true));
 			let w = files.load();
 			(w, emb.join())
 		});

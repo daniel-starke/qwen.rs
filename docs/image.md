@@ -98,8 +98,8 @@ config's `latents_mean` / `latents_std`.
 
 **Sampling** (Turbo) uses flow matching, Euler, CFG 1 (no negative pass) and the
 8 sigmas saved in `model_index.json` `sample_sigmas`, `1.0 0.978453 0.95418
-0.926626 0.89508 0.845148 0.704534 0.414568` (then 0), **plus one step at
-0.3 by default** (9 steps, see "Steps" below). The velocity form is
+0.926626 0.89508 0.845148 0.704534 0.414568` (then 0), by default **with a step at
+0.3 in place of the one at 0.895** (8 steps, see "Steps" below). The velocity form is
 `x_{i+1} = x_i + (s_{i+1} - s_i) * v(x_i, s_i)`, timestep fed as `s`
 (x1000 rounding as ComfyUI). The base model would use 40 steps with the
 dynamic exponential shift (`base_shift 0.5 @ 256`, `max_shift 0.9 @ 8192`
@@ -109,31 +109,52 @@ default.
 ### Steps
 
 `steps` (MCP and OpenAI requests, `--txt2img --steps N`,
-`imagegen::Options::steps`, `Schedule::for_steps`) works as follows. **0 / absent = 9**,
-the saved sigmas plus `REFINE_SIGMA` 0.3 inside the last interval, 8 =
-the saved schedule, 9 the default, and any other count (1-50) resamples the saved curve,
-terminal 0 included, piecewise linear in the step fraction.
+`imagegen::Options::steps`, `Schedule::for_steps`) works as follows. **0 / absent = the
+default**: 8 steps, the saved sigmas with `REFINE_SIGMA` 0.3 inside the last interval in place
+of 0.895. 8 = the saved schedule, 9 = the saved sigmas and 0.3, 7 and 6 = schedules for drafts
+(below), and any other count (1-50) resamples the saved curve, terminal 0 included, piecewise
+linear in the step fraction.
 `QWEN_IMAGE_SIGMAS=a,b,...` overrides the schedule (an experiment).
 
-Turbo's last saved sigma is 0.41, and that jump to 0 smooths fine texture
-away (waxy skin, soft fur and cobblestones). Measured at 1 MP, seed 42, a
-photo / a night street with lettering / a watercolor,
-detail = std of the luminance Laplacian, drift = RMS difference to the
-8-step image at 1/16 scale:
+Turbo's last saved sigma is 0.41. The jump from there to 0 leaves a fine regular dot pattern (skin,
+fur, plain sky) and smooths texture away. That is the model's, not the quantization's: with float
+weights the step at 0.3 changes an image by as much as with the trellis code (detail +3.3 and
++3.2 % on average, up to +13 % on skin), and the distance of the two sets is the same with and
+without it (LPIPS 0.029 and 0.028).
 
-| Schedule | Detail vs 8 | Drift | Look |
-|---|---|---|---|
-| 8 (saved) | baseline | baseline | clean, skin waxy |
-| 6 (0.978, 0.927 dropped) | -11 to +2 % | 0.04-0.10 | composition changes, worse |
-| **9 (+ 0.3)** | **+9 %** (photo) | **0.009** | **texture, nothing overdone** |
-| 9 (+ 0.2) | +5 to +10 % | 0.011-0.014 | skin slightly cracked |
-| 9 (+ 0.1) | +4 % (photo) | 0.009 | weaker |
-| 10 (+ 0.56, 0.2) | +9 to +15 % | 0.016-0.020 | as 9, slower |
-| 12 / 16 / 25 resampled | +8 to +28 % | 0.03-0.15 | another image, harsh from ~12, over-sharpened at 25 |
+The step does not need a ninth one. Between 1.0 and 0.85 the saved sigmas are 0.02 to 0.05
+apart, and leaving one of them out changes less than rounding does. Six of the gate's jobs, against
+the saved sigmas and 0.3 (LPIPS; the float noise is 0.031), detail = std of the luminance
+Laplacian, dots = energy at multiples of 1/16 cycles a pixel over that beside them (log2):
 
-The model card says other schedules are not evaluated, and the one published
-test of more steps (20 at 4 MP) "overcooks". Splitting only the last
-interval keeps every step the model was distilled on and the composition.
+| Schedule | Steps | LPIPS | Detail | Dots |
+|---|---|---|---|---|
+| saved + 0.3 | 9 | 0 | 0 | 0.36 |
+| saved | 8 | 0.063 | -4.2 % | **0.53** |
+| **without 0.895, + 0.3 (default)** | 8 | **0.012** | -0.5 % | 0.36 |
+| without 0.845 / 0.927 / 0.954 / 0.978, + 0.3 | 8 | 0.013 / 0.022 / 0.054 / 0.169 | -1.2 to +1.5 % | 0.36-0.37 |
+| without 0.927 and 0.845, + 0.3 | 7 | 0.029 | -1.4 % | 0.36 |
+| other two left out, + 0.3 | 7 | 0.039-0.056 | -0.4 to -2.6 % | 0.34-0.37 |
+| without 0.927, 0.895 and 0.705, + 0.3 | 6 | 0.072 | -5.1 % | 0.36 |
+
+**7 and 6 steps, for drafts without small text.** From 0.7 on the velocities follow from each other, so
+two steps that look ahead (`Schedule::ahead`: the velocity plus 0.21 to 0.3 times its difference to the last
+one) can stand for the default's last three. 7 steps keep the default's first five, 6 move them, since the
+velocities there cannot be predicted from those before. Against the default's images (the gate's 24 jobs for 7
+steps, its 19 without references for 6; the float noise is 0.031):
+
+| | LPIPS mean | worst | against the f16 reference (default 0.059) | transformer |
+|---|---|---|---|---|
+| 7 steps | 0.008 | 0.017 | 0.062 | -12 % |
+| 6 steps | 0.045 | 0.126 | - | -25 % |
+
+LPIPS does not see what 7 steps cost: **letters of about ten pixels fray, and now and then one becomes another**
+(on a label "Kinder" became "Kincher"), while headlines, larger text and photographs stay as they are. That is why
+they are not the default. A schedule has to be judged on pages with small print, at full size.
+
+A last step at 0.2 instead of 0.3 makes skin look slightly cracked, one at 0.1 does less. 12, 16 or 25
+resampled steps give another image, harsh from ~12 on and over-sharpened at 25. The model card
+says other schedules than the saved one are not evaluated.
 
 ## Interface
 
@@ -194,6 +215,9 @@ Client configuration:
 "command": "qcli", "args": ["--mcp-stdio", "http://localhost:8080"]
 ```
 
+A server with `--api-key` needs `"headers": {"Authorization": "Bearer KEY"}`
+beside the `url`, or `"--api-key", "KEY"` in the arguments of `--mcp-stdio`.
+
 ### OpenAI Images API
 
 `POST /v1/images/generations` `{prompt, n?, size?: "WxH"|"auto", seed?, steps?,
@@ -228,19 +252,19 @@ the same JSON with `images` as `data:` URLs) return
 
 Image generation is compute-bound throughout. At 1 MP (64 x 64 = 4096 target
 tokens), each step takes matmuls of 2 x 7.0e9 x 4096 = 57 TFLOP and attention of
-~9 TFLOP. The default 9 steps take ~590 TFLOP, plus the prefix (once) and the VAE decode.
+~9 TFLOP. The default 8 steps take ~530 TFLOP, plus the prefix (once) and the VAE decode.
 The discrete GPU runs all of it ("Card backend"); the cores tokenize, look up
 embeddings, resize images and submit.
 
 ## Speed and memory
 
 - **Prefix K/V once per image.** Text + reference rows run through the 32
-  blocks once, and every step runs only the target rows (9 steps x 4096 rows at
-  1 MP instead of 9 x (4096 + prefix)).
+  blocks once, and every step runs only the target rows (8 steps x 4096 rows at
+  1 MP instead of 8 x (4096 + prefix)).
 - No CFG pass (Turbo, CFG 1), so one transformer pass per step.
 - The text encoder needs no decode, no KV beyond the prompt, no lm_head.
-- Weights stay in RAM and pass through two slots in VRAM, so a job holds little
-  VRAM ("Card backend").
+- Weights stay in RAM and pass through two slots in VRAM. A job keeps the decoded layers that
+  fit there and gives everything back at its end ("Card backend").
 
 ## Reference forward (f32)
 
@@ -385,13 +409,16 @@ small matrices (`txt_in`, modulation, `img_in`, `proj_out`), and the VAE
 (`imagegen::qimage::cardvae`). The cores tokenize, look up embeddings, resize
 images and submit.
 
-**Weights stay in RAM and stream.** The text encoder's and the transformer's
+**Weights stay in RAM and stream.** A load reads four layers at a time, and the small matrices beside them.
+The text encoder's and the transformer's
 layers (`imagegen::card::Layers`) sit in pages the card has imported and pass
 through two slots in VRAM, a layer's uploaded while the layer before computes.
 So the model holds no VRAM between jobs and little during one, which is what
 lets it run next to a chat model under the process' cap; a chat model in the
 same process gives slots for experts back before an image job and takes them
-again afterwards (`server::Engine::release_devices`).
+again afterwards (`server::Engine::release_devices`). The transformer goes over its layers once
+a step: as many decoded ones as fit into the VRAM left (all 32 when the model runs alone, 7 GB)
+stay there for the job, the others come up again every step. The image is the same either way.
 
 **Trellis code.** The layers' matrices are in the trellis code
 (`cardbuild::qwen4::trellis`), 4 bits a weight, or 8 where the accuracy needs it:
@@ -400,8 +427,7 @@ own and has a scale per code, chosen by the code's error within its levels and
 by what is cut off at their ends; with the root mean square alone, or one ratio
 of the two scales for a whole matrix, the few rows with heavy tails dominate the
 error. Rows of weights and the activations are transformed by Hadamard matrices
-of 4096 (`had.glsl`). The kernel (`mul.glsl`) decodes to f16 cooperative
-matrices and sums in f32.
+of 4096 (`had.glsl`, `pre.glsl`).
 
 **Build** (`imagegen::qimage::cardbuild`). The checkpoint's own weights, as f16
 through the same kernels, draw 14 calibration images (edits of earlier ones
@@ -412,51 +438,85 @@ tokens have activations thousands of times the others', which otherwise decide
 the rounding alone and make the moments' factorization fail. A layer's file
 appears once it is whole, and a build goes on after the last one.
 
+**Products.** The card multiplies f16 matrices into f32 sums at half the rate of f16 sums and a
+quarter of int8 matrices into int32 ones. What a product takes depends on how many positions
+there are:
+
+- **From 512 positions on a layer is decoded as a whole first**, into a buffer. The
+  transformer's weights become int8 with a scale a row (`dec_i.glsl`) and so do its activations
+  (`pre.glsl`: the modulated norm with the gated residual before it, or the SwiGLU, or the
+  attention's result; the Hadamard transform; the rounding, all in one pass over a row). The
+  product (`mul_i.glsl`) is exact and gives f16.
+- The text encoder's activations have outliers that cost int8 twice the error, so it takes f16
+  weights and activations (`mul_f.glsl`): sums over 64 elements in f16, those in f32. The
+  checkpoint's own weights (the gate's reference) are not transformed and keep f32 sums.
+- Prompts of fewer positions take a kernel that decodes what it multiplies (`mul.glsl`).
+
+A workgroup shares its activations through shared memory, **each tile of a cooperative matrix in one
+piece there**: rows 128 bytes apart are all in the same bank, and loading a tile takes eight times as
+long. Workgroups that read the same rows of weights follow each other over 2048 positions (4096 for int8
+rows of 4096 elements), so the weights come from the L2 cache.
+
+**Attention** (`dit_att.glsl`). One pass over the keys with sums relative to the largest score so far.
+Scores, weights and sums stay in registers (the lanes 4j to 4j + 3 hold the same rows of a
+matrix, which `tests/card_attention.rs` checks), the keys and values are staged as above.
+Queries and keys are int8 with a scale a row, their 128 channels transformed by a Hadamard matrix
+(`dit_qkv.glsl`), without which the rounding raises a step's velocity error to 1.7e-2; the values
+are f16.
+
 **The prefix' keys and values** stay in VRAM if they fit there, else in RAM,
 from where a layer's come up with its weights: an edit with 10 references of
-1 MP has 24 GB of them.
+1 MP has 16 GB of them.
 
-**VAE.** Every map in VRAM (f32), convolutions as GEMMs over gathered taps on
-f16 cooperative matrices with f32 sums, with the RMS norm + SiLU, the 2x
-upsampling, bias and residual applied inside; the mid block's attention f32; the
-latents' normalization folded into `post_quant_conv` / `quant_conv`. Weights f16,
-uploaded per convolution.
+**VAE.** Every map in VRAM (f32). A convolution is a pass that writes its input to a padded f16 map with the
+RMS norm + SiLU applied (`vae_act.glsl`), and a product over the taps gathered from it with the 2x
+upsampling, bias and residual inside (`vae_mm.glsl`, tiles and sums as above); the few with other
+channel counts take one kernel that does it all (`vae_conv.glsl`). The mid block's attention
+(`vae_att.glsl`) is one head of 1152 channels: eight subgroups have an eighth of them each, for the scores,
+which add up through shared memory, and for the values; the latents' normalization is folded into `post_quant_conv` / `quant_conv`. A half's weights go up
+at once for its run; the decoder's are read from the checkpoint while the first image denoises.
 
 A map too large for one allocation (from 1.5 MP on) goes through the decoder's last
 two blocks in bands of rows with 16 rows more on either side than their
 convolutions reach.
 
-**Many positions, few positions.** The product's kernel decodes a weight again for
-every tile of positions. From 512 positions on a layer is decoded to f16 as a whole
-first, into a buffer all layers share, and the product reads that, in tiles of
-128 positions: 2.6x as fast for a step at 1 MP. Prompts keep the direct kernel.
-
 | | card |
 |---|---|
-| 1 MP text to image, after the load | 16.7 s (15 s from the second job on) |
-| of it: text encoder / transformer, 9 steps / VAE | 0.2 / 12.7 / 1.8-2.3 s |
-| energy (package and discrete GPU) | 4.0 kJ |
-| edit at 1 MP with 1 / 2 / 3 references | 22 / 29 / 37 s |
-| edit with 10 references of 1 MP (40.9k rows of prefix) | 148 s |
-| 2048x2048 | 98 s, 23.7 kJ |
-| VRAM during a job, 1 MP / 4 MP / 10 references | 2.1 / 2.7 / 5.5 GB for the transformer |
-| weights in RAM; load | 14.2 GB; 5 s |
+| 1 MP text to image, after the load | **3.8 s, 1.07 kJ** (package and discrete GPU) |
+| of it: text encoder / transformer, 8 steps / VAE | 0.2 / 3.1 / 0.4 s |
+| next to Qwen4-35B-A3B, once loaded | 3.9 s |
+| 512x512 | 1.4 s, 0.31 kJ |
+| 2048x2048 | 18.7 s, 5.8 kJ |
+| edit at 1 MP with 1 / 2 / 3 references | 5.5 / 6.9 / 8.4 s, 1.4 / 1.8 / 2.3 kJ |
+| edit with 10 references of 1 MP (40.9k rows of prefix) | 23 s, 6.1 kJ |
+| a step at 512x512 / 1 MP / 4 MP | 0.08 / 0.35 / 2.07 s |
+| VRAM during a job, least / what it takes when it is free | 2 / 9-14 GB |
+| weights in RAM; load | 14.2 GB; 2 s (files in the system's cache) |
+
+A step at 1 MP: products 71 %, attention 17 %, everything else 12 %; at 4 MP products 48 %, attention
+44 %. Edits with many references are bound by attention. The products and the attention run at the
+card's power limit.
 
 **Accuracy** (the gate of "Checks"; 24 jobs at 1 MP, LPIPS against the f16 reference):
 
 | | mean | worst | text read back |
 |---|---|---|---|
 | bf16 arithmetic, the float noise | 0.031 | 0.175 | 1.00 |
-| **trellis code, 8 bits** | **0.040** | 0.164 | 1.00 |
+| **trellis code, 8 bits, int8 products (the default)** | **0.059** | 0.194 | 1.00 |
+| the same with 9 steps, as the reference | 0.061 | 0.187 | 1.00 |
+| trellis code, 8 bits, f16 products with f32 sums, 9 steps | 0.040 | 0.164 | 1.00 |
 | text encoder at 4 bits, transformer at 8 (6 jobs) | 0.135 | 0.261 | - |
 | transformer at 4 bits, text encoder at 8 (6 jobs) | 0.198 | 0.283 | - |
 
 (The last two with one ratio of scales for a matrix. On their six jobs bf16 is at
 0.045 and the set at 0.052.) So every matrix has both codes.
-`qimage_stageref check s512 --free`: text encoder output 1.6e-2, velocity 0.95e-2 to
-1.33e-2, image 36.7 dB; with the f16 weights
-1.6e-3, 2.0e-4 to 5.7e-4, 54.9 dB, which is why these serve as the gate's
+`qimage_stageref check s512 --free`: text encoder output 1.6e-2, velocity 1.1e-2 to
+1.4e-2, image 37 dB; with the f16 weights
+1.3e-3, 1.9e-4 to 6.4e-4, 55.8 dB, which is why these serve as the gate's
 reference.
+
+The gate looks at whole images. Faces of a few dozen pixels (2 x 2 latent pixels) come out malformed at
+times, with the float weights as well; draw larger images for them.
 
 ## Rejected
 
@@ -484,6 +544,15 @@ to different keys, and the target's own keys (9 % of them) take 62 % of the
 weight. The predictor at 64 query rows has kept share 0.80 / 0.95 / 0.99 ->
 density 0.44 / 0.49 / 0.58, output error 2.3e-1 / 1.4e-1 / 9.3e-2 (int8
 attention's own 1e-2), for a masked kernel only 13-29 % faster than dense.
+
+**Int8 queries and keys as they are**, without the transform of their channels: one step's velocity error rises to
+1.7e-2, and the free image loses 5 dB. **Int8 activations in the text encoder**
+double its error.
+
+**Int8 values in the attention** (weights rounded relative to the largest one of every 32 keys): 12 % slower. The tensor
+units take half the time, but turning the integer sums into floats takes more than that.
+
+**The saved schedule** (8 steps ending at 0.41): as fast as the default, with the dot pattern ("Steps").
 
 ## Checks
 
@@ -513,7 +582,9 @@ qimage_gate OUT/image.card GOT --refs REF
 python crates/imagegen/scripts/gate.py REF NOISE GOT --lpips WEIGHTS --read http://127.0.0.1:8080
 ```
 
-`examples/cardbench.rs` times a step alone. `QWEN_IMAGE_ONE=te.gu,dit.down:4-9,..` leaves
+`examples/cardbench.rs` times a step and the decoder alone, with `QWEN_CARD_SHARES=1` by kernel;
+`examples/kernbench.rs` times a kernel's `.spv` files against each other. Check an edit whose reference is not square too: its latents (78 x 52)
+are no multiple of the kernels' tiles. `QWEN_IMAGE_ONE=te.gu,dit.down:4-9,..` leaves
 second codes out, to find what needs them.
 
 Reference tensors for the gates come from diffusers in ComfyUI's embedded
