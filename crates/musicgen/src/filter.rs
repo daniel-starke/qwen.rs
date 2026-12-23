@@ -303,7 +303,10 @@ mod tests {
 	#[test]
 	fn repeating_noise_alone_is_exchanged() {
 		use crate::{HOP, SAMPLES};
-		let mut g = cardbuild::gpu::Gpu::new().unwrap();
+		let Ok(mut g) = cardbuild::gpu::Gpu::new() else {
+			eprintln!("no card: skipped");
+			return;
+		};
 		let f = Filter::load(&g.card().clone()).unwrap();
 		let x = sound(300);
 		let mut y = x.clone();
