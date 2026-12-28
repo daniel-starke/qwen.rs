@@ -29,8 +29,8 @@ pub const HEAD: usize = 80;
 pub const ROWS: usize = 64;
 
 /// How rows or columns are spread: each group of so many gets room for so many.
-type Room = (usize, usize);
-const DENSE: Room = (1, 1);
+pub(crate) type Room = (usize, usize);
+pub(crate) const DENSE: Room = (1, 1);
 
 /// `w` `[n][k]` with zeros behind each group of rows and of columns.
 fn spread(w: &[f32], k: usize, rows: Room, cols: Room) -> Vec<f32> {
@@ -48,7 +48,13 @@ fn spread(w: &[f32], k: usize, rows: Room, cols: Room) -> Vec<f32> {
 }
 
 /// The matrix `w` of rows of `k` and its bias.
-fn mat(name: &str, (w, b): (&[f32], &[f32]), k: usize, rows: Room, cols: Room) -> [Tensor; 2] {
+pub(crate) fn mat(
+	name: &str,
+	(w, b): (&[f32], &[f32]),
+	k: usize,
+	rows: Room,
+	cols: Room,
+) -> [Tensor; 2] {
 	let (w, b) = (spread(w, k, rows, cols), spread(b, 1, rows, DENSE));
 	let mut h = vec![0u16; w.len()];
 	quant::f32_to_f16_slice(&w, &mut h);
@@ -63,7 +69,7 @@ fn mat(name: &str, (w, b): (&[f32], &[f32]), k: usize, rows: Room, cols: Room) -
 	]
 }
 
-fn norm(name: &str, w: &[f32], b: &[f32]) -> Tensor {
+pub(crate) fn norm(name: &str, w: &[f32], b: &[f32]) -> Tensor {
 	Tensor::f32(name, &[2, w.len()], &[w, b].concat())
 }
 

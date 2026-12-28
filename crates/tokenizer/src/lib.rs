@@ -1,17 +1,42 @@
 //! The tokenizer of the qwen.rs project, read from a checkpoint's
-//! `tokenizer.json`: byte-level BPE (GPT-2 style) with the `qwen35`
+//! `tokenizer.json`: byte-level BPE (GPT-2 style) with the file's own
 //! pre-tokenizer, plus special-token handling and Qwen3.8's chat template.
-//! Qwen4's chat format: [`qwen4`]; what each family is as data: [`chat`].
+//! Qwen4's chat format: [`qwen4`], Muse-Glimmer's: [`muse`]; what each family
+//! is as data: [`chat`]. A vocabulary of SentencePiece's, which works another
+//! way: [`pieces`].
 //!
-//! Reference: llama.cpp `src/llama-vocab.cpp`
-//! (`LLAMA_VOCAB_PRE_TYPE_QWEN35` regex + `LLAMA_VOCAB_TYPE_BPE` byte-level
-//! encoding).
+//! Reference: Hugging Face `tokenizers` on the same file
+//! (`tests/ids_reference.py`).
 
 use std::collections::HashMap;
 
 pub mod chat;
 mod hfjson;
+pub mod muse;
+pub mod pieces;
 pub mod qwen4;
+
+/// The pre-tokenizer of Qwen3.8, for a vocabulary that comes without one
+/// (`qwen35` in llama.cpp's `src/llama-vocab.cpp`).
+const QWEN_SPLIT: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+
+/// The pattern in the files of the image models and of ACE Music's language
+/// model. It parts combining marks from their letters. Those models are read
+/// with [`QWEN_SPLIT`] all the same, which does not (text without such marks has
+/// the same tokens): the image builds cut their calibration texts by these
+/// tokens, so another pattern is another calibration.
+const MARKS_APART: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+
+/// A pre-tokenizer's pattern, compiled. The contractions, the only part of these
+/// patterns that ignores case, are spelled out: the Unicode tables of all
+/// letters' cases stay out of the binary. (The long s is an s.)
+fn splitter(pattern: &str) -> Result<fancy_regex::Regex, String> {
+	let p = pattern.replace(
+		"(?i:'s|'t|'re|'ve|'m|'ll|'d)",
+		"(?:'[sS\u{17f}]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])",
+	);
+	fancy_regex::Regex::new(&p).map_err(|e| format!("pre-tokenizer {pattern}: {e}"))
+}
 
 /// GPT-2 byte-level translation: maps each of the 256 byte values to a unique
 /// printable Unicode code point so that BPE can operate on single "characters"
@@ -67,7 +92,8 @@ enum Segment {
 impl Tokenizer {
 	/// The tokenizer of a Hugging Face `tokenizer.json` (and the
 	/// `tokenizer_config.json` beside it, for the EOS token), as shipped with
-	/// a checkpoint. The token types come from `added_tokens`: `special: true` is
+	/// a checkpoint, but for a normalizer: text is taken as it is. The token
+	/// types come from `added_tokens`: `special: true` is
 	/// CONTROL (hidden on decode), `special: false` (`<tool_call>`,
 	/// `<think>`, …) USER_DEFINED.
 	pub fn from_hf_json(path: &std::path::Path) -> Result<Tokenizer, String> {
@@ -80,9 +106,25 @@ impl Tokenizer {
 		let id_of = |s: &str| hf.vocab.iter().position(|v| v == s).map(|i| i as u32);
 		let eos = id_of(&eos_name).ok_or_else(|| format!("eos token {eos_name} not in vocab"))?;
 		debug_assert_eq!(hf.types.len(), n);
-		let t = Self::from_parts(hf.vocab, hf.merges, Some(hf.types), eos, eos, false, None)?;
+		let bos = match &hf.bos {
+			None => None,
+			Some(b) => Some(id_of(b).ok_or_else(|| format!("bos token {b} not in vocab"))?),
+		};
+		let t = Self::from_parts(
+			hf.vocab,
+			hf.merges,
+			Some(hf.types),
+			eos,
+			bos.unwrap_or(eos),
+			bos.is_some(),
+			None,
+		)?;
 		Ok(Tokenizer {
 			whole: hf.ignore_merges,
+			pretok: match hf.split.as_deref() {
+				None | Some(MARKS_APART) => t.pretok,
+				Some(p) => splitter(p)?,
+			},
 			..t
 		})
 	}
@@ -182,11 +224,6 @@ impl Tokenizer {
 			.filter_map(|s| token_to_id.get(s).copied())
 			.collect();
 
-		let pretok = fancy_regex::Regex::new(
-			r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
-		)
-		.map_err(|e| format!("pretokenizer regex: {e}"))?;
-
 		Ok(Tokenizer {
 			vocab,
 			token_to_id,
@@ -200,7 +237,7 @@ impl Tokenizer {
 			bos,
 			add_bos,
 			unk,
-			pretok,
+			pretok: splitter(QWEN_SPLIT)?,
 		})
 	}
 
@@ -271,7 +308,7 @@ impl Tokenizer {
 		out
 	}
 
-	/// Pre-tokenize one normal-text segment into pieces (the qwen35 regex).
+	/// Pre-tokenize one normal-text segment into pieces.
 	fn pretokenize(&self, text: &str) -> Vec<String> {
 		let mut out = Vec::new();
 		for m in self.pretok.find_iter(text).flatten() {
@@ -311,7 +348,10 @@ impl Tokenizer {
 		word
 	}
 
-	/// Encode `text` to a sequence of token ids.
+	/// Encode `text` to a sequence of token ids, behind the BOS token if the
+	/// model's texts begin with one (Muse-Glimmer's). A piece from the middle of
+	/// a prompt goes through [`Tokenizer::encode_segments`] or
+	/// [`Tokenizer::encode_plain`], which add none.
 	pub fn encode(&self, text: &str) -> Vec<u32> {
 		let mut ids = Vec::new();
 		if self.add_bos {
@@ -820,10 +860,7 @@ mod tests {
 			bos: 0,
 			add_bos: false,
 			unk: None,
-			pretok: fancy_regex::Regex::new(
-				r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
-			)
-			.unwrap(),
+			pretok: splitter(QWEN_SPLIT).unwrap(),
 		}
 	}
 
@@ -1105,6 +1142,57 @@ mod chat_tests {
 			got,
 			include_str!("../tests/data/think_xhigh_nosystem_prompt.txt")
 		);
+	}
+
+	/// The ids of Hugging Face `tokenizers` on the texts of a file that
+	/// `tests/ids_reference.py` writes, for the tokenizer it names
+	/// (`QWEN_TEST_TOKENIZER_IDS`, skipped without it), and the texts back from them.
+	#[test]
+	fn ids_match_the_reference() {
+		use hfjson::J;
+		let Ok(path) = std::env::var("QWEN_TEST_TOKENIZER_IDS") else {
+			eprintln!("ids_match_the_reference: skipped (needs QWEN_TEST_TOKENIZER_IDS)");
+			return;
+		};
+		let j = hfjson::parse(&std::fs::read_to_string(path).unwrap()).unwrap();
+		let (Some(J::Str(tk)), Some(J::Arr(cases))) = (j.get("tokenizer"), j.get("cases")) else {
+			panic!("not a file of ids_reference.py");
+		};
+		let tk = Tokenizer::from_hf_json(std::path::Path::new(tk)).unwrap();
+		let (mut n, mut wrong, mut secs) = (0, Vec::new(), 0.0);
+		for c in cases {
+			let J::Arr(c) = c else { panic!("not a case") };
+			let [J::Str(text), J::Arr(want)] = &c[..] else {
+				panic!("not a text and its ids")
+			};
+			let want: Vec<u32> = want
+				.iter()
+				.map(|i| match i {
+					J::Num(n) => *n as u32,
+					_ => panic!("not an id"),
+				})
+				.collect();
+			let t = std::time::Instant::now();
+			let got = tk.encode(text);
+			secs += t.elapsed().as_secs_f64();
+			n += want.len();
+			if got != want {
+				let at = got.iter().zip(&want).take_while(|(a, b)| a == b).count();
+				let show = |ids: &[u32]| {
+					let r = at.min(ids.len())..(at + 6).min(ids.len());
+					format!("{:?} {:?}", &ids[r.clone()], tk.decode(&ids[r], false))
+				};
+				wrong.push(format!("{} instead of {}", show(&got), show(&want)));
+			}
+			let own = &got[usize::from(tk.add_bos)..];
+			assert_eq!(&tk.decode(own, false), text);
+		}
+		eprintln!(
+			"{n} tokens in {secs:.2} s, {} of {} texts differ",
+			wrong.len(),
+			cases.len()
+		);
+		assert!(wrong.is_empty(), "{:#?}", &wrong[..wrong.len().min(40)]);
 	}
 
 	/// The six USER_DEFINED tokens must survive a round trip **as single ids**,

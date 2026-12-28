@@ -227,7 +227,12 @@ pub const KNOBS: &[Knob] = &[
 		"at load: dflash or mtp loads only that drafter, none neither",
 	),
 	k("QWEN_GPU_RECOVER_SECS", "15", Arch::Chat, "seconds to retry loading after a lost device"),
-	k("QWEN_PREFILL_EARLY", "48", Arch::Qwen4, "experts a short prefill uploads ahead per layer"),
+	k(
+		"QWEN_PREFILL_EARLY",
+		"by the length",
+		Arch::Qwen4,
+		"experts a short prefill uploads ahead per layer",
+	),
 	k("QWEN_CARD_SHARES", "unset", Arch::All, "1: the card's time per kernel"),
 	k("QWEN_NPU_TIMING", "unset", Arch::Chat, "1: prefill steps and a request timeline per request (server)"),
 	k("QWEN_ENGINE_LIVE", "on", Arch::Chat, "0: restore a checkpoint for every request (server)"),
@@ -252,8 +257,8 @@ pub const KNOBS: &[Knob] = &[
 		Arch::Qwen35,
 		Some(Tune {
 			start: None,
-			full: &["3", "4", "5", "7"],
-			quick: &["3", "5", "7"],
+			full: &["3", "4", "5", "7", "10", "15"],
+			quick: &["3", "5", "7", "15"],
 		}),
 		"DFlash2 drafts per step at most; 0: none",
 	),
@@ -267,6 +272,8 @@ pub const KNOBS: &[Knob] = &[
 	k("QWEN_CACHE_WRITE_GB_DAY", "64", Arch::Chat, "GB the disk tier writes per day at most"),
 	k("QWEN_CACHE_WAIT", "30", Arch::Chat, "seconds a request waits for a state another one stores"),
 	k("QWEN_PROGRESS", "unset", Arch::All, "1: --progress"),
+	// text recognition
+	k("QWEN_PDFIUM", "beside qcli", Arch::All, "pdfium's library, which draws the pages of PDF files"),
 	// image generation
 	k("QWEN_IMAGE_TIMING", "unset", Arch::Image, "1: per-stage times and memory"),
 	k("QWEN_IMAGE_SIGMAS", "unset", Arch::Image, "the denoising sigmas as given"),

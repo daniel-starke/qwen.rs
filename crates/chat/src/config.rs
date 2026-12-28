@@ -1,4 +1,5 @@
-//! The card file of a build (`model.card`): `arch = qwen4`, or `qwen35` for Qwen3.8-27B, then
+//! The card file of a build (`model.card`): `arch = qwen4`, `qwen35` for Qwen3.8-27B, or `muse` for
+//! Muse-Glimmer-1.5-30B, then
 //!
 //! | key | value |
 //! |---|---|
@@ -7,7 +8,7 @@
 //! | `emb` | the token embeddings |
 //! | `tokenizer` | directory of `tokenizer.json` |
 //! | `mtp` | the MTP layer, for drafts (optional) |
-//! | `dflash` | the DFlash2 drafter (optional, `qwen35` only) |
+//! | `dflash` | the DFlash2 drafter (optional, not `qwen4`) |
 //! | `vision` | the vision tower, for images (optional) |
 //! | `loop` | how the middle layers are entered, for a model that runs them more than once (optional, `qwen35` only) |
 //! | `gpu` | part of the adapter's name (default: the first discrete GPU) |
@@ -30,6 +31,8 @@ pub enum Arch {
 	Qwen4,
 	/// a plain residual with dense feed-forward parts ([`crate::qwen35`])
 	Qwen35,
+	/// the same engine, for Muse-Glimmer-1.5-30B
+	Muse,
 }
 
 impl Arch {
@@ -41,6 +44,7 @@ impl Arch {
 			Ok(cardbuild::cardfile::Kind::Qwen35 | cardbuild::cardfile::Kind::Gguf) => {
 				Some(Arch::Qwen35)
 			}
+			Ok(cardbuild::cardfile::Kind::Muse) => Some(Arch::Muse),
 			_ => None,
 		}
 	}
@@ -56,6 +60,10 @@ impl Arch {
 			Arch::Qwen35 => (
 				&["weights", "emb", "tokenizer"],
 				&["mtp", "dflash", "vision", "loop", "gpu"],
+			),
+			Arch::Muse => (
+				&["weights", "emb", "tokenizer"],
+				&["dflash", "vision", "gpu"],
 			),
 		}
 	}
@@ -85,6 +93,7 @@ impl Config {
 		let arch = match cardbuild::cardfile::kind(path)? {
 			cardbuild::cardfile::Kind::Qwen4 => Arch::Qwen4,
 			cardbuild::cardfile::Kind::Qwen35 => Arch::Qwen35,
+			cardbuild::cardfile::Kind::Muse => Arch::Muse,
 			cardbuild::cardfile::Kind::Image => return Err(format!("{path}: an image model")),
 			cardbuild::cardfile::Kind::Music => return Err(format!("{path}: a music model")),
 			cardbuild::cardfile::Kind::Gguf => {
@@ -223,9 +232,12 @@ mod tests {
 			assert!(Config::parse(s).unwrap_err().contains(e), "{t}");
 		}
 		// every key an arch declares is read
-		for arch in [Arch::Qwen4, Arch::Qwen35] {
+		for (arch, name) in [
+			(Arch::Qwen4, "qwen4"),
+			(Arch::Qwen35, "qwen35"),
+			(Arch::Muse, "muse"),
+		] {
 			let (needs, may) = arch.keys();
-			let name = ["qwen4", "qwen35"][(arch == Arch::Qwen35) as usize];
 			let mut t = format!("arch = {name}\n");
 			for k in needs.iter().chain(may) {
 				t += &format!("{k} = {k}\n");

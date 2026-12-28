@@ -1,5 +1,5 @@
 //! The file that names a build's parts: `key = value` lines, `#` comments. Its
-//! contents say what it is ([`kind`]): `arch = qwen4` or `qwen35` a chat model
+//! contents say what it is ([`kind`]): `arch = qwen4`, `qwen35` or `muse` a chat model
 //! (`model.card`, read by `chat::config`), `arch = music` a music model (`music.card`, read by
 //! `musicgen`), a `checkpoint` line without an `arch` an image model (`image.card`, read by
 //! `imagegen`). A GGUF is a chat model of its own
@@ -17,6 +17,8 @@ pub enum Kind {
 	Qwen4,
 	/// A chat model with a plain residual and dense feed-forward parts (`arch = qwen35`).
 	Qwen35,
+	/// Muse-Glimmer-1.5-30B ([`crate::muse`]), a chat model with attention only (`arch = muse`).
+	Muse,
 	/// An image model; which one its checkpoint says.
 	Image,
 	/// A music model.
@@ -67,11 +69,12 @@ pub fn kind(path: impl AsRef<Path>) -> Result<Kind, String> {
 	match (key("arch"), key("checkpoint")) {
 		(Some("qwen4"), _) => Ok(Kind::Qwen4),
 		(Some("qwen35"), _) => Ok(Kind::Qwen35),
+		(Some("muse"), _) => Ok(Kind::Muse),
 		(Some("music"), _) => Ok(Kind::Music),
 		(Some(a), _) => Err(format!("{}: unknown arch {a}", path.display())),
 		(None, Some(_)) => Ok(Kind::Image),
 		(None, None) => Err(format!(
-			"{}: neither a chat model (arch = qwen4 or qwen35) nor one for music (arch = music) or images (checkpoint = ...)",
+			"{}: neither a chat model (arch = qwen4, qwen35 or muse) nor one for music (arch = music) or images (checkpoint = ...)",
 			path.display()
 		)),
 	}
@@ -114,6 +117,7 @@ mod tests {
 		for (t, k) in [
 			("arch = qwen4\nweights = .", Ok(Kind::Qwen4)),
 			("# 27B\narch = qwen35\n", Ok(Kind::Qwen35)),
+			("arch = muse\nweights = .", Ok(Kind::Muse)),
 			("checkpoint = ck\nte = te\n", Ok(Kind::Image)),
 			("arch = music\ncheckpoint = ck\n", Ok(Kind::Music)),
 			("arch = llama\n", Err("unknown arch llama")),

@@ -15,6 +15,8 @@ use crate::config::{Arch, Config};
 const QWEN35_RATE: f64 = 1500.0;
 /// Loyal-6GB's.
 const LOYAL_RATE: f64 = 2000.0;
+/// Muse-Glimmer-1.5-30B's.
+const MUSE_RATE: f64 = 2500.0;
 
 /// The model of a card file.
 #[derive(Debug, Clone)]
@@ -62,6 +64,7 @@ impl Model {
 		let trained = n.ok_or_else(|| er("no max_position_embeddings".into()))? as usize;
 		let (name, chat, rate) = match config.arch {
 			Arch::Qwen35 => (cardbuild::QWEN35_NAME, Family::Qwen38, QWEN35_RATE),
+			Arch::Muse => (cardbuild::MUSE_NAME, Family::Muse, MUSE_RATE),
 			Arch::Qwen4 => {
 				let kind = c.get("model_type").and_then(|v| v.str());
 				let m = MODELS.iter().find(|m| Some(m.kind) == kind);

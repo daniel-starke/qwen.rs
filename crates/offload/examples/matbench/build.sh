@@ -49,4 +49,8 @@ g tern_c3s tern_c3 -DSM
 g tern_c3b tern_c3 -DSB
 g tern_c3h tern_c3h
 g tern_c3p tern_c3h -DPF
+# NVFP4 (nv.rs)
+g nv_gemv nv_gemv
+g nv_gemv_f nv_gemv -DXF
+g nv_gemm nv_gemm
 . ../../../../scripts/spvhash.sh

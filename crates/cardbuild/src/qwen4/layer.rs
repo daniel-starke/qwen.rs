@@ -9,6 +9,8 @@
 //! | `NAME` `U8` `[n][k / 2]`, `NAME.scale` `F32` `[n]` | a dense matrix in the trellis code ([`trellis::follow_dense`]), packed as `experts` |
 //! | `NAME.2` `U8` `[n][k / 2]`, `NAME.scale2` `F32` `[n]` | with it: a second code of what the first one leaves over, its scales relative to the first one's |
 //! | `NAME` `F32` | a vector or a small matrix; norm weights as `1 + w` |
+//! | `HC.gain` `F32` `[4 w]` | what the mix of the hyper-connection `HC` multiplies the normed streams with ([`super::weights::matrices`]). Files without one have ones; those with one have another format's name ([`is`]), so that a program that does not know it refuses them |
+//! | `attn.k_mean` `F32` `[2][256]` | what the engine takes off the keys of either head before it rounds them; files without it: nothing |
 //!
 //! `experts` comes first and starts on a page, so an expert is one run of
 //! whole pages: the same bytes on disk, in RAM and in VRAM. Its gate and up
@@ -34,7 +36,7 @@ use super::cal::Inputs;
 use super::file::{self, Tensor};
 use super::trellis;
 use super::weights::{Coded, Mat, Routed};
-use crate::flash::refm::{Act8, Attn, Delta, Dims, Hc, Layer, Mixer, Moe, Mtp, Ple};
+use crate::flash::refm::{Act8, Attn, Delta, Dims, Hc, Layer, Mixer, Moe, Mtp, Ple, DA};
 use crate::gptq;
 use crate::st::Checkpoint;
 
@@ -130,6 +132,7 @@ pub fn dense(l: &mut Layer, f: &mut Visit) -> Result<(), String> {
 				let k = v.len();
 				f(n, Input::None, k.max(1), v)?;
 			}
+			f(K_MEAN, Input::None, DA, &mut m.kmean)?;
 		}
 	}
 	hc("moe_hc", Input::MidM, &mut l.hc_m, f)?;
@@ -149,8 +152,13 @@ pub fn hc(n: &str, mid: Input, h: &mut Hc, f: &mut Visit) -> Result<(), String> 
 	if let Some(i) = &mut h.inject {
 		f(&format!("{n}.inject"), Input::None, hcw, i)?;
 	}
-	Ok(())
+	f(&format!("{n}{GAIN}"), Input::None, hcw, &mut h.gain)
 }
+
+/// What the name of a [`Hc::gain`] ends with.
+pub const GAIN: &str = ".gain";
+/// The name of [`Attn::kmean`].
+pub const K_MEAN: &str = "attn.k_mean";
 
 fn empty_hc(d: Dims, inject: bool) -> Hc {
 	Hc {
@@ -159,6 +167,7 @@ fn empty_hc(d: Dims, inject: bool) -> Hc {
 		down: Vec::new(),
 		up: Vec::new(),
 		inject: inject.then(Vec::new),
+		gain: Vec::new(),
 	}
 }
 
@@ -190,6 +199,7 @@ fn empty(d: Dims, attn: bool, ple: bool) -> Layer {
 				wi: v(),
 				iqn: v(),
 				ikn: v(),
+				kmean: v(),
 				turns: None,
 			})
 		} else {
@@ -370,6 +380,15 @@ pub fn experts(d: &Dims, ex: &Routed, i: &Inputs) -> Result<Vec<Tensor>, String>
 	])
 }
 
+/// Behind the name of a format whose files have [`Hc::gain`]s.
+const BALANCED: &str = "-balanced";
+
+/// Whether the file is of `format`, with or without [`Hc::gain`]s.
+pub fn is(f: &Checkpoint, format: &str) -> bool {
+	let of = |m: &str| m.strip_suffix(BALANCED).unwrap_or(m) == format;
+	f.meta("format").is_some_and(of)
+}
+
 /// Write a file of `format` for layer `l`, its matrices in the basis `rot`, its
 /// routed experts, if it has any, in `code`.
 pub fn write(
@@ -380,8 +399,12 @@ pub fn write(
 	code: Code,
 	ts: &[Tensor],
 ) -> Result<(), String> {
+	let balanced = ts.iter().any(|t| t.name.ends_with(GAIN));
 	let mut meta = vec![
-		("format", format.into()),
+		(
+			"format",
+			format!("{format}{}", if balanced { BALANCED } else { "" }),
+		),
 		("layer", l.to_string()),
 		("basis", basis(rot).into()),
 	];
@@ -423,6 +446,14 @@ fn float(f: &Checkpoint, rot: bool, n: &str, input: Input) -> Result<Vec<f32>, S
 	}
 }
 
+/// [`float`] for a [`Visit`]; what older files do not have stays empty: a [`Hc::gain`], an [`Attn::kmean`].
+fn fill(f: &Checkpoint, rot: bool, n: &str, input: Input, v: &mut Vec<f32>) -> Result<(), String> {
+	if f.has(n) || !(n.ends_with(GAIN) || n == K_MEAN) {
+		*v = float(f, rot, n, input)?;
+	}
+	Ok(())
+}
+
 /// A matrix of a file, int8 or in the trellis code, as the floats its codes stand for.
 pub fn read_float(f: &Checkpoint, n: &str, rot: bool) -> Result<Vec<f32>, String> {
 	if f.dtype(n)? == "I8" {
@@ -454,8 +485,7 @@ pub fn read_mixer(p: &Path, d: &Dims) -> Result<Hc, String> {
 	let (f, rot) = open(p)?;
 	let mut m = empty_hc(*d, false);
 	hc("mixer", Input::Mid, &mut m, &mut |n, input, _, v| {
-		*v = float(&f, rot, n, input)?;
-		Ok(())
+		fill(&f, rot, n, input, v)
 	})?;
 	Ok(m)
 }
@@ -464,10 +494,7 @@ pub fn read_mixer(p: &Path, d: &Dims) -> Result<Hc, String> {
 pub fn read_mtp(p: &Path, d: &Dims) -> Result<(Mtp, Routed), String> {
 	let (f, rot) = open(p)?;
 	let mut m = empty_mtp(*d);
-	mtp(&mut m, &mut |n, input, _, v| {
-		*v = float(&f, rot, n, input)?;
-		Ok(())
-	})?;
+	mtp(&mut m, &mut |n, input, _, v| fill(&f, rot, n, input, v))?;
 	Ok((m, read_experts(&f, d, rot)?))
 }
 
@@ -475,10 +502,7 @@ pub fn read_mtp(p: &Path, d: &Dims) -> Result<(Mtp, Routed), String> {
 pub fn read(p: &Path, d: &Dims, attn: bool, ple: bool) -> Result<(Layer, Routed), String> {
 	let (f, rot) = open(p)?;
 	let mut l = empty(*d, attn, ple);
-	dense(&mut l, &mut |n, input, _, v| {
-		*v = float(&f, rot, n, input)?;
-		Ok(())
-	})?;
+	dense(&mut l, &mut |n, input, _, v| fill(&f, rot, n, input, v))?;
 	Ok((l, read_experts(&f, d, rot)?))
 }
 

@@ -3,7 +3,7 @@
 //!
 //! The kernels are those of the 27B's engine (`chat`) and of the image models' (`imagegen`), with four
 //! differences: the delta-nets start from nothing and every other one goes from the last row to the
-//! first (`delta_conv.glsl`, `delta_recur.glsl`), the attention sees all rows, and the last layers
+//! first (`delta_conv.glsl`, `recur_big.glsl` with `-DWHOLE`), the attention sees all rows, and the last layers
 //! read learned keys and values too (`refine.glsl`).
 
 use std::cell::RefCell;
@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use cardbuild::gpu::{At, Gpu};
 use cardbuild::la::block;
 use cardbuild::qwen35::{small_at, Small};
-use cardbuild::refm::{Dims, D, DA, RD, THETA};
+use cardbuild::refm::{Dims, D, DA, HK, RD, THETA};
 use cardbuild::st::Checkpoint;
 use offload::card::{Card, Disp, Job, Pipe};
 
@@ -21,9 +21,10 @@ pub const TILE: usize = 128;
 /// Rows of a page of keys and values, and of a rope table (`pages.glsl`, `rope.glsl`).
 const PAGE: usize = 4096;
 const ROPE: usize = 1024;
-/// Rows that the recurrence takes at once, and the values that a head's need (`delta.glsl`).
+/// Rows that the recurrence takes at once, and a lane of the convolution, and the values that a head's
+/// need (`recur_m.glsl`).
 const TURN: usize = 16;
-const BLOCK: usize = 8832;
+const BLOCK: usize = 576;
 /// Layers of a submission, for the desktop's turn.
 const GROUP: usize = 6;
 
@@ -138,7 +139,7 @@ struct Work {
 	a: At,
 	b: At,
 	rate: At,
-	/// `[h][BLOCK]` f16 for every [`TURN`] rows: `delta_block.glsl`'s
+	/// `[h][BLOCK]` f16 for every [`TURN`] rows: `recur_inv.glsl`'s
 	blocks: At,
 	/// `[hq]` vec2, for the attention
 	state: At,
@@ -243,9 +244,9 @@ fn pipes(card: &Card, d: &Dims) -> Result<HashMap<Kernel, Pipe>, String> {
 	add(Small, spv!("small"), &[32, w, 1, 1, 1])?;
 	add(Rate, spv!("rate"), &[d.h.next_multiple_of(32) as u32])?;
 	for back in [false, true] {
-		add(Conv(back), spv!("delta_conv"), &[back as u32])?;
-		add(Block(back), spv!("delta_block"), &[back as u32])?;
-		add(Recur(back), spv!("delta_recur"), &[back as u32])?;
+		add(Conv(back), spv!("delta_conv"), &[back as u32, TURN as u32])?;
+		add(Block(back), spv!("recur_inv"), &[back as u32])?;
+		add(Recur(back), spv!("recur_big"), &[back as u32])?;
 	}
 	add(Heads, spv!("heads"), &[d.hkv as u32])?;
 	add(Att, spv!("att"), &[d.hkv as u32])?;
@@ -504,15 +505,15 @@ impl Tower {
 		let plain = l.refiner.map(|_| w.plain);
 		let c = [Some(w.big), Some(*conv), Some(w.heads), plain];
 		let r = [w.a, w.b, *bias, *coef, w.rate].map(Some);
+		let runs = n.div_ceil(TURN);
 		let conv = vec![
-			self.d(Kernel::Conv(*back), &c, &[n], [d.nqkv() / (8 * D), n, 1]),
+			self.d(Kernel::Conv(*back), &c, &[n], [d.nqkv() / (8 * D), runs, 1]),
 			self.d(Kernel::Rate, &r, &[], [1, n, 1]),
 		];
 		let s = [w.heads, w.rate, w.blocks].map(Some);
-		let grid = [d.h, n.div_ceil(TURN), 1];
-		let blocks = self.d(Kernel::Block(*back), &s, &[n], grid);
-		let s = [w.blocks, w.out].map(Some);
-		let recur = self.d(Kernel::Recur(*back), &s, &[n], [D / TURN * d.h, 1, 1]);
+		let blocks = self.d(Kernel::Block(*back), &s, &[n], [HK, runs, 1]);
+		let s = [w.heads, w.blocks, w.out].map(Some);
+		let recur = self.d(Kernel::Recur(*back), &s, &[n], [2 * d.h, 1, 1]);
 		let gated = [Some(w.out), Some(w.side), Some(*norm)];
 		vec![
 			("project", project),

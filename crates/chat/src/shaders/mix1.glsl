@@ -24,9 +24,9 @@ layout(constant_id = 1) const uint NP = 1;
 #ifdef TC
 layout(constant_id = 3) const uint CODES = 2;
 layout(constant_id = 4) const uint SPAN = 32;
-layout(push_constant) uniform Pc { U4 w; F1 rs; V4 m; H1 xn; F1 o; U4 w2; F1 r2; uint n; };
+layout(push_constant) uniform Pc { U4 w; F1 rs; V4 m; H1 xn; F1 o; F1 gain; U4 w2; F1 r2; uint n; };
 #else
-layout(push_constant) uniform Pc { U4 w; F1 rs; V4 m; H1 xn; F1 o; uint n; };
+layout(push_constant) uniform Pc { U4 w; F1 rs; V4 m; H1 xn; F1 o; F1 gain; uint n; };
 #endif
 
 // the first position of the workgroup
@@ -200,7 +200,7 @@ void main() {
                 float s = 0.0;
                 [[unroll]] for (uint c = 0u; c < 4u; c++) {
                     uint at = c * W + i0 + r;
-                    s += float(xn.v[(Y + p) * 4u * W + at]) / (1.0 + exp(-g[c] * rs.v[at]));
+                    s += float(xn.v[(Y + p) * 4u * W + at]) * gain.v[at] / (1.0 + exp(-g[c] * rs.v[at]));
                 }
                 o.v[(Y + p) * W + i0 + r] = 0.25 * s;
             }

@@ -4,20 +4,21 @@
 
 use cardbuild::vis::VisCfg;
 use chat::embeds::ImageSpan;
-use sampler::{sample, Rng};
+use sampler::{sample, Fed, Rng};
 use server::suffix::{
 	best_draft, ctx_policy, suffix_enabled, suffix_ev, suffix_min_engine, SuffixIndex, GRAM,
 };
-use tokenizer::Tokenizer;
 
 use crate::chat::GenOptions;
 
 /// What [`first_rows`] and [`decode`] need of an engine.
 pub(crate) trait SpecEngine {
 	fn spec_k(&self) -> usize;
-	fn verify(&mut self, ids: &[u32]) -> Result<server::Rows<'_>, String>;
-	fn commit(&mut self, n: usize) -> Result<(), String>;
-	fn drafts(&mut self, next: u32) -> Result<Vec<u32>, String>;
+	fn verify(&mut self, fed: &Fed) -> Result<server::Rows<'_>, String>;
+	/// Keep these rows of the last call, each behind the one before it.
+	fn commit(&mut self, path: &[usize]) -> Result<(), String>;
+	/// `next` and the drafts behind it.
+	fn drafts(&mut self, next: u32) -> Result<Fed, String>;
 	fn forward(&mut self, ids: &[u32]) -> Result<Vec<f32>, String>;
 	fn feed(&mut self, ids: &[u32]) -> Result<(), String>;
 	fn pos(&self) -> usize;
@@ -50,7 +51,7 @@ pub(crate) fn first_rows<E: SpecEngine>(eng: &mut E, ids: &[u32]) -> Result<Vec<
 		if ids.len() > 1 {
 			eng.feed(&ids[..ids.len() - 1])?;
 		}
-		eng.verify(&ids[ids.len() - 1..])
+		eng.verify(&Fed::text(ids[ids.len() - 1..].to_vec()))
 			.map(server::Rows::into_vecs)
 	} else {
 		eng.forward(ids).map(|l| vec![l])
@@ -75,7 +76,7 @@ pub(crate) fn decode<E: SpecEngine>(
 ) -> Result<(usize, usize), String> {
 	let k = eng.spec_k();
 	let mut rows: server::Rows = rows.into();
-	let mut fed: Vec<u32> = history[history.len() - 1..].to_vec();
+	let mut fed = Fed::text(history[history.len() - 1..].to_vec());
 	let (mut produced, mut steps) = (0usize, 0usize);
 	// context drafts (`server::suffix`) in place of the MTP's on a long match
 	let mut ix = (k > 1 && suffix_enabled()).then(|| SuffixIndex::new(history));
@@ -95,8 +96,11 @@ pub(crate) fn decode<E: SpecEngine>(
 		.unwrap_or_else(|e| e.into_inner())
 		.begin();
 	loop {
-		let (mut next, mut n, mut done) = (0, 0, false);
-		for (j, l) in rows.iter().enumerate() {
+		let (mut path, mut done) = (vec![0], false);
+		let mut next;
+		loop {
+			let j = path[path.len() - 1];
+			let l = rows.row(j);
 			let l = &l[..l.len().min(nv)];
 			next = match &coupling {
 				Some(c) => sampler::sample_coupled(
@@ -108,7 +112,6 @@ pub(crate) fn decode<E: SpecEngine>(
 				),
 				None => sample(l, &history[start..], &opts.params, rng),
 			};
-			n = j + 1;
 			if stop.contains(&next) {
 				done = true;
 				break;
@@ -124,9 +127,10 @@ pub(crate) fn decode<E: SpecEngine>(
 				done = true;
 				break;
 			}
-			if fed.get(j + 1) != Some(&next) {
+			let Some(k) = fed.next(j, next) else {
 				break;
-			}
+			};
+			path.push(k);
 		}
 		steps += 1;
 		if k > 1 {
@@ -134,12 +138,12 @@ pub(crate) fn decode<E: SpecEngine>(
 		}
 		if std::env::var_os("QWEN_NPU_SPEC_DEBUG").is_some() {
 			eprintln!(
-				"  [spec] pos {} fed {fed:?} -> kept {n}, next {next}",
+				"  [spec] pos {} {fed:?} -> kept {path:?}, next {next}",
 				eng.pos()
 			);
 		}
 		if k > 1 {
-			eng.commit(n)?;
+			eng.commit(&path)?;
 			if done {
 				return Ok((produced, steps));
 			}
@@ -149,7 +153,7 @@ pub(crate) fn decode<E: SpecEngine>(
 				ctx_policy()
 					.lock()
 					.unwrap_or_else(|e| e.into_inner())
-					.model_step(fed.len() - 1, n - 1, c);
+					.model_step(fed.ids.len() - 1, path.len() - 1, c);
 			}
 			let min = if costs.is_some() {
 				GRAM
@@ -170,18 +174,17 @@ pub(crate) fn decode<E: SpecEngine>(
 				_ => ctxd.map(|(d, _)| d),
 			};
 			model_last = Some(ctxd.is_none());
-			let drafts = match ctxd {
-				Some(d) => d,
+			fed = match ctxd {
+				Some(d) => Fed::text(std::iter::once(next).chain(d).collect()),
 				None => eng.drafts(next)?,
 			};
-			fed = std::iter::once(next).chain(drafts).take(k).collect();
 			rows = eng.verify(&fed)?;
 		} else {
 			if done {
 				return Ok((produced, steps));
 			}
-			fed = vec![next];
-			rows = vec![eng.forward(&fed)?].into();
+			fed = Fed::text(vec![next]);
+			rows = vec![eng.forward(&fed.ids)?].into();
 		}
 	}
 }
@@ -194,62 +197,20 @@ pub(crate) fn spec_note<E: SpecEngine>(eng: &E, produced: usize, steps: usize) -
 	}
 }
 
-/// The vision tower's configuration as `vision`'s (for its preprocessing).
-fn vis_cfg(c: &VisCfg) -> vision::VisionConfig {
-	vision::VisionConfig {
-		image_size: 0,
-		patch_size: c.patch,
-		n_embd: c.embd,
-		n_ff: 0,
-		n_layer: c.layers,
-		n_head: c.heads,
-		proj_dim: c.proj,
-		merge_size: c.merge,
-		eps: 1e-6,
-		mean: c.mean,
-		std: c.std,
-		n_pos: c.n_pos,
-	}
-}
-
-/// Tokens an image is scaled up to at least.
-pub(crate) fn least_tokens(c: &VisCfg) -> usize {
-	c.least.unwrap_or(vision::DEFAULT_MIN_TOKENS)
-}
-
-/// The grid an image is resized to, at most `max_tokens` tokens.
-pub(crate) fn image_grid(
-	c: &VisCfg,
-	img: &imgio::Image,
-	max_tokens: usize,
-) -> Result<vision::Grid, String> {
-	vision::smart_resize(
-		img.width,
-		img.height,
-		c.patch,
-		c.merge,
-		least_tokens(c),
-		max_tokens.max(1),
-	)
-}
-
 /// One image through the engine's tower: its embeddings (`[tokens][width]`)
 /// and its grid.
 pub(crate) fn encode_image<E: VisEngine>(
 	eng: &mut E,
 	img: &imgio::Image,
-	max_tokens: usize,
+	max_tokens: Option<usize>,
 ) -> Result<(Vec<f32>, vision::Grid), String> {
 	let (c, pos_w) = eng.vision().ok_or(
 		"this model.card names no vision tower (vision = FILE), so the engine is text only",
 	)?;
-	let (c, vc) = (c.clone(), vis_cfg(c));
-	let grid = image_grid(&c, img, max_tokens)?;
+	let grid = c.grid([img.width, img.height], max_tokens)?;
 	let t = std::time::Instant::now();
-	let patches = vision::patchify(img, &grid, c.patch, c.merge, c.mean, c.std);
-	let pos = vision::tower::position_embedding(&vc, pos_w, &grid);
-	let hw = vision::patch_positions(&grid, c.merge);
-	let emb = eng.encode_image(&patches, &pos, &hw)?;
+	let p = c.prepare(img, &grid, pos_w);
+	let emb = eng.encode_image(&p.patches, &p.pos, &p.hw)?;
 	let s = t.elapsed().as_secs_f64();
 	eprintln!(
 		"  [image] {}x{} px -> {}x{} patches -> {} tokens in {:.2} s ({:.0} tok/s)",
@@ -264,18 +225,18 @@ pub(crate) fn encode_image<E: VisEngine>(
 	Ok((emb, grid))
 }
 
-/// Feed `ids`, whose runs of `<|image_pad|>` stand for `images` (embeddings
+/// Feed `ids`, whose runs of the token `pad` stand for `images` (embeddings
 /// and grid, in order).
 pub(crate) fn feed_images<E: VisEngine>(
 	eng: &mut E,
-	tok: &Tokenizer,
+	pad: Option<u32>,
 	ids: &[u32],
 	images: &[(Vec<f32>, vision::Grid)],
 ) -> Result<(), String> {
 	if images.is_empty() {
 		return eng.feed(ids);
 	}
-	let pad = vision::VisionTokens::resolve(tok)?.pad;
+	let pad = pad.ok_or("tokenizer: this model has no token for images")?;
 	let mut spans = Vec::with_capacity(images.len());
 	let mut i = 0;
 	for (emb, g) in images {
@@ -303,7 +264,7 @@ pub(crate) fn feed_images<E: VisEngine>(
 /// [`first_rows`] for a prompt with images.
 pub(crate) fn first_rows_mm<E: VisEngine>(
 	eng: &mut E,
-	tok: &Tokenizer,
+	pad: Option<u32>,
 	ids: &[u32],
 	images: &[(Vec<f32>, vision::Grid)],
 ) -> Result<Vec<Vec<f32>>, String> {
@@ -311,6 +272,6 @@ pub(crate) fn first_rows_mm<E: VisEngine>(
 		return first_rows(eng, ids);
 	}
 	// (the last token is the assistant header's, never an image's)
-	feed_images(eng, tok, &ids[..ids.len() - 1], images)?;
+	feed_images(eng, pad, &ids[..ids.len() - 1], images)?;
 	first_rows(eng, &ids[ids.len() - 1..])
 }

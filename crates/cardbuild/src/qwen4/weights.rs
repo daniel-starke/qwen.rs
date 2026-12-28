@@ -4,9 +4,10 @@
 use super::cal::Inputs;
 use super::layer::{self, Input};
 use super::trellis::{self, Feedback};
-use crate::flash::refm::{Act8, Experts, Layer, Moe};
+use crate::flash::refm::{Act8, Experts, Layer, Moe, HKV, RD};
 use crate::gptq;
 use crate::la::{self, Acc};
+use crate::refm::rmsnorm;
 
 /// `[n][k]` codes with one scale per `group` weights of a row.
 pub struct Mat {
@@ -506,7 +507,123 @@ pub fn dense(
 	matrices(&mut |f| layer::dense(l, f), i, ngram, c, &mut Cores)
 }
 
-/// [`dense`] of the weights that `visit` goes through, by `by`.
+/// Gives every hyper-connection that `visit` goes through a [`gain`](crate::flash::refm::Hc::gain), which leaves
+/// what it computes as it is. Some columns of its first matrix have weights many times larger than the
+/// others: in int8 with a scale per row these set the scales, and all others are rounded coarsely. So each column is
+/// divided by its largest weight. The norm before the matrix takes that up, and the injection weights and
+/// the mix, which read the normed streams too, take it back.
+fn balance(visit: &mut dyn FnMut(&mut layer::Visit) -> Result<(), String>) -> Result<(), String> {
+	// by the hyper-connection's name
+	let mut all: Vec<(String, Vec<f32>)> = Vec::new();
+	visit(&mut |n, input, k, w| {
+		if input == Input::Streams {
+			let mut g = vec![0f32; k];
+			for r in w.chunks_exact(k) {
+				g.iter_mut().zip(r).for_each(|(g, w)| *g = g.max(w.abs()));
+			}
+			let mean = (g.iter().map(|&g| g as f64).sum::<f64>() / k as f64) as f32;
+			// (a column of next to nothing would make the streams large there for no gain)
+			g.iter_mut().for_each(|g| *g = (*g / mean).max(0.01));
+			let name = n.rsplit_once('.').map_or(n, |n| n.0);
+			all.push((name.to_string(), g));
+		}
+		Ok(())
+	})?;
+	visit(&mut |n, _, k, v| {
+		let Some((name, what)) = n.rsplit_once('.') else {
+			return Ok(());
+		};
+		let Some((_, g)) = all.iter().find(|a| a.0 == name) else {
+			return Ok(());
+		};
+		let rows = |v: &mut [f32], f: &dyn Fn(f32, f32) -> f32| {
+			for r in v.chunks_exact_mut(k) {
+				r.iter_mut().zip(g).for_each(|(v, &g)| *v = f(*v, g));
+			}
+		};
+		match what {
+			"norm" => rows(v, &|v, g| v * g),
+			"down" | "inject" => rows(v, &|v, g| v / g),
+			"gain" => *v = g.iter().map(|g| 1.0 / g).collect(),
+			_ => {}
+		}
+		Ok(())
+	})
+}
+
+/// Prepares the attention's keys for the engine, which keeps them in int8 with a scale per row that the
+/// largest channel sets. `x`: the calibration inputs of the projections. What a channel is on average over those
+/// becomes [`Attn::kmean`](crate::flash::refm::Attn::kmean), which the engine takes off (but for the rotated channels, whose average
+/// turns with the position). Then each channel is divided by its root mean square to the power 0.625 (with
+/// 1 too many channels compete for the largest value). The key norm's weights take that up, the query norm's take it back, so
+/// the scores stay as they are. Two channels that are rotated into each other get the same.
+fn balance_keys(
+	visit: &mut dyn FnMut(&mut layer::Visit) -> Result<(), String>,
+	x: &[f32],
+) -> Result<(), String> {
+	let (mut keys, mut norm) = (Vec::new(), Vec::new());
+	visit(&mut |n, _, k, v| {
+		match n {
+			"attn.k" if !x.is_empty() && x.len().is_multiple_of(k) => {
+				keys = la::linear(x, x.len() / k, k, v, v.len() / k);
+			}
+			"attn.k_norm" => norm = v.clone(),
+			_ => {}
+		}
+		Ok(())
+	})?;
+	let (n, all) = (norm.len(), HKV * norm.len());
+	if keys.is_empty() || n < RD || !keys.len().is_multiple_of(all) {
+		return Ok(());
+	}
+	let keys = rmsnorm(&keys, n, &norm);
+	let rows = keys.chunks_exact(all);
+	let tokens = rows.len() as f64;
+	let mut mean = vec![0f64; all];
+	for r in rows.clone() {
+		mean.iter_mut().zip(r).for_each(|(m, v)| *m += *v as f64);
+	}
+	for (i, m) in mean.iter_mut().enumerate() {
+		*m = if i % n < RD { 0.0 } else { *m / tokens };
+	}
+	let mut g = vec![0f64; n];
+	for r in rows {
+		for (i, (v, m)) in r.iter().zip(&mean).enumerate() {
+			g[i % n] += (*v as f64 - m).powi(2);
+		}
+	}
+	for i in 0..RD / 2 {
+		let both = (g[i] + g[i + RD / 2]) / 2.0;
+		(g[i], g[i + RD / 2]) = (both, both);
+	}
+	g.iter_mut()
+		.for_each(|g| *g = (*g / tokens).powf(0.625 / 2.0));
+	let size = g.iter().sum::<f64>() / n as f64;
+	if size == 0.0 {
+		return Ok(());
+	}
+	g.iter_mut().for_each(|g| *g = (*g / size).max(0.01));
+	visit(&mut |name, _, _, v| {
+		let f = |v: &mut [f32], f: &dyn Fn(f64, f64) -> f64| {
+			v.iter_mut()
+				.zip(&g)
+				.for_each(|(v, &g)| *v = f(*v as f64, g) as f32);
+		};
+		match name {
+			"attn.k_norm" => f(v, &|v, g| v / g),
+			"attn.q_norm" => f(v, &|v, g| v * g),
+			layer::K_MEAN => {
+				let m = mean.iter().enumerate();
+				*v = m.map(|(i, m)| (m / g[i % n]) as f32).collect();
+			}
+			_ => {}
+		}
+		Ok(())
+	})
+}
+
+/// [`dense`] of the weights that `visit` goes through, by `by`. The hyper-connections and the keys are
+/// balanced before ([`balance`], [`balance_keys`]).
 pub fn matrices(
 	visit: &mut dyn FnMut(&mut layer::Visit) -> Result<(), String>,
 	i: &Inputs,
@@ -514,10 +631,16 @@ pub fn matrices(
 	c: &DenseScheme,
 	by: &mut dyn Solve,
 ) -> Result<layer::Dense, String> {
+	balance(visit)?;
+	balance_keys(visit, &i.proj)?;
 	let mut out = layer::Dense(Vec::new());
 	let mut factors: Vec<(Input, gptq::Factor)> = Vec::new();
 	let mut feedback: Vec<(Input, Feedback)> = Vec::new();
 	visit(&mut |n, input, k, v| {
+		if input == Input::None && v.is_empty() {
+			// (a layer whose keys had no inputs to balance them for)
+			return Ok(());
+		}
 		if input == Input::None || c.float.iter().any(|f| n.starts_with(f)) {
 			out.vector(n, k, v);
 			return Ok(());
@@ -685,6 +808,7 @@ fn q4k_scales(x: &[f32]) -> ([f32; 8], [f32; 8]) {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::flash::refm::{attn_mixer, Attn, Dims, Hc, DA, HKV, ID, IH};
 
 	#[test]
 	fn q4k_like_keeps_16_values_a_group() {
@@ -701,6 +825,129 @@ mod tests {
 			// a range of 2 in 15 steps, and the 6-bit scales
 			assert!(x.iter().zip(y).all(|(a, b)| (a - b).abs() < 0.1));
 		}
+	}
+
+	/// Columns with weights 20 times the others' cost a balanced matrix no accuracy, and balancing
+	/// alone changes nothing.
+	#[test]
+	fn balanced_streams_mix_as_before() {
+		let d = Dims {
+			w: 128,
+			nl: 1,
+			rank: 64,
+			h: 1,
+			hq: 2,
+			ne: 2,
+			topk: 1,
+			fe: 64,
+			vocab: 10,
+			ngram_base: 100,
+		};
+		let rnd = |n: usize, by: f32| -> Vec<f32> {
+			let one = |i: usize| ((i as f32 * 12.9898 + by).sin() * 43758.547).fract();
+			(0..n).map(|i| one(i) * by).collect()
+		};
+		let k = d.hcw();
+		let mut h = Hc {
+			d,
+			norm: rnd(k, 0.2).iter().map(|v| 1.0 + v).collect(),
+			down: rnd(d.rank * k, 0.05),
+			up: rnd(d.rank * k, 0.5),
+			inject: Some(rnd(4 * k, 0.1)),
+			gain: Vec::new(),
+		};
+		for r in h.down.chunks_exact_mut(k) {
+			r.iter_mut().step_by(31).for_each(|v| *v *= 20.0);
+		}
+		let x = rnd(8 * k, 3.0);
+		let off = |a: &[f32], b: &[f32]| {
+			let e: f32 = a.iter().zip(b).map(|(a, b)| (a - b).powi(2)).sum();
+			(e / b.iter().map(|b| b * b).sum::<f32>()).sqrt()
+		};
+		let want = h.apply(&x, 8);
+		let mut plain = h.clone();
+		plain.down = int8(h.down.clone(), k, false, None).float();
+		let plain = off(&plain.apply(&x, 8).mid, &want.mid);
+
+		let visit =
+			&mut |h: &mut Hc, f: &mut layer::Visit| layer::hc("mixer_hc", Input::MidA, h, f);
+		balance(&mut |f| visit(&mut h, f)).unwrap();
+		let y = h.apply(&x, 8);
+		assert!(h.gain.len() == k && y.xn != want.xn);
+		assert!(off(&y.mixed, &want.mixed) < 1e-5 && off(&y.inj, &want.inj) < 1e-5);
+		h.down = int8(h.down, k, false, None).float();
+		let e = off(&h.apply(&x, 8).mid, &want.mid);
+		assert!(e < 0.5 * plain, "{e} instead of {plain}");
+	}
+
+	/// A channel of the keys that dwarfs the others does so no longer, and the attention stays what it was.
+	#[test]
+	fn balanced_keys_attend_as_before() {
+		let (w, s) = (64, 24);
+		let d = Dims {
+			w,
+			nl: 1,
+			rank: 64,
+			h: 1,
+			hq: 2,
+			ne: 2,
+			topk: 1,
+			fe: 64,
+			vocab: 10,
+			ngram_base: 100,
+		};
+		let rnd = |n: usize, by: f32| -> Vec<f32> {
+			let one = |i: usize| ((i as f32 * 78.233 + by).sin() * 24634.635).fract();
+			(0..n).map(|i| one(i) * by).collect()
+		};
+		let near1 = |n: usize, by: f32| rnd(n, by).iter().map(|v| 1.0 + v).collect::<Vec<_>>();
+		let mut a = Attn {
+			d,
+			wq: rnd(2 * d.hq * DA * w, 0.11),
+			wk: rnd(HKV * DA * w, 0.12),
+			wv: rnd(HKV * DA * w, 0.13),
+			qnw: near1(DA, 0.2),
+			knw: near1(DA, 0.21),
+			wo: rnd(w * d.hq * DA, 0.14),
+			wi: rnd((IH + 1) * ID * w, 0.15),
+			iqn: near1(ID, 0.22),
+			ikn: near1(ID, 0.23),
+			kmean: Vec::new(),
+			turns: None,
+		};
+		(a.knw[92], a.qnw[92]) = (40.0, 0.05);
+		// (nearly constant, as such channels of real models are)
+		for h in 0..HKV {
+			a.wk[(h * DA + 157) * w] = 3.0;
+		}
+		let mut x = rnd(s * w, 2.0);
+		x.iter_mut().step_by(w).for_each(|v| *v = 4.0);
+		let size = |a: &Attn| {
+			let mut k = rmsnorm(&la::linear(&x, s, w, &a.wk, HKV * DA), DA, &a.knw);
+			for k in k.chunks_exact_mut(HKV * DA) {
+				k.iter_mut().zip(&a.kmean).for_each(|(k, m)| *k -= m);
+			}
+			let peak = |r: &[f32]| r.iter().fold(0f32, |m, v| m.max(v.abs()));
+			let rms = |r: &[f32]| (r.iter().map(|v| v * v).sum::<f32>() / DA as f32).sqrt();
+			k.chunks_exact(DA).map(|r| peak(r) / rms(r)).sum::<f32>() / (s * HKV) as f32
+		};
+		let (want, before) = (attn_mixer(&a, &x, s), size(&a));
+		balance_keys(
+			&mut |f: &mut layer::Visit| {
+				f("attn.k", Input::Proj, w, &mut a.wk)?;
+				f("attn.q_norm", Input::None, DA, &mut a.qnw)?;
+				f("attn.k_norm", Input::None, DA, &mut a.knw)?;
+				f(layer::K_MEAN, Input::None, DA, &mut a.kmean)
+			},
+			&x,
+		)
+		.unwrap();
+		let y = attn_mixer(&a, &x, s);
+		let e: f32 = y.iter().zip(&want).map(|(a, b)| (a - b).powi(2)).sum();
+		let e = (e / want.iter().map(|b| b * b).sum::<f32>()).sqrt();
+		assert!(e < 1e-5, "{e}");
+		assert!(a.kmean[..RD].iter().all(|&m| m == 0.0) && a.kmean[157] != 0.0);
+		assert!(size(&a) < 0.5 * before, "{} instead of {before}", size(&a));
 	}
 
 	#[test]

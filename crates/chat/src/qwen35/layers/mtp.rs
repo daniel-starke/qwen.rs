@@ -46,7 +46,7 @@ impl Layers {
 	/// embeddings `e` of the tokens after them, f16.
 	fn fuse(&self, h: u64, norm: u64, e: u64, n: usize) -> Steps<'_> {
 		let (w, f) = (&self.w, self.fusion());
-		let (en, hn) = (w.out.addr, w.heads.addr);
+		let (en, hn) = (w.out.addr, w.heads);
 		let first = self.acts();
 		let rows = (CHUNK + TILE) as u64;
 		let second = [first[0] + rows * self.dm.w as u64, first[1] + rows * 4];
@@ -91,12 +91,13 @@ impl Layers {
 			slot,
 			undo: false,
 			ahead: false,
+			fork: 0,
 		};
 		s.extend(self.heads(m, self.dm.nl, c, true));
 		s
 	}
 
-	/// All of the MTP layer over the `n` rows, up to [`FEW`], from row `row` of the residual on, or
+	/// All of the MTP layer over the `n` rows, up to [`Sizes::few`], from row `row` of the residual on, or
 	/// without it the layer's own last one of a call of so many rows, and the logits of the last one at
 	/// the address `y`, of any token if `wide` ([`Layers::drafted`]).
 	pub fn draft(
@@ -114,7 +115,8 @@ impl Layers {
 			Err(n) => self.fuse(f.x.addr + at(n - 1), f.norm, e, c.n),
 		};
 		s.extend(self.layer_on(self.dm.nl, f.x.addr, c));
-		s.extend(self.logits_of(f.x.addr + at(c.n - 1), f.norm, 1, y, &self.drafted(wide)));
+		let last = (f.x.addr + at(c.n - 1), f.norm);
+		s.extend(self.logits_of(last, 1, (y, Kernel::Copy), &self.drafted(wide)));
 		s
 	}
 }

@@ -12,13 +12,15 @@
 //!   ([`crate::family::Controls`]): one that is spelled out in ordinary tokens
 //!   is text.
 
-use tokenizer::chat::{Family, QWEN4};
+use tokenizer::chat::{Family, Format, QWEN4};
 use tokenizer::qwen4::{render_order, Call, Part, Segment, Turn};
 use tokenizer::{Effort, Thinking, Tokenizer, ToolCall};
 
 use crate::family::{Controls, Opening};
-use crate::tools::{ParsedCall, ToolSpec};
-use crate::{blocks_of, preserve_thinking, render_args, thinking_budget, Block, Json, Prompt};
+use crate::tools::{Mark, OutputSplitter, ParsedCall, ToolSpec};
+use crate::{
+	blocks_of, preserve_thinking, render_args, think_end, thinking_budget, Block, Json, Prompt,
+};
 
 /// Qwen4's prompt: the segments of [`tokenizer::qwen4::render`], then their
 /// ids. The prompt's images are the indices of `on_image`'s calls.
@@ -36,7 +38,7 @@ pub fn render(
 		seen += 1;
 		Ok((on_image(img)?, seen - 1))
 	})?;
-	let effort = effort_from_request(req, def)?;
+	let effort = effort_from_request(req, def, &QWEN4)?;
 	let mut segments = tokenizer::qwen4::render(
 		&turns,
 		tools,
@@ -57,6 +59,14 @@ pub fn render(
 		segments.push(Segment::control(open));
 		segments.push(Segment::text(body));
 	}
+	let mut reply = match thinking {
+		true => OutputSplitter::thinking(),
+		false => OutputSplitter::new(),
+	};
+	if let Some(body) = forced.strip_prefix(QWEN4.call_open) {
+		reply.mark(Mark::CallOpen);
+		reply.push_plain(body);
+	}
 	let system_turns = turns
 		.iter()
 		.take_while(|t| matches!(t, Turn::System(_)))
@@ -67,7 +77,8 @@ pub fn render(
 		images,
 		thinking,
 		budget: thinking_budget(req),
-		forced,
+		think_end: think_end(tok, &QWEN4),
+		reply,
 		// The effort and the tools are the first system turn, the client's
 		// system messages ahead of the conversation follow, one turn each.
 		opening: Opening {
@@ -80,32 +91,39 @@ pub fn render(
 	})
 }
 
+/// What an image is to the prompt: how many tokens it takes, and what the caller
+/// keeps of it.
+pub type OnImage<'a, T> = &'a mut dyn FnMut(imgio::Image) -> Result<(usize, T), String>;
+
+/// The text and image blocks among `blocks` as a message's parts, and what
+/// `on_image` made of the images.
+pub fn parts<T>(blocks: Vec<Block>, on_image: OnImage<T>) -> Result<(Vec<Part>, Vec<T>), String> {
+	let (mut parts, mut images) = (Vec::new(), Vec::new());
+	for b in blocks {
+		match b {
+			Block::Text(t) => parts.push(Part::Text(t)),
+			Block::Image(img) => {
+				let (tokens, x) = on_image(img)?;
+				parts.push(Part::Image(tokens));
+				images.push(x);
+			}
+			_ => {}
+		}
+	}
+	Ok((parts, images))
+}
+
 /// The turns of a Messages request, and what `on_image` made of its images, in
 /// the order the prompt has them (tool results are sorted by their calls).
-/// `on_image` also says how many tokens an image takes.
 pub fn turns_from_request<T>(
 	req: &Json,
-	on_image: &mut dyn FnMut(imgio::Image) -> Result<(usize, T), String>,
+	on_image: OnImage<T>,
 ) -> Result<(Vec<Turn>, Vec<T>), String> {
 	let mut turns: Vec<Turn> = Vec::new();
 	// The images of each turn.
 	let mut images: Vec<Vec<T>> = Vec::new();
 	let blocks = |v: Option<&Json>| blocks_of(v).map_err(|e| format!("invalid content block: {e}"));
-	let mut parts = |blocks: Vec<Block>| -> Result<(Vec<Part>, Vec<T>), String> {
-		let (mut parts, mut images) = (Vec::new(), Vec::new());
-		for b in blocks {
-			match b {
-				Block::Text(t) => parts.push(Part::Text(t)),
-				Block::Image(img) => {
-					let (tokens, x) = on_image(img)?;
-					parts.push(Part::Image(tokens));
-					images.push(x);
-				}
-				_ => {}
-			}
-		}
-		Ok((parts, images))
-	};
+	let mut parts = |blocks: Vec<Block>| parts(blocks, on_image);
 
 	let (system, x) = parts(blocks(req.get("system"))?)?;
 	if system
@@ -165,7 +183,7 @@ pub fn turns_from_request<T>(
 				let mut results = false;
 				for b in blocks {
 					match b {
-						Block::ToolResult { id, content } => {
+						Block::ToolResult { id, content, .. } => {
 							let (content, x) = parts(content)?;
 							turns.push(Turn::Tool { id, content });
 							images.push(x);
@@ -189,15 +207,21 @@ pub fn turns_from_request<T>(
 	Ok((turns, images))
 }
 
-/// The effort of a request (`None`: off). `default` is the server's.
+/// The effort of a request to a model of the format `f` (`None`: off). `default`
+/// is the server's.
 ///
 /// * `thinking.type` turns thinking on or off; `reasoning_effort` (top level or
 ///   in `chat_template_kwargs`), the model's own switch, also turns it on.
 ///   Where the two disagree, off wins.
 /// * `output_config.effort` is Anthropic's and only sets the level.
-/// * Other APIs' levels: `medium` is `high`, `max` is `xhigh`, `minimal` is
-///   `low` and `none` is `off` ([`QWEN4`]'s names).
-pub fn effort_from_request(req: &Json, default: Thinking) -> Result<Option<Effort>, String> {
+/// * Other APIs' levels have the model's nearest one (Qwen4: `medium` is `high`,
+///   `max` is `xhigh`, `minimal` is `low`), and `none` is `off`
+///   ([`Format::request_names`]).
+pub fn effort_from_request(
+	req: &Json,
+	default: Thinking,
+	f: &Format,
+) -> Result<Option<Effort>, String> {
 	let on = match req
 		.get("thinking")
 		.and_then(|t| t.get("type"))
@@ -221,10 +245,10 @@ pub fn effort_from_request(req: &Json, default: Thinking) -> Result<Option<Effor
 		.and_then(|v| v.as_str())
 		.or(own)
 		.map(|l| {
-			QWEN4.request_level(l).ok_or_else(|| {
+			f.request_level(l).ok_or_else(|| {
 				format!(
 					"unexpected reasoning effort {l:?}: supported are {}",
-					QWEN4.request_help
+					f.request_help
 				)
 			})
 		})
@@ -232,9 +256,7 @@ pub fn effort_from_request(req: &Json, default: Thinking) -> Result<Option<Effor
 	if level == Some(None) || !on.unwrap_or(own.is_some() || default.enabled()) {
 		return Ok(None);
 	}
-	let default = default
-		.effort
-		.map_or(QWEN4.default_effort, |e| QWEN4.fit(e));
+	let default = default.effort.map_or(f.default_effort, |e| f.fit(e));
 	Ok(Some(level.flatten().unwrap_or(default)))
 }
 
@@ -356,7 +378,7 @@ fn tag_line(s: &str) -> Option<(&str, &str)> {
 /// A parameter's text as the type its schema declares. Text that is not of
 /// that type stays text, for the tool to complain about; `null` passes for
 /// every type but a string, since optional parameters are often nullable.
-fn typed(text: &str, ty: &str) -> Json {
+pub fn typed(text: &str, ty: &str) -> Json {
 	let raw = || Json::Str(text.to_string());
 	if ty == "string" {
 		return raw();
@@ -525,7 +547,7 @@ mod tests {
 		let off = Thinking::OFF;
 		let messages = |fields: &str| {
 			let req = json(&format!("{{\"messages\":[]{fields}}}"));
-			effort_from_request(&req, off).map(effort_name)
+			effort_from_request(&req, off, &QWEN4).map(effort_name)
 		};
 		for (fields, want) in [
 			("", "off"),
@@ -602,7 +624,7 @@ mod tests {
 		// the server's own default
 		for (def, want) in [("low", "low"), ("medium", "high"), ("xhigh", "xhigh")] {
 			let def = QWEN4.thinking(def).unwrap();
-			let got = effort_from_request(&json("{}"), def).map(effort_name);
+			let got = effort_from_request(&json("{}"), def, &QWEN4).map(effort_name);
 			assert_eq!(got, Ok(want));
 		}
 	}

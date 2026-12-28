@@ -397,11 +397,11 @@ impl Experts {
 	/// through `slots`, whose own experts lose them. With `sets` = 2 one half
 	/// of the slots serves the even layers and the other the odd ones, so that a
 	/// layer's copies ([`Experts::uploads`]) can run while the layer before
-	/// computes: the `ahead` of a layer's experts that the calibration used
-	/// most, and the kernels copy those of the others that the layer chooses
-	/// ([`Experts::from`]). With 1 all layers share the slots, and the kernels
-	/// copy all. The experts used most get the slots, what finds none is read
-	/// from RAM in place; but if all are to be uploaded ahead, a layer with more
+	/// computes: the `ahead` of a layer's experts that are most `likely`, of
+	/// equals those the calibration used most, and the kernels copy those of the
+	/// others that the layer chooses ([`Experts::from`]). With 1 all layers share
+	/// the slots, and the kernels copy all. The most likely experts get the slots,
+	/// what finds none is read from RAM in place; but if all are to be uploaded ahead, a layer with more
 	/// experts than a set has slots takes several rounds ([`Experts::round`]), and
 	/// the rounds take the sets in turns. From here on until [`Experts::unstage`] the table says
 	/// where an expert is while its layer computes.
@@ -411,6 +411,7 @@ impl Experts {
 		sets: usize,
 		layers: usize,
 		ahead: usize,
+		likely: impl Fn(u32) -> f64,
 	) -> Result<(), String> {
 		self.end()?;
 		for &s in slots {
@@ -425,7 +426,11 @@ impl Experts {
 		let mut parts: Vec<(usize, Vec<u32>)> = Vec::new();
 		for l in 0..layers {
 			let mut e = self.missing(l);
-			e.sort_unstable_by_key(|&e| self.rank[e as usize]);
+			let rank = |e: u32| self.rank[e as usize];
+			e.sort_unstable_by(|&a, &b| {
+				let more = likely(b).total_cmp(&likely(a));
+				more.then(rank(a).cmp(&rank(b)))
+			});
 			let per = match ahead {
 				usize::MAX if each >= WORTH => each,
 				usize::MAX => IN_PLACE,
@@ -755,7 +760,7 @@ mod tests {
 		// others, so they take several rounds
 		let slots: Vec<u32> = (0..80).collect();
 		assert!(!x.fits(2, 40) && x.fits(2, 200));
-		x.stage(&slots, 2, 2, usize::MAX).unwrap();
+		x.stage(&slots, 2, 2, usize::MAX, |_| 0.0).unwrap();
 		let gone = |l| x.missing(l).len();
 		assert_eq!(x.rounds(0), 0..gone(0).div_ceil(40));
 		assert_eq!(x.rounds(1).len(), gone(1).div_ceil(40));
@@ -788,7 +793,7 @@ mod tests {
 		x.unstage(|_, up| up);
 		assert_eq!(sums(&x), want, "passed through");
 		// too few slots for copies: rounds that read in place
-		x.stage(&slots[..10], 2, 2, usize::MAX).unwrap();
+		x.stage(&slots[..10], 2, 2, usize::MAX, |_| 0.0).unwrap();
 		assert_eq!(x.rounds(0).len(), x.missing(0).len().div_ceil(IN_PLACE));
 		assert_eq!(sums(&x), want, "in place");
 		x.unstage(|_, _| false);
@@ -810,7 +815,7 @@ mod tests {
 		x.end().unwrap();
 		let slots: Vec<u32> = (0..10).collect();
 		// two of each layer uploaded, the kernels copy the others
-		x.stage(&slots, 2, 2, 2).unwrap();
+		x.stage(&slots, 2, 2, 2, |_| 0.0).unwrap();
 		for u in x.uploads() {
 			u.run().unwrap();
 		}
@@ -819,7 +824,7 @@ mod tests {
 		assert_eq!((from[98], at[98]), (x.ram(98), x.vram(2)));
 		x.unstage(|_, up| up);
 		assert_eq!((x.places().slot(99), x.places().slot(98)), (Some(1), None));
-		x.stage(&slots, 1, 2, usize::MAX).unwrap();
+		x.stage(&slots, 1, 2, usize::MAX, |_| 0.0).unwrap();
 		let (from, at) = (x.from.slice::<u64>(N), x.table.slice::<u64>(N));
 		assert!(x.uploads().is_empty());
 		assert_eq!((from[100], at[100]), (x.ram(100), x.vram(0)));
@@ -832,9 +837,9 @@ mod tests {
 			let c = x.claim.slice::<u32>(N).to_vec();
 			(0..N as u32).all(|e| c[e as usize] == x.places().slot(e).is_none() as u32)
 		};
-		x.stage(&slots, 2, 2, usize::MAX).unwrap();
+		x.stage(&slots, 2, 2, usize::MAX, |_| 0.0).unwrap();
 		x.unstage(|_, _| false);
-		x.stage(&slots, 1, 2, 0).unwrap();
+		x.stage(&slots, 1, 2, 0, |_| 0.0).unwrap();
 		x.unstage(|_, _| true);
 		x.begin(&[]).unwrap();
 		assert!(marks(&x), "after a prefill");

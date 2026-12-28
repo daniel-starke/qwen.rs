@@ -1,10 +1,11 @@
-//! The 27B's DFlash2 drafter for the discrete GPU: its float forward ([`Drafter`]), its build, and how
-//! many of its drafts a text takes ([`Drafter::taken`]).
+//! The DFlash2 drafters of Qwen3.8-27B and Muse-Glimmer-1.5-30B for the discrete GPU: their float forward
+//! ([`Drafter`]), their build, and how many of their drafts a text takes ([`Drafter::taken`]).
 //!
 //! It drafts a block at once: the last token and [`Config::block`] - 1 masks at the positions from
 //! that token's on. The block attends to itself and to the positions before it, whose keys and values
 //! come from the hidden states after five of the model's layers. A candidate selector then picks a
-//! path through the best tokens of each position.
+//! path through the best tokens of each position. The block's embeddings are the model's as its table has
+//! them, also where the model itself normalizes them (Muse-Glimmer).
 //!
 //! `dflash.safetensors`, matrices as in [`super::build`]:
 //!
@@ -18,7 +19,7 @@
 //!
 //! The metadata's `config` is the checkpoint's `config.json`.
 
-use super::build::{self, Cal, Format};
+use super::build::{self, Cal, Format, Moments};
 use super::*;
 use crate::st::{parse_json, Json};
 
@@ -60,6 +61,8 @@ pub struct Config {
 	layers: usize,
 	window: usize,
 	theta: f64,
+	/// of all its norms
+	pub eps: f32,
 	heads: usize,
 	kv: usize,
 	hd: usize,
@@ -88,6 +91,7 @@ impl Config {
 			layers: n(c, "num_hidden_layers")?,
 			window: n(c, "sliding_window")?,
 			theta: num(rope, "rope_theta")?,
+			eps: num(c, "rms_norm_eps")? as f32,
 			heads: n(c, "num_attention_heads")?,
 			kv: n(c, "num_key_value_heads")?,
 			hd: n(c, "head_dim")?,
@@ -102,9 +106,9 @@ impl Config {
 		}
 	}
 
-	/// Whether it drafts for a model of the sizes `d`.
-	pub fn fits(&self, d: &Dims) -> bool {
-		self.w == d.w && self.reads.iter().all(|&l| l < d.nl)
+	/// Whether it drafts for a model of the hidden size `w` with `nl` layers.
+	pub fn fits(&self, w: usize, nl: usize) -> bool {
+		self.w == w && self.reads.iter().all(|&l| l < nl)
 	}
 
 	/// Layers, positions before a block that it sees, heads, key heads, a head's width, width of the
@@ -120,6 +124,11 @@ impl Config {
 			self.group,
 			self.rank,
 		]
+	}
+
+	/// The base of its rotary angles.
+	pub fn theta(&self) -> f64 {
+		self.theta
 	}
 
 	/// Tokens of a position that the selector chooses from.
@@ -147,6 +156,117 @@ impl Config {
 		[taps, q, kv, kv, w, taps, self.ff, self.ff, w]
 	}
 }
+
+/// Its attention.
+impl Config {
+	/// The attention of the blocks, each at its text's first row and its position there, on the card,
+	/// with products in f16.
+	fn gather_on(
+		&self,
+		g: &mut Gpu,
+		seqs: &[Seq],
+		[q, k, v, ck, cv]: [&[f32]; 5],
+	) -> Result<Vec<f32>, String> {
+		/// queries at once
+		const ROWS: usize = 2048;
+		let c = self;
+		let (b, hd, wq, kv) = (c.block, c.hd, c.heads * c.hd, c.kv * c.hd);
+		let mut o = Vec::with_capacity(q.len());
+		for s in seqs {
+			// (the products take whole blocks of 16 rows; those behind the last are zeros nobody sees)
+			let nc = s.n.next_multiple_of(16);
+			for blocks in s.blocks.chunks((ROWS / b).max(1)) {
+				let (r0, m) = (o.len() / wq, blocks.len() * b);
+				let (mp, start) = (m.next_multiple_of(16), g.mark());
+				let nk = nc + mp;
+				let whole = |x: &[f32], rows: usize, k: usize| {
+					let mut x = x.to_vec();
+					x.resize(rows * k, 0.0);
+					x
+				};
+				let qa = g.put(&whole(&q[r0 * wq..][..m * wq], mp, wq))?;
+				// the context's keys, then the blocks' own
+				let mut both = |c: &[f32], own: &[f32]| {
+					let mut x = whole(&c[s.at * kv..][..s.n * kv], nc, kv);
+					x.extend(whole(&own[r0 * kv..][..m * kv], mp, kv));
+					g.put(&x)
+				};
+				let (ka, va) = (both(ck, k)?, both(cv, v)?);
+				let words = nk.div_ceil(32);
+				let mut mask = vec![0u32; mp * words];
+				for (r, row) in mask.chunks_exact_mut(words).take(m).enumerate() {
+					let p = blocks[r / b];
+					let first = (p + r % b + 1).saturating_sub(c.window).min(p);
+					let own = nc + r / b * b;
+					let seen = (first..p).chain(own..own + b);
+					seen.for_each(|i| row[i / 32] |= 1 << (i % 32));
+				}
+				let (mask, oa) = (g.put(&mask)?, g.alloc(mp * wq)?);
+				let heads = (g.free().0 as usize / (4 * mp * nk) / 2).clamp(1, c.heads);
+				let sc = (0..heads).map(|_| g.alloc(mp * nk));
+				let sc = sc.collect::<Result<Vec<_>, _>>()?;
+				let of = |h: usize| h / (c.heads / c.kv) * hd;
+				let mut st = Steps::default();
+				for h0 in (0..c.heads).step_by(heads) {
+					let hs = h0..(h0 + heads).min(c.heads);
+					let at = |h: usize| (sc[h - h0], nk);
+					st.then();
+					for h in hs.clone() {
+						let (q, k) = ((qa.plus(h * hd), wq), (ka.plus(of(h)), kv));
+						st.gemm_half(q, k, at(h), [mp, nk, hd], false);
+					}
+					st.then();
+					for h in hs.clone() {
+						st.soft_masked(at(h).0, mask, [m, nk], hd);
+					}
+					st.then();
+					for h in hs {
+						let (v, o) = ((va.plus(of(h)), kv), (oa.plus(h * hd), wq));
+						st.gemm_half(at(h), v, o, [mp, hd, nk], true);
+					}
+				}
+				g.run(&st)?;
+				o.extend(g.download::<f32>(oa, m * wq)?);
+				g.reset(&start);
+			}
+		}
+		Ok(o)
+	}
+
+	/// The same on the cores.
+	fn gather(&self, blocks: &[(usize, usize)], [q, k, v, ck, cv]: [&[f32]; 5]) -> Vec<f32> {
+		let c = self;
+		let (b, hd, kv) = (c.block, c.hd, c.kv * c.hd);
+		let mut o = vec![0f32; q.len()];
+		refm::par_rows(&mut o, c.heads * hd, |r, o| {
+			let (at, p) = blocks[r / b];
+			// (a query sees the last `window` positions up to its own, and its whole block)
+			let first = (p + r % b + 1).saturating_sub(c.window).min(p);
+			for (h, o) in o.chunks_exact_mut(hd).enumerate() {
+				let kh = h / (c.heads / c.kv) * hd;
+				let q = &q[(r * c.heads + h) * hd..][..hd];
+				let rows = (first..p).map(|j| (ck, cv, at + j));
+				let own = (0..b).map(|j| (k, v, r / b * b + j));
+				let rows: Vec<_> = rows.chain(own).collect();
+				let score = |&(k, _, j): &(&[f32], &[f32], usize)| {
+					dot(q, &k[j * kv + kh..][..hd]) / (hd as f32).sqrt()
+				};
+				let mut s: Vec<f32> = rows.iter().map(score).collect();
+				let most = s.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+				s.iter_mut().for_each(|s| *s = (*s - most).exp());
+				let sum: f32 = s.iter().sum();
+				for (&(_, v, j), s) in rows.iter().zip(&s) {
+					let (v, s) = (&v[j * kv + kh..][..hd], s / sum);
+					o.iter_mut().zip(v).for_each(|(o, v)| *o += s * v);
+				}
+			}
+		});
+		o
+	}
+}
+
+/// The model's embeddings `[ids][w]` of the tokens `ids`, as its table has them.
+pub(crate) type Embed<'a> = &'a dyn Fn(&[u32]) -> Result<Vec<f32>, String>;
 
 /// Where its weights are from.
 enum From {
@@ -215,41 +335,44 @@ impl Drafter {
 	/// layer; `done` gets each of the matrices and its input.
 	fn context(
 		&self,
-		net: &mut Net,
+		g: &mut Gpu,
 		read: &dyn Fn(usize) -> Result<Vec<f32>, String>,
-		done: &mut dyn FnMut(&mut Net, usize, Vec<f32>, &[f32]) -> Result<(), String>,
+		done: &mut dyn FnMut(&mut Gpu, usize, Vec<f32>, &[f32]) -> Result<(), String>,
 	) -> Result<Vec<f32>, String> {
 		let mut y = Vec::new();
 		for (j, &l) in self.c.reads.iter().enumerate() {
 			let (x, w) = (read(l)?, self.fc(j)?);
-			let mark = net.g().mark();
-			let at = net.put_mat(&w, self.c.w)?;
-			let p = net
-				.products(&x, self.c.w, &[(at, self.c.w)], None)?
-				.remove(0);
-			net.g().reset(&mark);
+			let mark = g.mark();
+			let at = put_mat(g, &w, self.c.w)?;
+			let p = products(g, &x, self.c.w, &[(at, self.c.w)], None)?.remove(0);
+			g.reset(&mark);
 			match y.is_empty() {
 				true => y = p,
 				false => y.iter_mut().zip(&p).for_each(|(a, b)| *a += b),
 			}
-			done(net, j, w, &x)?;
+			done(g, j, w, &x)?;
 		}
 		let norm = self.vec("hidden_norm", "hidden_norm.weight")?;
-		Ok(refm::rmsnorm(&y, self.c.w, &norm))
+		Ok(self.norm(&y, &norm))
+	}
+
+	/// The rows `x` of its width, normalized, times `w`.
+	fn norm(&self, x: &[f32], w: &[f32]) -> Vec<f32> {
+		refm::rmsnorm_eps(x, self.c.w, w, self.c.eps)
 	}
 
 	/// The embeddings of each block: `first`, then masks.
-	fn start(&self, ck: &Checkpoint, first: &[u32]) -> Result<Vec<f32>, String> {
+	fn start(&self, embed: Embed, first: &[u32]) -> Result<Vec<f32>, String> {
 		let masks = std::iter::repeat_n(self.c.mask, self.c.block - 1);
 		let block = |&t: &u32| std::iter::once(t).chain(masks.clone());
-		embeddings(ck, first.iter().flat_map(block))
+		embed(&first.iter().flat_map(block).collect::<Vec<_>>())
 	}
 
 	/// Layer `i` over the blocks `x` `[..][block][w]` of `seqs` with the context `ctx`; with `grams`
 	/// the second moments of what its matrices read. The matrices, as read.
 	fn layer(
 		&self,
-		net: &mut Net,
+		g: &mut Gpu,
 		i: usize,
 		(seqs, ctx): (&[Seq], &[f32]),
 		x: &mut [f32],
@@ -261,37 +384,37 @@ impl Drafter {
 		let (mut mats, mut w) = (Vec::new(), Vec::new());
 		for ((own, theirs, t), &n) in MATS.iter().zip(&rows) {
 			let v = self.mat(&name(own), &name(theirs), n, widths[*t])?;
-			w.push((net.put_mat(&v, n)?, n));
+			w.push((put_mat(g, &v, n)?, n));
 			mats.push(v);
 		}
 		let v = VECS.iter().map(|(a, b)| self.vec(&name(a), &name(b)));
 		let v = v.collect::<Result<Vec<_>, _>>()?;
-		let g = |t: usize| grams.map(|g| g[t]);
+		let to = |t: usize| grams.map(|g| g[t]);
 		let add = |x: &mut [f32], y: &[f32]| x.iter_mut().zip(y).for_each(|(x, y)| *x += y);
 		// attention
-		let h = refm::rmsnorm(x, self.c.w, &v[0]);
-		let taps = net.products(&h, self.c.w, &w[..1], g(0))?.remove(0);
+		let h = self.norm(x, &v[0]);
+		let taps = products(g, &h, self.c.w, &w[..1], to(0))?.remove(0);
 		let h = self.conv(&h, &taps, &v[4], 0);
-		let q = net.products(&h, self.c.w, &w[1..2], g(1))?.remove(0);
-		let mut own = net.products(&h, self.c.w, &w[2..4], g(2))?;
-		let mut of = net.products(ctx, self.c.w, &w[2..4], g(2))?;
+		let q = products(g, &h, self.c.w, &w[1..2], to(1))?.remove(0);
+		let mut own = products(g, &h, self.c.w, &w[2..4], to(2))?;
+		let mut of = products(g, ctx, self.c.w, &w[2..4], to(2))?;
 		let (val, k) = (own.remove(1), own.remove(0));
 		let (cv, ck) = (of.remove(1), of.remove(0));
-		let o = self.attend(seqs, [q, k, val, ck, cv], &v[2], &v[3]);
-		let o = net.products(&o, widths[3], &w[4..5], g(3))?.remove(0);
+		let o = self.attend(g, seqs, [q, k, val, ck, cv], &v[2], &v[3])?;
+		let o = products(g, &o, widths[3], &w[4..5], to(3))?.remove(0);
 		add(x, &self.conv(&o, &taps, &v[4], 1));
 		// feed-forward
-		let h = refm::rmsnorm(x, self.c.w, &v[1]);
-		let taps = net.products(&h, self.c.w, &w[5..6], g(4))?.remove(0);
+		let h = self.norm(x, &v[1]);
+		let taps = products(g, &h, self.c.w, &w[5..6], to(4))?.remove(0);
 		let h = self.conv(&h, &taps, &v[5], 0);
 		let mut o = Vec::with_capacity(h.len());
 		for h in h.chunks(CHUNK * self.c.w) {
-			let mut y = net.products(h, self.c.w, &w[6..8], g(5))?;
+			let mut y = products(g, h, self.c.w, &w[6..8], to(5))?;
 			let (mut up, gate) = (y.remove(1), y.remove(0));
 			refm::par_rows(&mut up, c.ff, |t, up| {
 				quant::act::silu_mul_assign(&gate[t * c.ff..][..c.ff], up)
 			});
-			o.extend(net.products(&up, c.ff, &w[8..9], g(6))?.remove(0));
+			o.extend(products(g, &up, c.ff, &w[8..9], to(6))?.remove(0));
 		}
 		add(x, &self.conv(&o, &taps, &v[5], 1));
 		Ok(mats)
@@ -335,7 +458,7 @@ impl Drafter {
 			let cs: Vec<(f64, f64)> = f.iter().map(|f| (p * f).sin_cos()).collect();
 			for x in x.chunks_exact_mut(hd) {
 				let ms = x.iter().map(|&v| v as f64 * v as f64).sum::<f64>() / hd as f64;
-				let s = 1.0 / (ms + refm::EPS as f64).sqrt();
+				let s = 1.0 / (ms + self.c.eps as f64).sqrt();
 				let normed = x.iter_mut().zip(norm);
 				normed.for_each(|(x, n)| *x = (*x as f64 * s) as f32 * n);
 				for (i, &(s, c)) in cs.iter().enumerate() {
@@ -348,16 +471,17 @@ impl Drafter {
 	}
 
 	/// What each block's positions gather: queries, keys and values of the blocks, keys and values of
-	/// the context; `qn`, `kn`: the norms.
+	/// the context; `qn`, `kn`: the norms. On the cores, unless the card has [`Gpu::chains`].
 	fn attend(
 		&self,
+		g: &mut Gpu,
 		seqs: &[Seq],
 		[mut q, mut k, v, mut ck, cv]: [Vec<f32>; 5],
 		qn: &[f32],
 		kn: &[f32],
-	) -> Vec<f32> {
+	) -> Result<Vec<f32>, String> {
 		let c = &self.c;
-		let (b, hd, kv) = (c.block, c.hd, c.kv * c.hd);
+		let b = c.block;
 		// the blocks: their text's first row in the context, and their position in it
 		let blocks: Vec<(usize, usize)> = seqs
 			.iter()
@@ -367,46 +491,26 @@ impl Drafter {
 		self.turn(&mut q, c.heads, qn, &|r| blocks[r / b].1 + r % b);
 		self.turn(&mut k, c.kv, kn, &|r| blocks[r / b].1 + r % b);
 		self.turn(&mut ck, c.kv, kn, &|r| pos[r]);
-		let mut o = vec![0f32; q.len()];
-		refm::par_rows(&mut o, c.heads * hd, |r, o| {
-			let (at, p) = blocks[r / b];
-			// (a query sees the last `window` positions up to its own, and its whole block)
-			let first = (p + r % b + 1).saturating_sub(c.window).min(p);
-			for (h, o) in o.chunks_exact_mut(hd).enumerate() {
-				let kh = h / (c.heads / c.kv) * hd;
-				let q = &q[(r * c.heads + h) * hd..][..hd];
-				let rows = (first..p).map(|j| (&ck, &cv, at + j));
-				let own = (0..b).map(|j| (&k, &v, r / b * b + j));
-				let rows: Vec<_> = rows.chain(own).collect();
-				let score = |&(k, _, j): &(&Vec<f32>, &Vec<f32>, usize)| {
-					dot(q, &k[j * kv + kh..][..hd]) / (hd as f32).sqrt()
-				};
-				let mut s: Vec<f32> = rows.iter().map(score).collect();
-				let most = s.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-				s.iter_mut().for_each(|s| *s = (*s - most).exp());
-				let sum: f32 = s.iter().sum();
-				for (&(_, v, j), s) in rows.iter().zip(&s) {
-					let (v, s) = (&v[j * kv + kh..][..hd], s / sum);
-					o.iter_mut().zip(v).for_each(|(o, v)| *o += s * v);
-				}
-			}
-		});
-		o
+		match g.chains {
+			true => c.gather_on(g, seqs, [&q, &k, &v, &ck, &cv]),
+			false => Ok(c.gather(&blocks, [&q, &k, &v, &ck, &cv])),
+		}
 	}
 
 	/// How many of its drafts are the tokens that follow: per text, with its hidden states after the
-	/// layers it reads `[..][n][w]`, the mean number a block. `head`: the model's.
-	pub fn taken(
+	/// layers it reads `[..][n][w]`, the mean number a block. `head`: the model's. (The selector adds to
+	/// that one's results as they are, also where the model limits its logits, as Muse-Glimmer does.)
+	pub(crate) fn taken(
 		&self,
-		net: &mut Net,
-		ck: &Checkpoint,
+		g: &mut Gpu,
+		embed: Embed,
 		head: &[f32],
 		texts: &[(&Text, Vec<Vec<f32>>)],
 	) -> Result<Vec<f64>, String> {
 		/// positions between two blocks
 		const EVERY: usize = 8;
 		let (b, v) = (self.c.block, head.len() / self.c.w);
-		let start = net.g().mark();
+		let start = g.mark();
 		let (mut seqs, mut first, mut at) = (Vec::new(), Vec::new(), 0);
 		for (t, _) in texts {
 			let n = t.ids.len();
@@ -420,14 +524,14 @@ impl Drafter {
 			let j = self.c.reads.iter().position(|&r| r == l).unwrap();
 			Ok(texts.iter().flat_map(|t| &t.1[j]).copied().collect())
 		};
-		let ctx = self.context(net, &read, &mut |_, _, _, _| Ok(()))?;
-		let mut x = self.start(ck, &first)?;
+		let ctx = self.context(g, &read, &mut |_, _, _, _| Ok(()))?;
+		let mut x = self.start(embed, &first)?;
 		for i in 0..self.c.layers {
-			let mark = net.g().mark();
-			self.layer(net, i, (&seqs, &ctx), &mut x, None)?;
-			net.g().reset(&mark);
+			let mark = g.mark();
+			self.layer(g, i, (&seqs, &ctx), &mut x, None)?;
+			g.reset(&mark);
 		}
-		let x = refm::rmsnorm(&x, self.c.w, &self.vec("norm", "norm.weight")?);
+		let x = self.norm(&x, &self.vec("norm", "norm.weight")?);
 		let (r, sel) = (self.c.rank, "candidate_selector");
 		let w = self.mat(
 			"selector.hidden",
@@ -435,27 +539,36 @@ impl Drafter {
 			r,
 			self.c.w,
 		)?;
-		let w = (net.put_mat(&w, r)?, r);
-		let hidden = net.products(&x, self.c.w, &[w], None)?.remove(0);
+		let w = (put_mat(g, &w, r)?, r);
+		let hidden = products(g, &x, self.c.w, &[w], None)?.remove(0);
 		let before = self.vec("selector.before", &format!("{sel}.predecessor_codebook"))?;
 		let after = self.vec("selector.after", &format!("{sel}.successor_codebook"))?;
-		let head = (net.put_mat(head, v)?, v);
+		// (the rows that the fast product takes, and the rest)
+		let fast = v / 256 * 256;
+		let mut parts = Vec::new();
+		for r in [0..fast, fast..v].into_iter().filter(|r| !r.is_empty()) {
+			let w = &head[r.start * self.c.w..r.end * self.c.w];
+			parts.push((put_mat(g, w, r.len())?, r.len()));
+		}
 		// the best tokens of every position
 		let mut best: Vec<Vec<(f32, u32)>> = Vec::new();
 		for x in x.chunks(1024 * self.c.w) {
-			let l = net.products(x, self.c.w, &[head], None)?.remove(0);
+			let l = products(g, x, self.c.w, &parts, None)?;
 			let mut top = vec![Vec::new(); x.len() / self.c.w];
 			let p = top.as_mut_ptr() as usize;
 			quant::par_for(top.len(), |r| {
-				let mut o: Vec<(f32, u32)> = l[r * v..][..v].iter().copied().zip(0..).collect();
+				let row = |(l, p): (&Vec<f32>, &(_, usize))| l[r * p.1..][..p.1].to_vec();
+				let row = l.iter().zip(&parts).flat_map(row);
+				let mut o: Vec<(f32, u32)> = row.zip(0..).collect();
 				o.select_nth_unstable_by(self.c.best, |a, b| b.0.total_cmp(&a.0));
-				o.truncate(self.c.best);
+				// (a vector of its own: the other one has room for all tokens)
+				let o = o[..self.c.best].to_vec();
 				// SAFETY: an element is one task's
 				unsafe { *(p as *mut Vec<(f32, u32)>).add(r) = o };
 			});
 			best.append(&mut top);
 		}
-		net.g().reset(&start);
+		g.reset(&start);
 		let (mut out, mut at) = (Vec::new(), 0);
 		for ((t, _), s) in texts.iter().zip(&seqs) {
 			let mut sum = 0;
@@ -490,26 +603,29 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
 	s.iter().sum()
 }
 
-/// The drafter in `from`, calibrated on the hidden states that `cal` kept, to `p`.
-pub(super) fn build(
-	net: &mut Net,
-	ck: &Checkpoint,
+/// The drafter in `from`, calibrated on the hidden states that `cal` kept, to `p`. The card rests for
+/// `pause` after each matrix of a layer.
+pub(crate) fn build(
+	g: &mut Gpu,
 	from: &Path,
 	cal: &Cal,
 	p: &Path,
-	fmt: Format,
+	(fmt, pause): (Format, Duration),
 ) -> Result<(), String> {
 	let f = Drafter::open(from)?;
-	if !f.c.fits(&net.d) {
+	if !f.c.fits(cal.w, cal.nl) {
 		return Err(format!("{}: not a drafter of this model", from.display()));
 	}
 	let From::Float(own) = &f.from else {
 		unreachable!()
 	};
 	let mut d = Dense(Vec::new());
-	let ctx = f.context(net, &|l| cal.before(l + 1), &mut |net, j, w, x| {
-		let fb = build::moments_of(net, x, f.c.w)?;
-		build::quantize(net, &mut d, &format!("fc.{j}"), w, &fb, fmt)
+	let ctx = f.context(g, &|l| cal.before(l + 1), &mut |g, j, w, x| {
+		let start = g.mark();
+		let fb = build::moments_of(g, x, f.c.w)?;
+		build::quantize(g, &mut d, &format!("fc.{j}"), w, &fb, fmt)?;
+		g.reset(&start);
+		Ok(())
 	})?;
 	d.vector("hidden_norm", f.c.w, &own.f32("hidden_norm.weight")?);
 	let (mut seqs, mut first, mut at) = (Vec::new(), Vec::new(), 0);
@@ -520,20 +636,24 @@ pub(super) fn build(
 		seqs.push(Seq { at, n, blocks });
 		at += n;
 	}
-	let mut x = f.start(ck, &first)?;
+	let embed = |ids: &[u32]| embeddings(cal.ck, ids.iter().copied());
+	let mut x = f.start(&embed, &first)?;
 	let widths = f.c.widths();
 	for i in 0..f.c.layers {
 		let _s = span(|| format!("drafter layer {i}"));
-		let start = net.g().mark();
-		let grams = net.no_moments(&widths)?;
-		let mats = f.layer(net, i, (&seqs, &ctx), &mut x, Some(&grams))?;
+		let start = g.mark();
+		let grams = no_moments(g, &widths)?;
+		let mats = f.layer(g, i, (&seqs, &ctx), &mut x, Some(&grams))?;
 		let hs = grams.into_iter().zip(widths);
-		let hs = hs.map(|(a, k)| Ok((net.summed(a, k)?, k)));
-		let hs = hs.collect::<Result<_, String>>()?;
-		net.g().reset(&start);
+		let hs = hs.map(|(a, k)| Moments::at(g, a, k));
+		let hs: Vec<Moments> = hs.collect::<Result<_, String>>()?;
+		if !hs.iter().any(Moments::on_card) {
+			g.reset(&start);
+		}
 		let jobs = MATS.iter().zip(mats);
 		let jobs = jobs.map(|((n, _, t), w)| (format!("layers.{i}.{n}"), *t, fmt, w));
-		build::encode(net, &mut d, jobs.collect(), hs)?;
+		build::encode(g, &mut d, jobs.collect(), hs, pause)?;
+		g.reset(&start);
 		for (n, theirs) in VECS {
 			let v = own.f32(&format!("layers.{i}.{theirs}"))?;
 			d.vector(&format!("layers.{i}.{n}"), v.len().min(f.c.w), &v);
@@ -541,11 +661,11 @@ pub(super) fn build(
 	}
 	let norm = own.f32("norm.weight")?;
 	d.vector("norm", f.c.w, &norm);
-	let x = refm::rmsnorm(&x, f.c.w, &norm);
+	let x = f.norm(&x, &norm);
 	let (r, sel) = (f.c.rank, "candidate_selector");
 	let w = own.mat(&format!("{sel}.hidden_projection.weight"), r, f.c.w)?;
-	let fb = build::moments_of(net, &x, f.c.w)?;
-	build::quantize(net, &mut d, "selector.hidden", w, &fb, fmt)?;
+	let fb = build::moments_of(g, &x, f.c.w)?;
+	build::quantize(g, &mut d, "selector.hidden", w, &fb, fmt)?;
 	for (n, theirs) in [("before", "predecessor"), ("after", "successor")] {
 		let v = own.f32(&format!("{sel}.{theirs}_codebook"))?;
 		let mut h = vec![0u16; v.len()];
@@ -566,4 +686,63 @@ pub(super) fn build(
 		("config", config.replace('"', "\\\"")),
 	];
 	file::write(p, &meta, &d.0)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::search::Rng;
+
+	/// The attention on the card is that on the cores: texts that are longer than the window and
+	/// shorter, blocks of 8 and of 16, at a text's start too.
+	#[test]
+	fn the_card_gathers_what_the_cores_do() {
+		let Ok(mut g) = Gpu::new() else {
+			eprintln!("no card: skipped");
+			return;
+		};
+		let mut r = Rng(11);
+		let mut random = |n: usize| -> Vec<f32> {
+			let mut one = || (r.draw() >> 40) as f32 / (1u64 << 24) as f32 - 0.5;
+			(0..n).map(|_| 2.0 * one()).collect()
+		};
+		for block in [8, 16] {
+			let c = Config {
+				w: 512,
+				block,
+				mask: 0,
+				reads: vec![0],
+				layers: 1,
+				window: 100,
+				theta: 1e4,
+				eps: 1e-5,
+				heads: 4,
+				kv: 2,
+				hd: 128,
+				ff: 512,
+				group: 1,
+				rank: 1,
+				best: 1,
+			};
+			let seq = |at, n: usize, by| Seq {
+				at,
+				n,
+				blocks: (0..n).step_by(by).collect(),
+			};
+			let seqs = [seq(0, 333, 9), seq(333, 41, 40), seq(374, 2500, 11)];
+			let blocks = seqs
+				.iter()
+				.flat_map(|s| s.blocks.iter().map(|&p| (s.at, p)));
+			let blocks: Vec<_> = blocks.collect();
+			let (rows, n) = (blocks.len() * block, 374 + 2500);
+			let [q, k, v] = [512, 256, 256].map(|w| random(rows * w));
+			let [ck, cv] = [256, 256].map(|w| random(n * w));
+			let x = [&q[..], &k[..], &v[..], &ck[..], &cv[..]];
+			let (a, b) = (c.gather_on(&mut g, &seqs, x).unwrap(), c.gather(&blocks, x));
+			assert_eq!(a.len(), b.len());
+			let off = a.iter().zip(&b).map(|(a, b)| (a - b).powi(2)).sum::<f32>();
+			let off = (off / b.iter().map(|b| b * b).sum::<f32>()).sqrt();
+			assert!(off < 1e-3, "{block}: {off}");
+		}
+	}
 }

@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
+pub mod asr;
 mod auth;
 mod chatfmt;
 mod config;
@@ -28,7 +29,9 @@ mod http;
 pub mod images;
 mod json;
 mod mcp;
+mod musefmt;
 pub mod music;
+pub mod ocr;
 mod openai;
 mod opencode;
 pub mod profile;
@@ -55,12 +58,13 @@ use family::{codec, Opening};
 pub use prefixcache;
 use prefixcache::{Cache, Class};
 pub use prefixcache::{Layout, Snap as EngineSnap};
-use sampler::{sample, Rng, SampleParams};
+use sampler::{sample, Fed, Rng, SampleParams};
 use suffix::{
 	best_draft_src, ctx_policy, suffix_enabled, suffix_ev, suffix_global_cap, suffix_min_engine,
 	SuffixIndex, GRAM,
 };
 use tokenizer::chat::{self, Format, QWEN38};
+use tokenizer::qwen4::Segment;
 use tokenizer::{StreamDecoder, Thinking, Tokenizer, Turn};
 
 /// `QWEN_FLASH_COUPLED=1` (a decode knob, default off): coupled sampling on an engine that drafts, at temperature > 0. The
@@ -179,14 +183,15 @@ pub trait Engine: Send {
 	fn spec_k(&self) -> usize {
 		0
 	}
-	/// Feed `ids` (at most `spec_k`) tentatively and return the logits of
-	/// every position.
-	fn verify(&mut self, _ids: &[u32]) -> Result<Rows<'_>, String> {
+	/// Feed the tokens of `fed` (at most `spec_k`) tentatively and return the logits of
+	/// every one.
+	fn verify(&mut self, _fed: &Fed) -> Result<Rows<'_>, String> {
 		Err("this engine does not verify drafts".into())
 	}
-	/// Keep the first `n` tokens of the last `verify`; with `next` (the token
-	/// sampled after them, not fed yet) return the drafts to follow it.
-	fn accept(&mut self, _n: usize, _next: Option<u32>) -> Result<Vec<u32>, String> {
+	/// Of the last `verify` keep the tokens at the places `path`, each behind the one
+	/// before it; with `next` (the token sampled after them, not fed yet) return it
+	/// and the drafts to follow it, else nothing.
+	fn accept(&mut self, _path: &[usize], _next: Option<u32>) -> Result<Fed, String> {
 		Err("this engine does not verify drafts".into())
 	}
 	/// The sampler's shared noise for this request's drafts ([`coupled`]);
@@ -213,6 +218,8 @@ pub trait Engine: Send {
 /// image out in the prompt (the engine itself encodes it).
 #[derive(Clone, Copy, Debug)]
 pub struct ImageGeom {
+	/// How the tower's images are prepared.
+	pub rules: vision::Rules,
 	/// Pixels of a patch side, patches of a token's side.
 	pub patch: usize,
 	pub merge: usize,
@@ -225,13 +232,10 @@ pub struct ImageGeom {
 impl ImageGeom {
 	/// The grid an image of `width x height` pixels is resized to.
 	pub fn grid(&self, width: usize, height: usize) -> Result<vision::Grid, String> {
-		vision::smart_resize(
-			width,
-			height,
-			self.patch,
-			self.merge,
-			self.min_tokens,
-			self.max_tokens.max(1),
+		self.rules.grid(
+			[width, height],
+			[self.patch, self.merge],
+			[self.min_tokens, self.max_tokens],
 		)
 	}
 }
@@ -379,6 +383,12 @@ impl Loaded {
 	/// The chat family's tokens and levels.
 	pub fn format(&self) -> &'static Format {
 		self.info.chat.format()
+	}
+
+	/// The tokens of [`Loaded::live`].
+	#[cfg(test)]
+	pub(crate) fn held(&self) -> Option<Vec<u32>> {
+		self.live.lock().unwrap().clone()
 	}
 
 	/// `(n_ctx_train, n_vocab, n_embd)`, for llama-server's model `meta`.
@@ -744,6 +754,8 @@ world"
 			loaded: None,
 			images: Some(&g),
 			music: None,
+			ocr: None,
+			asr: None,
 		};
 		let mut out: Vec<u8> = Vec::new();
 		handle_request_h("GET", "/v1/models", &[], None, b"", r, &mut out).unwrap();
@@ -834,8 +846,8 @@ world"
 	// --- the engine, on a scripted engine and a byte-level tokenizer ---
 
 	/// A tokenizer with one token per byte (id = byte value) and the chat /
-	/// tool specials, written as a Hugging Face `tokenizer.json`. Qwen4's has
-	/// control tokens only.
+	/// tool specials, written as a Hugging Face `tokenizer.json`. Qwen4's and
+	/// Muse-Glimmer's have control tokens only.
 	fn byte_tokenizer() -> Tokenizer {
 		byte_tokenizer_for(chat::Family::Qwen38)
 	}
@@ -857,7 +869,9 @@ world"
 		let vocab: Vec<String> = (0..256)
 			.map(|b| format!("{}:{b}", jstr(&char::from_u32(map[b]).unwrap().to_string())))
 			.collect();
-		let added: Vec<String> = SPECIALS
+		let muse = format == chat::Family::Muse;
+		let specials: &[(&str, bool)] = if muse { &MUSE_SPECIALS } else { &SPECIALS };
+		let added: Vec<String> = specials
 			.iter()
 			.enumerate()
 			.map(|(i, (s, sp))| {
@@ -884,7 +898,14 @@ world"
 		std::fs::write(dir.join("tokenizer.json"), json).unwrap();
 		std::fs::write(
 			dir.join("tokenizer_config.json"),
-			"{\"eos_token\":\"<|im_end|>\"}",
+			format!(
+				"{{\"eos_token\":\"{}\"}}",
+				if muse {
+					"<|end_of_text|>"
+				} else {
+					"<|im_end|>"
+				}
+			),
 		)
 		.unwrap();
 		let tok = Tokenizer::from_hf_json(&dir.join("tokenizer.json")).unwrap();
@@ -907,9 +928,21 @@ world"
 		("</tool_response>", false),
 	];
 
+	const MUSE_SPECIALS: [(&str, bool); 9] = [
+		("<|begin_of_text|>", true),
+		("<|start|>", true),
+		("<|message|>", true),
+		("<|eom|>", true),
+		("<|eot|>", true),
+		("<|end_of_text|>", true),
+		("<|image_start|>", true),
+		("<|patch|>", true),
+		("<|image_end|>", true),
+	];
+
 	#[derive(Default)]
 	pub(crate) struct Log {
-		resets: usize,
+		pub resets: usize,
 		/// Length of each `forward` call.
 		calls: Vec<usize>,
 		/// Tokens fed since the last reset.
@@ -1012,6 +1045,14 @@ world"
 		scripted_server(tok, chat::Family::Qwen4, reply, 1 << 20, true)
 	}
 
+	/// A server for Muse-Glimmer that answers with `reply` and ends the turn.
+	pub(crate) fn muse_server(reply: &[tokenizer::qwen4::Segment]) -> (Loaded, Arc<Mutex<Log>>) {
+		let tok = byte_tokenizer_for(chat::Family::Muse);
+		let mut reply = tok.encode_segments(reply);
+		reply.push(tok.token_id("<|eot|>").unwrap());
+		scripted_server(tok, chat::Family::Muse, reply, 1 << 20, true)
+	}
+
 	fn scripted_server(
 		tok: Tokenizer,
 		chat: chat::Family,
@@ -1029,7 +1070,12 @@ world"
 			ctx_train: 4096,
 			n_vocab: nv,
 			n_embd: 8,
-			stop: vec![tok.eos(), tok.token_id("<|endoftext|>").unwrap()],
+			stop: chat
+				.format()
+				.stops
+				.iter()
+				.map(|s| tok.token_id(s).unwrap())
+				.collect(),
 			tag: "scripted".into(),
 			image: None,
 			chat,
@@ -1254,6 +1300,7 @@ world"
 		l.cache = Cache::new(prefixcache::Config::new(1 << 20, 100.0));
 		// 1 x 1 px at 4 tokens: resized to 64 x 64 px, 2 x 2 tokens
 		let geom = ImageGeom {
+			rules: vision::Rules::Qwen,
 			patch: 16,
 			merge: 2,
 			min_tokens: 4,
@@ -1324,7 +1371,7 @@ world"
 	}
 
 	/// Answers with `reply` through speculative verify steps of 4: it drafts
-	/// the reply itself, with the second draft of every other step wrong.
+	/// the reply itself, with the second draft of every other step wrong and a tree in every third.
 	struct SpecScripted {
 		reply: Vec<u32>,
 		nv: usize,
@@ -1363,34 +1410,44 @@ world"
 			4
 		}
 
-		fn verify(&mut self, ids: &[u32]) -> Result<Rows<'_>, String> {
-			assert!(!ids.is_empty() && ids.len() <= 4 && self.pending == 0);
+		fn verify(&mut self, fed: &Fed) -> Result<Rows<'_>, String> {
+			assert!(!fed.ids.is_empty() && fed.ids.len() <= 4 && self.pending == 0);
 			self.base.get_or_insert(self.pos);
-			self.pending = ids.len();
-			self.verifies.lock().unwrap().push(ids.len());
-			let rows: Vec<Vec<f32>> = (0..ids.len()).map(|j| self.row(self.pos + j)).collect();
+			self.pending = fed.ids.len();
+			self.verifies.lock().unwrap().push(fed.ids.len());
+			// (by the token's depth in the tree)
+			let mut depth = vec![0];
+			for &a in fed.after() {
+				depth.push(depth[a] + 1);
+			}
+			let rows: Vec<Vec<f32>> = depth.iter().map(|d| self.row(self.pos + d)).collect();
 			Ok(rows.into())
 		}
 
-		fn accept(&mut self, n: usize, next: Option<u32>) -> Result<Vec<u32>, String> {
-			assert!(n >= 1 && n <= self.pending);
+		fn accept(&mut self, path: &[usize], next: Option<u32>) -> Result<Fed, String> {
+			assert!(!path.is_empty() && path.iter().all(|&p| p < self.pending));
 			self.pending = 0;
-			self.pos += n;
+			self.pos += path.len();
 			let g = self.pos - self.base.unwrap();
 			assert_eq!(
 				next.map(|t| t == self.reply[g - 1]),
 				next.map(|_| true),
 				"next is the reply token sampled last"
 			);
-			let mut d: Vec<u32> = self.reply[g.min(self.reply.len())..]
-				.iter()
-				.copied()
-				.take(3)
-				.collect();
-			if self.verifies.lock().unwrap().len().is_multiple_of(2) && d.len() > 1 {
-				d[1] = 0;
+			let Some(next) = next else {
+				return Ok(Fed::default());
+			};
+			let steps = self.verifies.lock().unwrap().len();
+			let d = self.reply[g.min(self.reply.len())..].iter().copied();
+			let mut ids: Vec<u32> = std::iter::once(next).chain(d.take(3)).collect();
+			if steps.is_multiple_of(3) && ids.len() == 4 {
+				// a wrong guess beside the right one, which the third one follows
+				return Ok(Fed::tree(vec![next, 0, ids[1], ids[2]], vec![0, 0, 2]));
 			}
-			Ok(if next.is_some() { d } else { Vec::new() })
+			if steps.is_multiple_of(2) && ids.len() > 2 {
+				ids[2] = 0;
+			}
+			Ok(Fed::text(ids))
 		}
 	}
 
@@ -1606,6 +1663,8 @@ world"
 				loaded: Some(&l),
 				images: None,
 				music: None,
+				ocr: None,
+				asr: None,
 			},
 			&mut out,
 		)
@@ -1663,7 +1722,7 @@ world"
 	fn opencode_well_known_with_keys() {
 		let (mut l, _) = engine_server("x", 4096);
 		let doc = |l: &Loaded| {
-			let d = opencode::well_known_json(l, "h:1", [true, false]);
+			let d = opencode::well_known_json(l, "h:1", [true, false, false, false]);
 			assert!(!d.contains("secret"), "{d}");
 			Json::parse(d.as_bytes()).unwrap()
 		};
@@ -1704,6 +1763,8 @@ world"
 				loaded: Some(&l),
 				images: None,
 				music: None,
+				ocr: None,
+				asr: None,
 			},
 			&mut out,
 		)

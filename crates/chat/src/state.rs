@@ -1,12 +1,14 @@
 //! A sequence's state as the host keeps it, and back: for prefix caches.
 //!
 //! Two parts. The first is what cannot be cut, as the recurrences and the rows before for
-//! the convolutions. The second is the keys and values in chunks of [`SEG`] positions of all
-//! attention layers. A full chunk never changes, so the states of a
+//! the convolutions, and behind it the keys and values of the layers that see the last positions
+//! only ([`Round`]). The second is those of all other attention layers. Both keys and values are in
+//! chunks of [`SEG`] positions. A full chunk never changes, so the states of a
 //! conversation share it, and one whose content is still where the layers read
 //! it is not copied again in either direction.
 
 use std::mem::MaybeUninit;
+use std::ops::Range;
 use std::sync::{Arc, Weak};
 
 use quant::snap::{Chunk, Data};
@@ -22,32 +24,95 @@ const THREADS: usize = 8;
 /// Where some bytes of the state are: buffer, first byte, number.
 pub type Place = (Buf, u64, u64);
 
+/// The keys and values of layers that see the last positions only: their places are taken again when
+/// the text has gone round them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Round {
+	/// positions before its own that a position sees
+	pub before: usize,
+	/// chunks that there are places for: more than `before` and a call touch
+	pub chunks: usize,
+}
+
+impl Round {
+	/// The first chunk that what follows `pos` positions sees.
+	fn first(&self, pos: usize) -> usize {
+		pos.saturating_sub(self.before) / SEG
+	}
+}
+
+/// Chunks by the places that hold what they do.
+#[derive(Default)]
+struct Held {
+	/// which one, and it
+	places: Vec<(usize, Weak<Data>)>,
+	/// places that the chunks go round; 0: each has its own
+	round: usize,
+}
+
+impl Held {
+	fn place(&self, seg: usize) -> usize {
+		match self.round {
+			0 => seg,
+			n => seg % n,
+		}
+	}
+
+	fn touch(&mut self, pos: usize, n: usize) {
+		let end = (pos + n).div_ceil(SEG);
+		let end = match self.round {
+			0 => end.min(self.places.len()),
+			_ => end,
+		};
+		for seg in pos / SEG..end {
+			let i = self.place(seg);
+			if let Some(p) = self.places.get_mut(i) {
+				p.1 = Weak::new();
+			}
+		}
+	}
+
+	fn get(&self, seg: usize) -> Option<Chunk> {
+		let (of, c) = self.places.get(self.place(seg))?;
+		c.upgrade().filter(|_| *of == seg)
+	}
+
+	fn set(&mut self, seg: usize, c: Weak<Data>) {
+		let i = self.place(seg);
+		if self.places.len() <= i {
+			self.places.resize(i + 1, (0, Weak::new()));
+		}
+		self.places[i] = (seg, c);
+	}
+}
+
 /// What of the layers' keys and values is known to equal a chunk.
 #[derive(Default)]
 pub struct Saved {
 	/// mapped room for what passes through, made on first use
 	stage: Option<Buf>,
-	held: Vec<Weak<Data>>,
+	all: Held,
+	/// of the layers with a [`Round`]
+	last: Held,
 }
 
 impl Saved {
+	/// For the layers `k`.
+	pub fn of(k: &impl Kept) -> Saved {
+		let last = Held {
+			round: k.round().map_or(0, |r| r.chunks),
+			..Held::default()
+		};
+		Saved {
+			last,
+			..Saved::default()
+		}
+	}
+
 	/// Positions `pos..pos + n` are about to be written.
 	pub fn touch(&mut self, pos: usize, n: usize) {
-		let last = (pos + n).div_ceil(SEG).min(self.held.len());
-		for h in self.held.iter_mut().take(last).skip(pos / SEG) {
-			*h = Weak::new();
-		}
-	}
-
-	fn holds(&self, seg: usize) -> Option<Chunk> {
-		self.held.get(seg)?.upgrade()
-	}
-
-	fn set(&mut self, seg: usize, c: Weak<Data>) {
-		if self.held.len() <= seg {
-			self.held.resize(seg + 1, Weak::new());
-		}
-		self.held[seg] = c;
+		self.all.touch(pos, n);
+		self.last.touch(pos, n);
 	}
 
 	pub fn free(&mut self, card: &Card) {
@@ -127,11 +192,22 @@ pub trait Kept {
 	/// The first `n` positions of chunk `seg` of the keys and values.
 	fn chunk(&self, seg: usize, n: usize) -> Vec<Place>;
 
+	/// Of layers that see the last positions only, if there are any; they are not in [`Kept::chunk`].
+	fn round(&self) -> Option<Round> {
+		None
+	}
+
+	/// [`Kept::chunk`] of those layers.
+	fn last_chunk(&self, _seg: usize, _n: usize) -> Vec<Place> {
+		Vec::new()
+	}
+
 	fn stage(&self, s: &mut Saved) -> Result<Buf, String> {
 		if let Some(b) = s.stage {
 			return Ok(b);
 		}
-		let n = bytes(&self.fixed(0)).max(bytes(&self.chunk(0, SEG)));
+		let all = [self.fixed(0), self.chunk(0, SEG), self.last_chunk(0, SEG)];
+		let n = all.iter().map(|v| bytes(v)).max().unwrap_or(0);
 		let b = self.card().buf(n as u64, Mem::HostCached)?;
 		s.stage = Some(b);
 		Ok(b)
@@ -187,25 +263,27 @@ pub trait Kept {
 		}
 	}
 
+	/// The chunks of a state after `pos` positions: of layers with a [`Round`], and of the others.
+	fn segments(&self, pos: usize) -> [Range<usize>; 2] {
+		let end = pos.div_ceil(SEG);
+		[self.round().map_or(end, |r| r.first(pos))..end, 0..end]
+	}
+
 	/// The state after `pos` positions; `row`: as for [`Kept::fixed`], 0 after [`Kept::load`]. No
 	/// job may be running, here and in [`Kept::load`].
 	fn save(&self, s: &mut Saved, pos: usize, row: usize) -> Result<[Vec<Chunk>; 2], String> {
 		let stage = self.stage(s)?;
-		let fixed = self.read(&self.fixed(row), stage)?;
-		let mut keys = Vec::with_capacity(pos.div_ceil(SEG));
-		for seg in 0..pos.div_ceil(SEG) {
-			let n = SEG.min(pos - seg * SEG);
-			if let (SEG, Some(c)) = (n, s.holds(seg)) {
-				keys.push(c);
-				continue;
-			}
-			let c = self.read(&self.chunk(seg, n), stage)?;
-			if n == SEG {
-				s.set(seg, Arc::downgrade(&c));
-			}
-			keys.push(c);
+		let mut fixed = Vec::new();
+		// (an empty chunk would tie all states on a disk to the first one that had it)
+		let own = self.fixed(row);
+		if !own.is_empty() {
+			fixed.push(self.read(&own, stage)?);
 		}
-		Ok([vec![fixed], keys])
+		let [last, all] = self.segments(pos).map(|r| (r, pos));
+		let recent = |i: usize, n: usize| self.last_chunk(i, n);
+		fixed.extend(save_keys(self, &mut s.last, last, stage, recent)?);
+		let keys = save_keys(self, &mut s.all, all, stage, |i, n| self.chunk(i, n))?;
+		Ok([fixed, keys])
 	}
 
 	/// Back to a state of [`Kept::save`]. One that is not for these layers is
@@ -217,33 +295,72 @@ pub trait Kept {
 		fixed: &[Chunk],
 		keys: &[Chunk],
 	) -> Result<(), String> {
-		let segs = pos.div_ceil(SEG);
-		let places = |i: usize| self.chunk(i, SEG.min(pos - i * SEG));
-		let [f] = fixed else {
-			return Err(format!("a state in {} chunks, not 1", fixed.len()));
+		let own = self.fixed(0);
+		let (f, recent) = fixed.split_at(fixed.len().min(!own.is_empty() as usize));
+		let [last, all] = self.segments(pos);
+		let fits = |segs: &Range<usize>, c: &[Chunk], at: &dyn Fn(usize, usize) -> Vec<Place>| {
+			let whole = |(i, c): (usize, &Chunk)| c.len() == bytes(&at(i, SEG.min(pos - i * SEG)));
+			segs.len() == c.len() && segs.clone().zip(c).all(whole)
 		};
-		if f.len() != bytes(&self.fixed(0))
-			|| keys.len() != segs
-			|| keys
-				.iter()
-				.enumerate()
-				.any(|(i, c)| c.len() != bytes(&places(i)))
+		if f.iter().map(|c| c.len()).sum::<usize>() != bytes(&own)
+			|| !fits(&last, recent, &|i, n| self.last_chunk(i, n))
+			|| !fits(&all, keys, &|i, n| self.chunk(i, n))
 		{
 			return Err(format!("not a state after {pos} positions"));
 		}
 		let stage = self.stage(s)?;
-		for (i, c) in keys.iter().enumerate() {
-			if s.holds(i).is_some_and(|h| Arc::ptr_eq(&h, c)) {
-				continue;
-			}
-			s.set(i, Weak::new());
-			self.write(&places(i), stage, c.bytes())?;
-			if (i + 1) * SEG <= pos {
-				s.set(i, Arc::downgrade(c));
-			}
-		}
-		self.write(&self.fixed(0), stage, f.bytes())
+		let (last, all) = ((last, pos), (all, pos));
+		let at = |i: usize, n: usize| self.last_chunk(i, n);
+		load_keys(self, &mut s.last, last, stage, recent, at)?;
+		load_keys(self, &mut s.all, all, stage, keys, |i, n| self.chunk(i, n))?;
+		f.iter()
+			.try_for_each(|f| self.write(&own, stage, f.bytes()))
 	}
+}
+
+/// The chunks `segs` of the state of `k` after `pos` positions, whose places `at` says.
+fn save_keys(
+	k: &(impl Kept + ?Sized),
+	held: &mut Held,
+	(segs, pos): (Range<usize>, usize),
+	stage: Buf,
+	at: impl Fn(usize, usize) -> Vec<Place>,
+) -> Result<Vec<Chunk>, String> {
+	let one = |seg: usize| {
+		let n = SEG.min(pos - seg * SEG);
+		if let (SEG, Some(c)) = (n, held.get(seg)) {
+			return Ok(c);
+		}
+		let c = k.read(&at(seg, n), stage)?;
+		if n == SEG {
+			held.set(seg, Arc::downgrade(&c));
+		}
+		Ok(c)
+	};
+	segs.map(one).collect()
+}
+
+/// [`save_keys`] back.
+fn load_keys(
+	k: &(impl Kept + ?Sized),
+	held: &mut Held,
+	(segs, pos): (Range<usize>, usize),
+	stage: Buf,
+	keys: &[Chunk],
+	at: impl Fn(usize, usize) -> Vec<Place>,
+) -> Result<(), String> {
+	for (seg, c) in segs.zip(keys) {
+		if held.get(seg).is_some_and(|h| Arc::ptr_eq(&h, c)) {
+			continue;
+		}
+		held.set(seg, Weak::new());
+		let n = SEG.min(pos - seg * SEG);
+		k.write(&at(seg, n), stage, c.bytes())?;
+		if n == SEG {
+			held.set(seg, Arc::downgrade(c));
+		}
+	}
+	Ok(())
 }
 
 #[cfg(test)]
@@ -253,9 +370,9 @@ mod tests {
 	#[test]
 	fn written_positions_are_not_held() {
 		let c: Chunk = Arc::new(Data::U8(Vec::new()));
-		let mut s = Saved::default();
-		let fill = |s: &mut Saved| (0..5).for_each(|i| s.set(i, Arc::downgrade(&c)));
-		let held = |s: &Saved| (0..6).map(|i| s.holds(i).is_some()).collect::<Vec<_>>();
+		let mut s = Held::default();
+		let fill = |s: &mut Held| (0..5).for_each(|i| s.set(i, Arc::downgrade(&c)));
+		let held = |s: &Held| (0..6).map(|i| s.get(i).is_some()).collect::<Vec<_>>();
 		fill(&mut s);
 		s.touch(SEG, 1);
 		assert_eq!(held(&s), [true, false, true, true, true, false]);
@@ -264,6 +381,41 @@ mod tests {
 		assert_eq!(held(&s), [true, false, false, true, true, false]);
 		s.touch(4 * SEG, 100 * SEG);
 		assert_eq!(held(&s), [true, false, false, true, false, false]);
+	}
+
+	#[test]
+	fn places_that_the_text_goes_round_hold_the_last_chunk() {
+		let c: Chunk = Arc::new(Data::U8(Vec::new()));
+		let mut s = Held {
+			round: 4,
+			..Held::default()
+		};
+		let held = |s: &Held| (0..10).filter(|&i| s.get(i).is_some()).collect::<Vec<_>>();
+		(0..6).for_each(|i| s.set(i, Arc::downgrade(&c)));
+		assert_eq!(held(&s), [2, 3, 4, 5]);
+		// writing chunk 6 takes the place of 2, and 5 may be written on
+		s.touch(6 * SEG - 1, 2);
+		assert_eq!(held(&s), [3, 4]);
+		// (another sequence's first chunks)
+		s.touch(0, 1);
+		assert_eq!(held(&s), [3]);
+		s.touch(100 * SEG, 9 * SEG);
+		assert!(held(&s).is_empty());
+	}
+
+	/// What a position sees is saved, and still there: after a call that was taken back too.
+	#[test]
+	fn a_window_is_in_its_last_chunks() {
+		let r = Round {
+			before: 2047,
+			chunks: 4,
+		};
+		for pos in (0..9 * SEG).chain([1 << 20]) {
+			let (first, end) = (r.first(pos), pos.div_ceil(SEG));
+			assert!(first * SEG <= pos.saturating_sub(r.before) && end - first <= 3);
+			// (up to 16 positions behind `pos` were written, which took these places)
+			assert!(first * SEG >= (pos + 16).saturating_sub(r.chunks * SEG));
+		}
 	}
 
 	#[test]

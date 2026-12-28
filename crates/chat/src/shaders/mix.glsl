@@ -5,7 +5,7 @@
 #include "common.glsl"
 #include "dims.glsl"
 // A hyper-connection's second matrix and the mix it weights, for a piece:
-//   o[t][i] = 1/4 sum_c sigmoid(sum_k w[c][i][k] m[t][k]) xn[t][c][i]
+//   o[t][i] = 1/4 sum_c sigmoid(sum_k w[c][i][k] m[t][k]) xn[t][c][i] gain[c][i]
 // m [n][256] f16, xn [n][4][2048] f16. A subgroup computes 16 columns i of
 // all 4 streams for 16 BT positions.
 // -DWF: w is f16, `unpack.glsl`'s.
@@ -18,7 +18,7 @@ layout(constant_id = 1) const uint BT = 4;
 #else
 #define WB B1
 #endif
-layout(push_constant) uniform Pc { WB w; F1 rs; H1 m; H1 xn; F1 o; };
+layout(push_constant) uniform Pc { WB w; F1 rs; H1 m; H1 xn; F1 o; F1 gain; };
 
 #define RM gl_CooperativeMatrixLayoutRowMajor
 #define CM gl_CooperativeMatrixLayoutColumnMajor
@@ -57,11 +57,12 @@ void main() {
         [[unroll]] for (uint c = 0u; c < 4u; c++) {
             FAC sr;
             coopMatLoad(sr, rs.v, c * W + i0, 0u, CM);
-            FAC g = acc[c * BT + j] * sr;
+            FAC g = acc[c * BT + j] * sr, gc;
+            coopMatLoad(gc, gain.v, c * W + i0, 0u, CM);
             HAC x;
             coopMatLoad(x, xn.v, t * 4u * W + c * W + i0, 4u * W, CM);
             [[unroll]] for (uint q = 0u; q < s.length(); q++) {
-                s[q] += 0.25 * float(x[q]) / (1.0 + exp(-g[q]));
+                s[q] += 0.25 * (float(x[q]) * gc[q]) / (1.0 + exp(-g[q]));
             }
         }
         coopMatStore(s, o.v, t * W + i0, W, CM);

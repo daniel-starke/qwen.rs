@@ -29,17 +29,26 @@ pub fn scale(rms: f32) -> f32 {
 /// error within its levels and what is cut off at their ends (few rows have weights that far
 /// out, but those lose much).
 pub fn scales(w: &[f32], k: usize) -> Vec<f32> {
-	scales_by(w, k, 3.1, 24)
+	scales_by(w, k, tries(false))
 }
 
 /// [`scales`] of a first code that a second one follows. That one takes nearly all of the first
 /// one's error, but not what is cut off.
 pub fn scales_first(w: &[f32], k: usize) -> Vec<f32> {
-	scales_by(w, k, 3.1 * 0.076, 36)
+	scales_by(w, k, tries(true))
+}
+
+/// The code's error in levels that [`scales`] count, and how many they try; `first`: those of
+/// [`scales_first`].
+pub fn tries(first: bool) -> (f32, usize) {
+	match first {
+		false => (3.1, 24),
+		true => (3.1 * 0.076, 36),
+	}
 }
 
 /// `error`: the code's error in levels; as many scales are tried, each a tenth larger.
-fn scales_by(w: &[f32], k: usize, error: f32, tries: usize) -> Vec<f32> {
+fn scales_by(w: &[f32], k: usize, (error, tries): (f32, usize)) -> Vec<f32> {
 	/// the last level
 	const LAST: f32 = 123.0;
 	let mut s = vec![0f32; w.len() / k];

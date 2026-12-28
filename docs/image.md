@@ -582,6 +582,8 @@ qimage_gate OUT/image.card GOT --refs REF
 python crates/imagegen/scripts/gate.py REF NOISE GOT --lpips WEIGHTS --read http://127.0.0.1:8080
 ```
 
+(`qimage_gate` is `cargo run --release -p imagegen --features vulkan --example qimage_gate --`, `qimage_stageref` the same with its name.)
+
 `examples/cardbench.rs` times a step and the decoder alone, with `QWEN_CARD_SHARES=1` by kernel;
 `examples/kernbench.rs` times a kernel's `.spv` files against each other. Check an edit whose reference is not square too: its latents (78 x 52)
 are no multiple of the kernels' tiles. `QWEN_IMAGE_ONE=te.gu,dit.down:4-9,..` leaves

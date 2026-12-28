@@ -65,7 +65,7 @@ fn qwen4_dims_come_from_the_config() {
 #[test]
 fn a_family_checks_its_steps() {
 	let mut o = crate::Options::new("ck", "out");
-	let [q4, q35] = &crate::FAMILIES;
+	let [q4, q35, muse] = &crate::FAMILIES;
 	assert!(q4.check(&o).is_ok() && q35.check(&o).is_ok());
 	o.steps = vec!["emb".into(), "ngram".into()];
 	assert!(q4.check(&o).is_ok());
@@ -81,6 +81,9 @@ fn a_family_checks_its_steps() {
 		.contains("emb,ngram,weights,vis,sets"));
 	o.steps.clear();
 	o.drafter = Some("dflash".into());
-	assert!(q35.check(&o).is_ok());
+	assert!(q35.check(&o).is_ok() && muse.check(&o).is_ok());
 	assert!(q4.check(&o).unwrap_err().contains("--card-drafter"));
+	o.drafter = None;
+	o.steps = vec!["emb".into(), "weights".into(), "sets".into()];
+	assert!(muse.check(&o).is_ok());
 }

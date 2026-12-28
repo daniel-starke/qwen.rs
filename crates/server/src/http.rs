@@ -4,12 +4,14 @@
 use crate::*;
 
 /// What a connection's thread serves: the settings, the chat engine if
-/// any, image and music generation if configured.
+/// any, image and music generation, the reading of images and the writing down of speech if configured.
 pub(crate) struct Service {
 	cfg: Arc<ServerConfig>,
 	loaded: Option<Arc<Loaded>>,
 	images: Option<Arc<images::Images>>,
 	music: Option<music::Music>,
+	ocr: Option<ocr::Ocr>,
+	asr: Option<asr::Asr>,
 }
 
 pub(crate) fn handle_conn(stream: TcpStream, srv: &Service) {
@@ -75,6 +77,8 @@ pub(crate) fn handle_conn(stream: TcpStream, srv: &Service) {
 		loaded: srv.loaded.as_deref(),
 		images: srv.images.as_deref(),
 		music: srv.music.as_ref(),
+		ocr: srv.ocr.as_ref(),
+		asr: srv.asr.as_ref(),
 	};
 	let _ = handle_request_h(method, path, &headers, local, &body, r, w);
 }
@@ -147,6 +151,7 @@ pub(crate) fn request_header(method: &str, path: &str, ua: &str) {
 			| "/chat/completions"
 			| "/v1/images/generations"
 			| "/v1/images/edits"
+			| "/v1/audio/transcriptions"
 	);
 	if method != "POST" || !gen || !quant::progress::enabled() {
 		return;
@@ -202,16 +207,20 @@ pub(crate) fn handle_request(
 		loaded,
 		images: None,
 		music: None,
+		ocr: None,
+		asr: None,
 	};
 	handle_request_h(method, path, &[], None, body, r, w)
 }
 
-/// What a request may reach: the chat engine, image and music generation.
+/// What a request may reach: the chat engine, image and music generation, the readers of images and of speech.
 #[derive(Clone, Copy)]
 pub(crate) struct Route<'a> {
 	pub(crate) loaded: Option<&'a Loaded>,
 	pub(crate) images: Option<&'a images::Images>,
 	pub(crate) music: Option<&'a music::Music>,
+	pub(crate) ocr: Option<&'a ocr::Ocr>,
+	pub(crate) asr: Option<&'a asr::Asr>,
 }
 
 /// [`handle_request`] with the request's headers (lower-case names) and the
@@ -229,6 +238,8 @@ pub(crate) fn handle_request_h(
 		loaded,
 		images: img,
 		music,
+		ocr,
+		asr,
 	} = r;
 	// Route on the path alone. Claude Code posts to `/v1/messages?beta=true`,
 	// and matching the raw request target meant that 404'd, which the client
@@ -262,15 +273,28 @@ pub(crate) fn handle_request_h(
 					.map(|(_, v)| v.clone())
 					.or_else(|| local.map(|a| a.to_string()))
 					.unwrap_or_else(|| "127.0.0.1".to_string());
-				let body = opencode::well_known_json(l, &host, [img.is_some(), music.is_some()]);
+				let media = [img.is_some(), music.is_some(), ocr.is_some(), asr.is_some()];
+				let body = opencode::well_known_json(l, &host, media);
 				respond_json(w, 200, "OK", &body)
 			}
 			None => write_error(w, 503, "model not loaded"),
 		},
-		(_, "/mcp") => match (img, music) {
-			(None, None) => write_error(w, 404, "MCP tools need --image-model or --music-model"),
-			(images, music) => mcp::handle(w, mcp::Tools { images, music }, method, headers, body),
-		},
+		(_, "/mcp") => {
+			let tools = mcp::Tools {
+				images: img,
+				music,
+				ocr,
+				asr,
+			};
+			match tools.any() {
+				true => mcp::handle(w, tools, method, headers, body),
+				false => write_error(
+					w,
+					404,
+					"MCP tools need --image-model, --music-model, --ocr-model or --asr-model",
+				),
+			}
+		}
 		("POST", "/v1/images/generations" | "/images/generations") => match img {
 			Some(g) => images::handle_generations(w, g, body),
 			None => write_error(w, 404, "image generation is not enabled (--image-model)"),
@@ -279,11 +303,15 @@ pub(crate) fn handle_request_h(
 			Some(g) => images::handle_edits(w, g, ct, body),
 			None => write_error(w, 404, "image generation is not enabled (--image-model)"),
 		},
+		("POST", "/v1/audio/transcriptions" | "/audio/transcriptions") => match asr {
+			Some(m) => asr::handle(w, m, ct, body),
+			None => write_error(w, 404, "speech recognition is not enabled (--asr-model)"),
+		},
 		// `/models` is llama-server's alias. The `meta` object is llama-server's
 		// too (an OpenAI or Anthropic client ignores it); there must be no
 		// `status` field, which is what tells Zed's llama.cpp provider it is
 		// talking to a multi-model router rather than one loaded model.
-		// Without a chat engine the image or music model is the one listed, if any.
+		// Without a chat engine the image, music, OCR or speech model is the one listed, if any.
 		("GET", "/v1/models" | "/models") => {
 			let meta = loaded.map_or(String::new(), |l| {
 				format!(",\"meta\":{}", openai::model_meta_json(l))
@@ -291,7 +319,9 @@ pub(crate) fn handle_request_h(
 			let id = loaded
 				.map(|l| l.model_id())
 				.or_else(|| img.map(|g| g.info().id))
-				.or_else(|| music.map(|_| "ace-music-v1-flash"));
+				.or_else(|| music.map(|_| "ace-music-v1-flash"))
+				.or_else(|| ocr.map(|_| "glm-ocr"))
+				.or_else(|| asr.map(|_| asr::ID));
 			let data = id.map_or(String::new(), |m| {
 				format!(
 					"{{\"id\":{},\"type\":\"model\",\"object\":\"model\",\"created\":0,\"owned_by\":\"qwen.rs\"{meta}}}",
@@ -409,13 +439,15 @@ fn announce_keys(cfg: &ServerConfig) {
 	}
 }
 
-/// Serve only the image routes (`/mcp`, `/v1/images/*`) and music (`/mcp`) with the settings
-/// `cfg`: no chat model.
+/// Serve only the image routes (`/mcp`, `/v1/images/*`), music, OCR (`/mcp`) and speech (`/mcp`,
+/// `/v1/audio/transcriptions`) with the settings `cfg`: no chat model.
 pub fn serve_media(cfg: ServerConfig, host: &str, port: u16) {
 	let cfg = Arc::new(cfg);
 	let srv = Arc::new(Service {
 		images: cfg.images.clone().map(images::Images::start),
 		music: cfg.music.clone().map(music::Music::new),
+		ocr: cfg.ocr.clone().map(ocr::Ocr::new),
+		asr: cfg.asr.clone().map(asr::Asr::new),
 		cfg,
 		loaded: None,
 	});
@@ -431,7 +463,12 @@ pub fn serve_media(cfg: ServerConfig, host: &str, port: u16) {
 	let images = images.map(|c| format!("images: {}", c.dir.display()));
 	let music = srv.cfg.music.as_ref();
 	let music = music.map(|c| format!("music: {}", c.card.display()));
-	let what: Vec<String> = images.into_iter().chain(music).collect();
+	let ocr = srv.cfg.ocr.as_ref();
+	let ocr = ocr.map(|c| format!("OCR: {}", c.dir.display()));
+	let speech = srv.cfg.asr.as_ref();
+	let speech = speech.map(|c| format!("speech: {}", c.dir.display()));
+	let what = images.into_iter().chain(music).chain(ocr).chain(speech);
+	let what: Vec<String> = what.collect();
 	eprintln!(
 		"qwen.rs HTTP server listening on http://{addr}  ({}, loaded for a job; no chat; MCP at /mcp)",
 		what.join(", ")
@@ -468,11 +505,35 @@ pub(crate) fn serve_loaded(loaded: Loaded, host: &str, port: u16, what: &str) {
 		});
 		m
 	});
+	let ocr = loaded.cfg.ocr.clone().map(|c| {
+		let l = loaded.clone();
+		let o = ocr::Ocr::new(c);
+		o.on_job(move || {
+			l.eng
+				.lock()
+				.unwrap_or_else(|e| e.into_inner())
+				.release_devices();
+		});
+		o
+	});
+	let asr = loaded.cfg.asr.clone().map(|c| {
+		let l = loaded.clone();
+		let a = asr::Asr::new(c);
+		a.on_job(move || {
+			l.eng
+				.lock()
+				.unwrap_or_else(|e| e.into_inner())
+				.release_devices();
+		});
+		a
+	});
 	let srv = Arc::new(Service {
 		cfg: loaded.cfg.clone(),
 		loaded: Some(loaded),
 		images,
 		music,
+		ocr,
+		asr,
 	});
 	let addr = format!("{host}:{port}");
 	let listener = match TcpListener::bind(&addr) {
@@ -506,6 +567,8 @@ mod tests {
 			loaded: None,
 			images: None,
 			music: None,
+			ocr: None,
+			asr: None,
 		};
 		let listener = TcpListener::bind("127.0.0.1:0").unwrap();
 		let addr = listener.local_addr().unwrap();

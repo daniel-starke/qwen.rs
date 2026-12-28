@@ -1,8 +1,9 @@
 //! Host-side support for the engines, builds and tools: the worker pool
 //! (`parallel`), f16 conversion, the f32 reference kernels the float models
 //! and checks use (attention, activations), run-time knobs, timing, energy and
-//! CPU-time meters, progress lines, calibration fits, state snapshots, the
-//! recycling allocator and the trellis code's level function.
+//! CPU-time meters, progress lines, calibration fits, state snapshots, rows of BF16 and int8, the
+//! Fourier transform, the recycling allocator and the trellis code's level
+//! function.
 
 pub mod act;
 pub mod alloc;
@@ -10,13 +11,16 @@ pub mod attn;
 pub mod calib;
 pub mod cputime;
 pub mod energy;
+pub mod fft;
 pub mod fp16;
 pub mod knob;
+pub mod lanes;
 pub mod ltime;
 pub mod packed;
 pub mod parallel;
 pub mod progress;
 pub mod rng;
+pub mod rows;
 pub mod snap;
 #[cfg(test)]
 mod tests;
@@ -29,6 +33,7 @@ pub use attn::{
 };
 pub use fp16::{f32_to_fp16, fp16_to_f32};
 pub use parallel::par_for;
+pub use rows::{bf16_to_f32_slice, f32_to_i8_row};
 
 /// An `out_dim`-long `Vec<f32>` whose contents are **not** initialized.
 ///

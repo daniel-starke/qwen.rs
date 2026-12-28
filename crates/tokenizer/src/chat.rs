@@ -1,9 +1,9 @@
 //! What a chat family is, as data: the tokens its prompts and replies are
 //! built from, its thinking levels and their names, the turns that end a
 //! reply, how system messages are placed, and the sampling its model cards
-//! recommend. One value per family ([`QWEN38`], [`QWEN4`]); its renderer is
-//! the family's own ([`crate::Tokenizer::build_prompt_with`],
-//! [`crate::qwen4::render`]).
+//! recommend. One value per family ([`QWEN38`], [`QWEN4`], [`MUSE`]); its
+//! renderer is the family's own ([`crate::Tokenizer::build_prompt_with`],
+//! [`crate::qwen4::render`], [`crate::muse::render`]).
 
 use sampler::SampleParams;
 
@@ -18,6 +18,9 @@ pub enum Family {
 	Qwen38,
 	/// Segments, with control tokens told apart by id ([`crate::qwen4`]).
 	Qwen4,
+	/// Muse-Glimmer's: segments, and a reply is messages to named recipients
+	/// ([`crate::muse`]).
+	Muse,
 }
 
 impl Family {
@@ -25,6 +28,7 @@ impl Family {
 		match self {
 			Family::Qwen38 => &QWEN38,
 			Family::Qwen4 => &QWEN4,
+			Family::Muse => &MUSE,
 		}
 	}
 }
@@ -55,6 +59,8 @@ pub struct Format {
 	pub turn_open: &'static str,
 	/// Ends every turn.
 	pub turn_close: &'static str,
+	/// These four are one token each in the Qwen families; in [`MUSE`] they are
+	/// a message's header and end, and a call's markup in text.
 	pub think_open: &'static str,
 	pub think_close: &'static str,
 	/// What the server feeds to end a think block for the model (a spent
@@ -209,6 +215,57 @@ pub const QWEN4: Format = Format {
 	sampling: SAMPLING,
 };
 
+/// Muse-Glimmer's format. Its levels are `low`, `medium`, `high` and `xhigh`
+/// (the default); other APIs' `minimal` is its `low`, `max` its `xhigh`.
+pub const MUSE: Format = Format {
+	family: Family::Muse,
+	turn_open: "<|start|>",
+	turn_close: "<|eot|>",
+	think_open: "<|start|>assistant to=self<|message|>",
+	think_close: "<|eom|>",
+	think_end: "<|eom|><|start|>assistant",
+	call_open: "<atem:function_calls>",
+	call_close: "</atem:function_calls>",
+	image: ImageTokens {
+		start: "<|image_start|>",
+		pad: "<|patch|>",
+		end: "<|image_end|>",
+	},
+	stops: &["<|eot|>", "<|end_of_text|>"],
+	levels: &[Effort::Low, Effort::Medium, Effort::High, Effort::Xhigh],
+	default_effort: Effort::Xhigh,
+	cli_effort: Effort::Xhigh,
+	request_names: &[
+		("off", None),
+		("none", None),
+		("minimal", Some(Effort::Low)),
+		("low", Some(Effort::Low)),
+		("medium", Some(Effort::Medium)),
+		("high", Some(Effort::High)),
+		("xhigh", Some(Effort::Xhigh)),
+		("max", Some(Effort::Xhigh)),
+	],
+	request_help: "off, low, medium, high, xhigh / max",
+	cli_names: &[
+		("off", None),
+		("none", None),
+		("low", Some(Effort::Low)),
+		("medium", Some(Effort::Medium)),
+		("high", Some(Effort::High)),
+		("xhigh", Some(Effort::Xhigh)),
+	],
+	system: System::InPlace,
+	sampling: [MUSE_SAMPLING; 2],
+};
+
+/// The model card's sampling, the same with thinking off.
+const MUSE_SAMPLING: SampleParams = SampleParams {
+	temperature: 1.0,
+	top_p: 0.95,
+	top_k: 64,
+	..SampleParams::thinking()
+};
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -216,7 +273,7 @@ mod tests {
 	/// Every name stands for one of the family's own levels.
 	#[test]
 	fn names_are_the_familys_levels() {
-		for f in [&QWEN38, &QWEN4] {
+		for f in [&QWEN38, &QWEN4, &MUSE] {
 			for (n, e) in f.request_names.iter().chain(f.cli_names) {
 				assert!(e.is_none_or(|e| f.levels.contains(&e)), "{n}");
 			}

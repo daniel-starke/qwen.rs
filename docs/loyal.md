@@ -31,7 +31,7 @@ Text only: the file has no vision tower. It is the only GGUF that `qcli` reads; 
 - **Weights in VRAM**: five trits a byte, in the order in which the GPU's cooperative matrices take them. The output head stays exact in 3 bits.
   The embeddings stay in RAM and are decoded when they are looked up.
 - **Inputs are int8** with a scale per row after the transform, the head's with one per 256 values.
-- **A token reads all weights**; 8 positions in one call take only 10 to 15 % longer than one, which is why drafts pay so much here.
+- **A token reads all weights**; 8 positions in one call take only 10 to 15 % longer than one, which is why drafts pay so much here. More than 8 take another 40 %, as the products are then bound by their arithmetic.
 
 What was measured on the way to these kernels is in [optimizations.md](optimizations.md) (marked Loyal).
 
@@ -41,7 +41,7 @@ Mean KL divergence and top-1 agreement of the engine with a float forward of the
 
 | | Code | Chat | Multilingual |
 |---|---|---|---|
-| prefill | 0.00039, 99.4 % | 0.00029, 99.3 % | 0.00074, 98.6 % |
+| prefill | 0.00040, 99.2 % | 0.00030, 99.4 % | 0.00072, 98.5 % |
 | decode | 0.00041, 99.1 % | | |
 
 Each layer alone is at most 0.025 off, where 0.15 is the limit.
@@ -58,39 +58,45 @@ Each layer alone is at most 0.025 off, where 0.15 is the limit.
 - **The 27B's DFlash2 drafter fits**: it reads the hidden states of five layers, and those of this model are close enough. `--dflash FILE` names the
   `dflash.safetensors` of a 27B build ([qwen38-27b.md](qwen38-27b.md) "Build"); without the flag it is taken from beside the GGUF, if it is there.
 - **Text that repeats the context** is drafted from there, with or without the drafter.
-- **Drafts change the speed, not the text**: greedy output is the same byte for byte with and without them.
+- **Drafts change the speed, not the text**: output is the same byte for byte with and without them, greedy and sampled with a seed.
+- **The drafts are a tree**, as the 27B's ([qwen38-27b.md](qwen38-27b.md) "Drafts"), of 7 at most with `profiles/loyal-6gb.profile`: a tree of 8 positions takes 3 % longer than a text of 8, one of 16 40 % longer.
 
-Drafts of a block of 7 that are the text's next tokens:
+Drafts of a block that are the text's next tokens:
 
 | | Code | Chat | Multilingual |
 |---|---|---|---|
-| Loyal-6GB | 2.87 | 2.38 | 0.73 |
-| the 27B's float model | 3.26 | 2.46 | 0.85 |
+| one text of 7 | 2.87 | 2.38 | 0.73 |
+| **tree of 7** | **3.08** | **2.70** | **0.99** |
+| tree of 15 | 3.52 | 3.10 | 1.16 |
+| one text of 7, the 27B's float model | 3.26 | 2.46 | 0.85 |
+
+Along fixed texts of 3000 tokens, decode is 8 to 12 % faster with trees than with one text of 7. Where most of the text is copied from the context, they gain nothing.
 
 ## Speed
 
-On the RTX 5070 Ti, beside a desktop, with the drafter loaded; prefill from the depth of the row before:
+On the RTX 5070 Ti, beside a desktop, with the drafter loaded; prefill of a prompt that long, from 32000 on of 1024 tokens at that depth:
 
 | Tokens before | Prefill, tokens/s | A token without drafts | 8 positions |
 |---|---|---|---|
-| 1024 | 3310 | 11.2 ms | 13.1 ms |
-| 4096 | 3100 | 11.3 ms | 13.1 ms |
-| 16384 | 2560 | 12.3 ms | 15.6 ms |
-| 32000 | 1840 | 13.1 ms | 17.9 ms |
-| 64000 | 1240 | 15.5 ms | 22.5 ms |
-| 131072 | 750 | 20.0 ms | 33.6 ms |
-| 262100, those of 233472 in VRAM | 290 | 68.4 ms | 87.2 ms |
+| 1024 | 3850 | 11.2 ms | 13.1 ms |
+| 4096 | 3800 | 11.4 ms | 13.1 ms |
+| 16384 | 3570 | 12.3 ms | 15.6 ms |
+| 32000 | 3040 | 12.7 ms | 17.9 ms |
+| 64000 | 2480 | 14.6 ms | 22.5 ms |
+| 131072 | 1790 | 19.1 ms | 33.6 ms |
+| 262100, those of 229376 in VRAM | 326 | 62.0 ms | 87.2 ms |
 
 Greedy decode after short prompts, 600 tokens, tokens/s and tokens/J (processor included):
 
 | | DFlash2 | Context drafts only | No drafts |
 |---|---|---|---|
-| change a given file | 427, 1.5 | 310, 1.0 | 91, 0.29 |
-| write a module | 291, 1.0 | 96, 0.32 | 91, 0.30 |
-| prose | 185, 0.65 | 93, 0.31 | 91, 0.30 |
+| change a given file | 285, 0.98 | 163, 0.53 | 93, 0.30 |
+| write a module | 340, 1.16 | 101, 0.33 | 93, 0.31 |
+| prose | 209, 0.72 | 97, 0.32 | 93, 0.30 |
 
-- **In an agent's conversation** of 6800 tokens: 356 tokens/s without thinking, 192 with it; at 3800 tokens 200 and 182.
-- **Energy of the prefill**: 8.2 tokens/J for a prompt of 19035 tokens, at 2580 tokens/s.
+- **How fast a file is changed depends on how much of it is copied**: another greedy answer to the same prompt, with longer copied parts, came at 430 tokens/s.
+- **In an agent's conversation**, sampled: 232 tokens/s without thinking and 241 with it after 3900 tokens, 296 and 211 after 16000, 307 and 236 after 31000, by the text.
+- **Energy of the prefill**: 10.9 tokens/J for a prompt of 19090 tokens, at 3570 tokens/s.
 
 ## Memory
 
@@ -115,5 +121,6 @@ If the model changes names, ids or code that it has to repeat, lower it.
 nbcheck loyal-ref loyal-6gb.gguf REF long=IDS.txt chat=IDS.txt,SCORED.txt      # the float forward's reference points
 nbcheck loyal-check loyal-6gb.gguf REF long,chat,multi long                    # int8 inputs, simulated
 cargo run --release -p chat --features vulkan --example q35check -- loyal-6gb.gguf REF TEXT \
-    layers 256 | engine 1024 | engine 1 | state | lost | drafts 512 | taken | pages 50000,75000 | depth 100000,262100
+    layers 256 | engine 1024 | engine 1 | state | lost | drafts 512 | taken | trees 7,15 | along 200,3000 | depth 100000,262100
+QWEN_KV_VRAM_MAX=8192 ... pages 14000,21000       # keys and values in RAM, as beyond what VRAM holds
 ```

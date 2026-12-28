@@ -1,0 +1,31 @@
+[package]
+name = "ocr"
+description = "Reads documents from images on the discrete GPU with GLM-OCR: text, tables, formulas and forms."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish.workspace = true
+
+[dependencies]
+quant = { path = "../quant" }
+imgio = { path = "../imgio" }
+pdf = { path = "../pdf" }
+vision = { path = "../vision" }
+cardbuild = { path = "../cardbuild" }
+tokenizer = { path = "../tokenizer" }
+offload = { path = "../offload" }
+
+[features]
+# the model itself; without it only the preparation of images and prompts
+vulkan = ["offload/vulkan", "cardbuild/vulkan"]
+
+[[example]]
+name = "ocrcheck"
+required-features = ["vulkan"]
+
+[lints]
+workspace = true

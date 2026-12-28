@@ -161,7 +161,8 @@ pub fn check(
 	}
 	let texts: Vec<_> = texts.iter().zip(kept).collect();
 	for (d, p) in opened.iter().zip(drafters) {
-		let n = d.taken(&mut net, ck, &head, &texts)?;
+		let embed = |ids: &[u32]| embeddings(ck, ids.iter().copied());
+		let n = d.taken(net.g(), &embed, &head, &texts)?;
 		let n = texts.iter().zip(n);
 		let n: Vec<String> = n.map(|(t, n)| format!("{} {n:.3}", t.0.name)).collect();
 		say(&format!(
@@ -182,13 +183,12 @@ pub fn variant(
 	p: &Path,
 	fmt: build::Format,
 ) -> Result<(), String> {
-	let c = build::Cal::open(ck, out)?;
-	let d = Dims::of(ck)?;
-	let mut net = Net::new(d)?;
+	let c = build::calibration(ck, out)?;
+	let mut net = Net::new(Dims::of(ck)?)?;
 	match from {
-		Some(f) => drafter::build(&mut net, ck, f, &c, p, fmt),
+		Some(f) => drafter::build(net.g(), f, &c, p, (fmt, Duration::ZERO)),
 		None => {
-			let h = refm::final_norm(ck, &c.before(d.nl)?)?;
+			let h = refm::final_norm(ck, &c.after()?)?;
 			build::mtp(&mut net, ck, p, (&c.ids, &h), fmt)
 		}
 	}
@@ -222,17 +222,18 @@ pub fn alone(out: &Path, inputs: &[(usize, Vec<f32>)]) -> Result<Vec<Vec<f32>>, 
 }
 
 /// The logits `[n][vocab]` that `f(position, n)` gives for the consecutive positions of `t`, asked for
-/// in their order, against those of the reference points `dir`: the main model's, or with `mtp` the
-/// MTP layer's, of the first `n` positions.
+/// in their order, against those of the reference points `dir`, of a model of the hidden size `w`: the
+/// main model's, or with `mtp` the MTP layer's, of the first `n` positions. `cap`: a logit is
+/// `cap.0 tanh(cap.1 x / cap.0)` of the output head's result `x`.
 pub fn score(
 	dir: &Path,
 	t: &Text,
+	(w, cap): (usize, Option<(f32, f32)>),
 	(mtp, n): (bool, usize),
 	mut f: impl FnMut(usize, usize) -> Result<Vec<f32>, String>,
 ) -> Result<Kl, String> {
 	const ROWS: usize = 256;
 	let head = Head::read(dir)?.floats();
-	let w = dims_in(dir)?.w;
 	let (v, h) = (
 		head.len() / w,
 		get(&dir.join(&t.name).join(if mtp { "HM.f32" } else { "H.f32" }))?,
@@ -241,7 +242,11 @@ pub fn score(
 	let mut all = Vec::with_capacity(all_n);
 	for p in (0..all_n).step_by(ROWS) {
 		let n = ROWS.min(all_n - p);
-		let want = la::linear(&h[p * w..][..n * w], n, w, &head, v);
+		let mut want = la::linear(&h[p * w..][..n * w], n, w, &head, v);
+		if let Some((most, by)) = cap {
+			want.iter_mut()
+				.for_each(|x| *x = most * (*x * by / most).tanh());
+		}
 		let ours = f(p, n)?;
 		let out = std::sync::Mutex::new(vec![(0f64, false); n]);
 		quant::par_for(n, |i| {

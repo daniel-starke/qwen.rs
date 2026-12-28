@@ -12,6 +12,7 @@ publish.workspace = true
 
 [dependencies]
 cardbuild = { path = "../cardbuild" }
+vision = { path = "../vision" }
 gguf = { path = "../gguf" }
 offload = { path = "../offload" }
 quant = { path = "../quant" }
@@ -20,7 +21,6 @@ tokenizer = { path = "../tokenizer" }
 
 [dev-dependencies]
 imgio = { path = "../imgio" }
-vision = { path = "../vision" }
 
 [features]
 # the engine itself; without it only the model's description is read

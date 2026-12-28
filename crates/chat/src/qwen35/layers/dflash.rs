@@ -24,11 +24,13 @@ const KV: usize = HK * HD;
 const GROUP: usize = 16;
 const RANK: usize = 256;
 /// Bytes of the rings.
-pub(super) const KEPT: usize = 5 * 2 * KV * RING * 2;
-/// Positions of a block.
-pub const BLOCK: usize = FEW;
-/// Logits of which the card gives the host the largest and the sum of e^(v - largest) (`peaks.glsl`).
+const KEPT: usize = 5 * 2 * KV * RING * 2;
+/// Bytes a position of the projections that the rings' rows are made of.
+pub(super) const CONTEXT: usize = 5 * 2 * KV * 4;
+/// Logits of a block of `peaks.glsl`.
 pub const PEAK: usize = 512;
+/// The largest logits of a position that the host gets, the selector's candidates (`tops.glsl`).
+pub const TOPS: usize = 16;
 /// Positions before a block that it sees.
 pub const WINDOW: usize = 2048;
 
@@ -64,16 +66,19 @@ pub(super) struct Drafter {
 	pub kv: Buf,
 	/// `[CHUNK][w]` f32: the sum over what it reads
 	ctx: Buf,
-	/// `[BLOCK][w]` f32, `[BLOCK][taps]` f32
+	/// `[block][w]` f32, `[block][taps]` f32
 	x: Buf,
 	taps: Buf,
+	/// `[block - 1][vocab / PEAK, rounded up][2]` f32
+	peaks: Buf,
 	/// cosines and sines of positions up to 1024, and of multiples of 1024
 	turns: [Buf; 2],
 }
 
-fn turns(step: usize) -> Vec<f32> {
+/// `theta`: the base of the angles.
+fn turns(theta: f64, step: usize) -> Vec<f32> {
 	let row = |i: usize| {
-		let a = move |j: usize| (i * step) as f64 * 1e7f64.powf(-(j as f64) / 64.0);
+		let a = move |j: usize| (i * step) as f64 * theta.powf(-(j as f64) / 64.0);
 		let cos = (0..64).map(move |j| a(j).cos() as f32);
 		cos.chain((0..64).map(move |j| a(j).sin() as f32))
 	};
@@ -84,13 +89,13 @@ impl Drafter {
 	/// For a model of the sizes `dm`, whose feed-forward width it has too.
 	pub fn new(
 		(c, f): &(Config, Dense),
-		(dm, vocab): (&Dims, usize),
+		(dm, vocab): (&Sizes, usize),
 		p: &mut Pool,
 	) -> Result<Drafter, String> {
-		if (c.block, c.reads.len()) != (BLOCK, 5)
+		if (c.block, c.reads.len(), c.best()) != (dm.block, 5, TOPS)
 			|| c.sizes() != [5, WINDOW, HQ, HK, HD, dm.ff, GROUP, RANK]
-			|| !c.fits(dm)
-			|| !vocab.is_multiple_of(PEAK)
+			|| !c.fits(dm.w, dm.nl)
+			|| !vocab.is_multiple_of(4)
 		{
 			return Err("the kernels are not for this drafter".into());
 		}
@@ -123,7 +128,10 @@ impl Drafter {
 		}
 		let reads = c.reads.iter().enumerate();
 		let reads = reads.map(|(j, &l)| Ok((l, mat(f, &format!("fc.{j}"), w, w)?)));
-		let turns = [p.card.upload(&turns(1))?, p.card.upload(&turns(ROPE))?];
+		let turns = [
+			p.card.upload(&turns(c.theta(), 1))?,
+			p.card.upload(&turns(c.theta(), ROPE))?,
+		];
 		p.bufs.extend(turns);
 		Ok(Drafter {
 			reads: reads.collect::<Result<_, String>>()?,
@@ -133,14 +141,15 @@ impl Drafter {
 			hidden: mat(f, "selector.hidden", RANK, w)?,
 			kv: p.vram(KEPT)?,
 			ctx: p.vram((CHUNK + TILE) * w * 4)?,
-			x: p.vram(BLOCK * w * 4)?,
-			taps: p.vram(BLOCK * taps * 4)?,
+			x: p.vram(dm.block * w * 4)?,
+			taps: p.vram(dm.block * taps * 4)?,
+			peaks: p.vram(dm.block * vocab.div_ceil(PEAK) * 8)?,
 			turns,
 		})
 	}
 
 	/// Width of the convolutions' taps.
-	fn taps(dm: &Dims) -> usize {
+	fn taps(dm: &Sizes) -> usize {
 		4 * dm.w / GROUP
 	}
 }
@@ -153,6 +162,12 @@ impl Layers {
 
 	fn drafter(&self) -> &Drafter {
 		self.dflash.as_ref().expect("a model with its drafter")
+	}
+
+	/// The keys and values of the drafter, and the heads that they are.
+	pub(super) fn ring_of_moves(&self) -> Option<(u64, usize)> {
+		let d = self.dflash.as_ref()?;
+		Some((d.kv.addr, 2 * HK * d.layers.len()))
 	}
 
 	/// After layer `l`: what the drafter reads of its `n` rows.
@@ -213,42 +228,46 @@ impl Layers {
 			l.k_norm,
 			lo,
 			hi,
-			w.heads.addr,
+			w.heads,
 			kc,
 			kc + part,
 			pos,
 		];
 		let first = if q == 0 { HQ } else { 0 };
-		let p = push(&a, &[first as u32]);
+		let mut p = push(&a, &[first as u32]);
+		p.push(0);
+		// (the drafter's own blocks are no trees)
+		p.extend(push(&[if q == 0 { self.shape_of(c) } else { 0 }], &[]));
 		self.d(Kernel::DfHeads, p, HQ + 2 * HK - first, c.n)
 	}
 
-	/// A block from the embeddings `e`, f16, whose first position is in `slot`: the logits of all but its
-	/// first position at the address `y`, their peaks (`[7][vocab / PEAK][2]` f32) at `peaks`, and the
-	/// selector's `[7][256]` f32 at `z`, host memory. `undo`: the last call keeps only so many positions
-	/// ([`Layers::undo`]), if not 0; what that does runs beside the block, which reads nothing of it.
+	/// A block from the embeddings `e`, f16, whose first position is in `slot`: of all but its first position
+	/// the [`TOPS`] largest logits, each with its token, and behind them the sum of e^(v - largest) over all,
+	/// `[..][TOPS + 1][2]` at `tops`, and the selector's `[..][256]` f32 at `z`, host memory. (Its own final norm makes logits of the
+	/// output head's results: Muse-Glimmer's limit is not for them.) `stays`: what [`Layers::undo`] is to
+	/// leave of the last call; that runs beside the block.
 	/// `wide`: drafts may be any token ([`Layers::drafted`]).
 	pub fn block(
 		&self,
 		e: u64,
 		slot: usize,
-		[y, peaks, z]: [u64; 3],
-		undo: usize,
+		[tops, z]: [u64; 2],
+		stays: Stays,
 		wide: bool,
 	) -> Steps<'_> {
-		const N: usize = BLOCK;
-		let (d, w) = (self.drafter(), &self.w);
+		let (d, w, nb) = (self.drafter(), &self.w, self.dm.block);
 		let (x, taps) = (d.x.addr, d.taps.addr);
-		let (big, side, heads, out) = (w.big.addr, w.side.addr, w.heads.addr, w.out.addr);
+		let (big, side, heads, out) = (w.big.addr, w.side.addr, w.heads, w.out.addr);
 		let c = Call {
-			n: N,
+			n: nb,
 			slot,
 			undo: false,
 			ahead: false,
+			fork: 0,
 		};
 		let conv = |m: &Conv, h: u64, y: u64, after: bool| {
 			let p = push(&[h, taps, m.base, y], &[after as u32, after as u32]);
-			self.d(Kernel::DfConv, p, self.dm.w / 1024, N)
+			self.d(Kernel::DfConv, p, self.by_row(), nb)
 		};
 		// the sublayer's input to `w.act`
 		let before = |m: &Conv| -> Steps<'_> {
@@ -256,28 +275,28 @@ impl Layers {
 				(
 					"block: norm",
 					vec![
-						self.act((self.dm.w, NORM), [x, 0, m.norm], N),
-						self.norm(x, m.norm, out, N),
+						self.act((self.dm.w, NORM), [x, 0, m.norm], nb),
+						self.norm(x, m.norm, out, nb),
 					],
 				),
-				("block: taps", vec![self.mul(&m.taps, taps, N, false)]),
+				("block: taps", vec![self.mul(&m.taps, taps, nb, false)]),
 				("block: conv", vec![conv(m, out, heads, false)]),
 				(
 					"block: norm",
-					vec![self.act((self.dm.w, PLAIN), [heads, 0, 0], N)],
+					vec![self.act((self.dm.w, PLAIN), [heads, 0, 0], nb)],
 				),
 			]
 		};
-		let mut s: Steps = vec![("embed", vec![self.embed_to(x, e, N)])];
+		let mut s: Steps = vec![("embed", vec![self.raw_to(x, e, nb)])];
 		for (i, l) in d.layers.iter().enumerate() {
 			s.extend(before(&l.attn));
-			let [k, v] = [side, side + (N * KV * 4) as u64];
+			let [k, v] = [side, side + (nb * KV * 4) as u64];
 			s.push((
 				"block: project",
 				vec![
-					self.mul(&l.q, big, N, false),
-					self.mul(&l.k, k, N, false),
-					self.mul(&l.v, v, N, false),
+					self.mul(&l.q, big, nb, false),
+					self.mul(&l.k, k, nb, false),
+					self.mul(&l.v, v, nb, false),
 				],
 			));
 			s.push(("block: heads", vec![self.df_heads(i, [big, k, v], c)]));
@@ -285,37 +304,55 @@ impl Layers {
 			let kc = d.kv.addr + 2 * i as u64 * part;
 			let pos = self.pos.addr + 4 * slot as u64;
 			let p = push(&[heads, kc, kc + part, out, pos], &[]);
-			s.push(("block: attention", vec![self.d(Kernel::DfAtt, p, HK, N)]));
-			s.push(("block: norm", vec![self.act((WO, PLAIN), [out, 0, 0], N)]));
-			s.push(("block: out", vec![self.mul(&l.o, side, N, false)]));
+			s.push(("block: attention", vec![self.d(Kernel::DfAtt, p, HK, nb)]));
+			s.push(("block: norm", vec![self.act((WO, PLAIN), [out, 0, 0], nb)]));
+			s.push(("block: out", vec![self.mul(&l.o, side, nb, false)]));
 			s.push(("block: conv", vec![conv(&l.attn, side, x, true)]));
 			s.extend(before(&l.mlp));
-			s.extend(self.feed_forward([&l.gate, &l.up, &l.down], N));
+			s.extend(self.feed_forward([&l.gate, &l.up, &l.down], nb));
 			s.push(("block: conv", vec![conv(&l.mlp, side, x, true)]));
 		}
-		let m = N - 1;
+		let m = nb - 1;
 		let parts = self.drafted(wide);
-		let mut last = self.logits_of(x + (self.dm.w * 4) as u64, d.norm, m, y, &parts);
+		let rows = (x + (self.dm.w * 4) as u64, d.norm);
+		let mut last = self.logits_of(rows, m, (0, Kernel::Copy), &parts);
 		if self.head.code == Code::Q3 {
 			// (that one's input is another)
 			let a = [x + (self.dm.w * 4) as u64, 0, d.norm];
 			last[0].1.push(self.act((self.dm.w, NORM), a, m));
 		}
 		last[1].1.push(self.mul(&d.hidden, side, m, false));
-		last[2].1.push(self.copy(side, z, m * 256 / 4));
+		// (the logits stay on the card)
+		last[2].1 = vec![self.copy(side, z, m * 256 / 4)];
 		let vocab = self.head.rows;
+		let (logits, peaks) = (self.w.logits.addr, d.peaks.addr);
+		// blocks that are not computed
+		let gap = match &parts[..] {
+			[a, b] => [a.end, b.start].map(|t| (t / PEAK) as u32),
+			_ => [0; 2],
+		};
+		let p = push(
+			&[logits, peaks, tops],
+			&[(vocab / 4) as u32, gap[0], gap[1]],
+		);
+		last.push(("best", vec![self.d(Kernel::Tops, p, 1, m)]));
 		for r in parts {
-			let l = self.w.logits.addr + (r.start * 4) as u64;
+			let l = logits + (r.start * 4) as u64;
 			let to = peaks + (r.start / PEAK * 8) as u64;
-			let p = push(&[l, to], &[(vocab / 4) as u32]);
-			let d = self.d(Kernel::Peaks, p, r.len() / PEAK, m);
+			let p = push(&[l, to], &[(vocab / 4) as u32, (r.len() / 4) as u32]);
+			let d = self.d(Kernel::Peaks, p, r.len().div_ceil(PEAK), m);
 			last[2].1.push(d);
 		}
-		if undo > 0 {
+		if stays == Stays::Path {
+			// (before the first layer reads the drafter's keys)
+			for (to, (_, d)) in s.iter_mut().zip(self.moves()) {
+				to.1.extend(d);
+			}
+		}
+		if stays != Stays::All {
 			// (a few layers' beside each step)
-			let all = self.undo(undo).into_iter().flat_map(|s| s.1);
 			let steps = s.len();
-			for (i, d) in all.enumerate() {
+			for (i, d) in self.undo_deltas(stays).into_iter().enumerate() {
 				s[i % steps].1.push(d);
 			}
 		}

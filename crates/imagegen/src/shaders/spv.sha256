@@ -44,8 +44,8 @@ vae_norm.spv: vae_norm.glsl ../../../chat/src/shaders/common.glsl
 vae_qkv.spv: vae_qkv.glsl ../../../chat/src/shaders/common.glsl
 vae_shuf.spv: vae_shuf.glsl ../../../chat/src/shaders/common.glsl
 vit.spv: vit.glsl ../../../chat/src/shaders/common.glsl
-ae988dd55bbbdb05932a0850b9f12c5265ca10d4e86ab2e06c6f5c9f732043ad  ../../../chat/src/shaders/common.glsl
-ef3ef83ba654e46f25c801b0c4d2fe911aa11a88025251a8ad0377b9ce487b6b  ../../../chat/src/shaders/trellis.glsl
+77c5b41dc1461d4c68d377a09485fb405d989614fd701c17376aa00aeaeae9e3  ../../../chat/src/shaders/common.glsl
+2bdd9ac38d3ad35a221b56297c735eb1a4f1ce86be88701bfb1b096ef0930da3  ../../../chat/src/shaders/trellis.glsl
 47daa15bcdb09c183beb5fcc80f6c13cf5bd5b86345598a799b08885b205cfda  bf.glsl
 aeb0687dcc25c5faeebec896d917acaa2ced3d940cdf2b529cd6867c51ba705a  bf.spv
 f34bcae29cade65f8e9465da8cb29eb53fcfd32523c3b0fb7879772e4ad7bd08  bf_h.spv
@@ -56,7 +56,7 @@ b912d712493b3d7573a44cea1bfd5825e6f2d25520abc7b2168ab320dff0c92a  dec2.spv
 d48498a62af10e3282a59597d89838607b52c410402eefdfb6dcfe6ce6595be3  dec2_i.spv
 b732fa3e0ff1e0712a47df2960406396b003cfc377b239cc99297e942b2b374b  dec_i.glsl
 6193748d46ca540a19d744cc3c269624816b2bee8336a50cc03071eeffa282aa  dec_i.spv
-0ff86b991c84d20ea43740a09b81c6db43b54ea244e95d0a183381e383621c72  dit_att.glsl
+264b4ca1c5cf3d55b61fd386a2fe40eb62565bd3dbd14ce0b217b7b0ca0a8408  dit_att.glsl
 04344fe186defbdd00298a9edfbcd880b6b9a04d727c6dc1459e8703be4f5b93  dit_att.spv
 4c637701d88e6f95ace7a3face0b7b1b2798ec0f5f1f9345de8974a858a10493  dit_att_i.spv
 d548c5438c63e48ecf3a7ceda3aec2c887ed3f65da9ca08bc83e4b09754ca75d  dit_gate.glsl
@@ -83,7 +83,7 @@ ba9c560eed28ec8f37a204ba0a24532e9d1431b5e93502a41a102e52f05b3f1e  had.spv
 f789ecc5af7540d17485c66964f71b8932b4a5ff7c8718eff88ef1651d30398a  lin.glsl
 3ed88486fff56d703167d9d190cad75da4aa85f0fcda9b58d2baf6e428bc254c  lin.spv
 845ba749053bbf17d9304dc66d0befcad92c1d88fbab4329a371094d2acf94a5  mul.glsl
-23bcc958d997f5831a350725bde572618d29269dd032c80d321dfe92bb8faf5a  mul_f.glsl
+8e77991953886f75016f4aa51f0c94725bbc3dd9fac7b37bcbb8332b0bf6b857  mul_f.glsl
 da1824b1c9de3f8b3c634f1c51f9858fdecce6651ff85cfa2a3927c2cd15ab0f  mul_f.spv
 e0d6294b324c4920bb14cc081ccd35020204ebb787165aee3ffa26dc488c1f55  mul_i.glsl
 7a5b47eedb0ca797ec18e9d69495f0ac42d05914c880fd23c1f1f91c8b7bec55  mul_i.spv

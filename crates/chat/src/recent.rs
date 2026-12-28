@@ -6,14 +6,45 @@ use crate::places::Places;
 /// What a use counts still after each position that follows. Near 1 an expert
 /// stays for how often it is used, near 0 for how lately.
 const KEEP: f64 = 0.97;
+/// The same for what a prompt may use of the experts that are not in VRAM: they
+/// were all used long ago, so how often says more than how lately.
+const KEEP_LONG: f64 = 0.9997;
 
-/// Every expert's uses, also of those in RAM only: one that comes back is worth
-/// what it was used for before.
-pub struct Recent {
+/// Every expert's uses, which fade.
+struct Uses {
+	keep: f64,
 	/// per expert the sum of its uses, each in the weight of its position
 	score: Vec<f64>,
 	/// the weight of a use now. It grows, so that nothing has to fade
 	now: f64,
+}
+
+impl Uses {
+	/// `n` positions more.
+	fn go_on(&mut self, n: usize) {
+		self.now /= self.after(n);
+		if self.now > 1e200 {
+			self.score.iter_mut().for_each(|s| *s /= self.now);
+			self.now = 1.0;
+		}
+	}
+
+	/// What a use counts after `n` positions. The limit keeps it above 0.
+	fn after(&self, n: usize) -> f64 {
+		self.keep.powi(n.min(1 << 12) as i32)
+	}
+
+	/// Expert `e` was used `ago` positions ago.
+	fn add(&mut self, e: u32, ago: usize) {
+		self.score[e as usize] += self.now * self.after(ago);
+	}
+}
+
+/// The uses of all experts, also of those in RAM only: one that comes back is worth
+/// what it was used for before.
+pub struct Recent {
+	lately: Uses,
+	long: Uses,
 	/// per expert the call that used it last
 	last: Vec<u64>,
 	call: u64,
@@ -27,9 +58,14 @@ impl Recent {
 		for (i, &e) in ranking.iter().enumerate() {
 			score[e as usize] = 1e-3 * (n - i) as f64 / n as f64;
 		}
-		Recent {
-			score,
+		let uses = |keep| Uses {
+			keep,
+			score: score.clone(),
 			now: 1.0,
+		};
+		Recent {
+			lately: uses(KEEP),
+			long: uses(KEEP_LONG),
 			last: vec![0; n],
 			call: 0,
 		}
@@ -38,19 +74,21 @@ impl Recent {
 	/// `n` positions more.
 	fn go_on(&mut self, n: usize) {
 		self.call += 1;
-		// (a long text leaves nothing of what was before)
-		self.now *= KEEP.powi(n.min(1 << 12) as i32).recip();
-		if self.now > 1e200 {
-			self.score.iter_mut().for_each(|s| *s /= self.now);
-			self.now = 1.0;
-		}
+		self.lately.go_on(n);
+		self.long.go_on(n);
+	}
+
+	/// Expert `e` was used `ago` positions ago.
+	fn add(&mut self, e: u32, ago: usize) {
+		self.lately.add(e, ago);
+		self.long.add(e, ago);
 	}
 
 	/// A call of `n` positions used the experts `seen`, each named once.
 	pub fn used(&mut self, seen: &[u32], n: usize) {
 		self.go_on(n);
 		for &e in seen {
-			self.score[e as usize] += self.now;
+			self.add(e, 0);
 			self.last[e as usize] = self.call;
 		}
 	}
@@ -60,13 +98,21 @@ impl Recent {
 	pub fn piece(&mut self, seen: &[(u32, u32)], n: usize) {
 		self.go_on(n);
 		for &(e, p) in seen {
-			self.score[e as usize] += self.now * KEEP.powi((n - p as usize).min(1 << 12) as i32);
+			self.add(e, n - p as usize);
 		}
+	}
+
+	/// How likely a prompt is to use the expert `e`, compared with others that are
+	/// not in VRAM.
+	pub fn likely(&self, e: u32) -> f64 {
+		self.long.score[e as usize]
 	}
 
 	/// What the expert in slot `s` is worth; an empty slot is worth nothing.
 	fn worth(&self, places: &Places, s: u32) -> f64 {
-		places.owner(s).map_or(-1.0, |e| self.score[e as usize])
+		places
+			.owner(s)
+			.map_or(-1.0, |e| self.lately.score[e as usize])
 	}
 
 	/// The `k` slots worth least, in no order.
@@ -211,9 +257,25 @@ mod tests {
 		for _ in 0..40 {
 			r.piece(&[(1, 4096)], 4096);
 		}
-		assert!(r.score.iter().all(|s| s.is_finite()) && r.now.is_finite());
+		for u in [&r.lately, &r.long] {
+			assert!(u.score.iter().all(|s| s.is_finite()) && u.now.is_finite());
+		}
 		assert_eq!(r.sorted(&p)[3], 1);
 		assert_eq!(r.least(&p, 9).len(), 4);
+	}
+
+	#[test]
+	fn a_prompt_likely_uses_what_was_used_often() {
+		let rank: Vec<u32> = (0..4).collect();
+		let mut r = Recent::new(&rank);
+		assert!(r.likely(0) > r.likely(1));
+		// 2 ten times, then 3 once, both long ago
+		for _ in 0..10 {
+			r.used(&[2], 1);
+		}
+		r.used(&[3], 1);
+		r.used(&[], 1000);
+		assert!(r.likely(2) > r.likely(3) && r.likely(3) > r.likely(0));
 	}
 
 	#[test]

@@ -14,7 +14,7 @@
 use super::*;
 
 macro_rules! fixture {
-	($name:literal) => {
+	($name:expr) => {
 		include_bytes!(concat!("../tests/data/", $name)).as_slice()
 	};
 }
@@ -74,6 +74,29 @@ fn png_palette_is_exact() {
 fn png_rgba_drops_alpha() {
 	let got = decode(fixture!("rgba8.png")).unwrap();
 	assert_eq!(got, reference(fixture!("rgba8.ref.ppm")));
+}
+
+/// A photo that says how it was held is turned upright, all seven ways.
+#[test]
+fn an_exif_orientation_turns_the_pixels() {
+	macro_rules! turned {
+		($($k:literal)*) => {[$((
+			fixture!(concat!("turned", $k, ".png")),
+			fixture!(concat!("turned", $k, ".ref.ppm")),
+		)),*]};
+	}
+	for (i, (a, b)) in turned!("2" "3" "4" "5" "6" "7" "8").into_iter().enumerate() {
+		let got = decode(a).unwrap();
+		assert_eq!(got.width, if i < 3 { 37 } else { 23 });
+		assert_eq!(got, reference(b), "orientation {}", i + 2);
+	}
+}
+
+/// Nor one whose sides are within the limits: the pixels would take 10 GB.
+#[test]
+fn a_header_of_too_many_pixels_is_refused() {
+	let e = decode(b"P6\n60000 60000\n255\n").unwrap_err();
+	assert!(e.to_lowercase().contains("limit"), "{e}");
 }
 
 /// 1-bit depth: the sub-byte sample path, which is the one that silently
@@ -271,4 +294,15 @@ fn format_name_identifies_each_container() {
 	assert_eq!(format_name(fixture!("rgb8_420.jpg")), "JPEG");
 	assert_eq!(format_name(fixture!("rgb8.bmp")), "BMP");
 	assert_eq!(format_name(fixture!("rgb8.ppm")), "Netpbm");
+}
+
+/// Black on nothing is black on white, and an opaque image stays as [`decode`] has it.
+#[test]
+fn transparent_is_white_for_a_reader() {
+	let px = [0, 0, 0, 255, 0, 0, 0, 0, 200, 0, 0, 255, 0, 0, 0, 51];
+	let png = crate::encode_png(4, 1, &px, true).unwrap();
+	let i = crate::decode_over_white(&png).unwrap();
+	assert_eq!(i.rgb, [0, 0, 0, 255, 255, 255, 200, 0, 0, 204, 204, 204]);
+	let src = fixture!("rgb8.png");
+	assert_eq!(crate::decode_over_white(src).unwrap(), decode(src).unwrap());
 }

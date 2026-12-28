@@ -35,6 +35,10 @@
 //!
 //!   tern     its first layers' ternary GEMVs in several layouts, 1 to 8 positions
 //!
+//! and Muse-Glimmer-1.5-30B's (`nv.rs`):
+//!
+//!   nv       a layer's products and the output head in the trellis code and in NVFP4
+//!
 //! `--trellis` lets `expert` read the weights as a trellis code of the same size
 //! (`trellis.glsl` of the engine).
 //!
@@ -56,6 +60,7 @@ macro_rules! spv {
 	};
 }
 
+mod nv;
 mod q4;
 mod tern;
 
@@ -956,7 +961,7 @@ fn main() -> Res<()> {
 		trellis,
 	};
 	if a.is_empty() {
-		return Err("modes: shapes peak xfer vread gemm tune gemv chain steady contend expert token recur attn index swap place rerecord tern".into());
+		return Err("modes: shapes peak xfer vread gemm tune gemv chain steady contend expert token recur attn index swap place rerecord tern nv".into());
 	}
 	let vk = Vk::new(None)?;
 	for m in a {
@@ -1022,6 +1027,7 @@ fn main() -> Res<()> {
 			"swap" => q4::swap(&vk, &o)?,
 			"place" => q4::place(&vk, &o)?,
 			"rerecord" => q4::rerecord(&vk, &o)?,
+			"nv" => nv::nv(&vk, secs)?,
 			"tern" => tern::tern(&vk, gguf.as_deref().ok_or("tern needs --gguf FILE")?, secs)?,
 			_ => return Err(format!("unknown mode {m}")),
 		}

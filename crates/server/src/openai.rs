@@ -41,9 +41,9 @@ fn s(v: &str) -> Json {
 ///   `required` becomes `any`, and `stop` / `max_completion_tokens` /
 ///   `repeat_penalty` map onto their Messages names.
 ///
-/// A family whose system messages stay in place ([`System::InPlace`]: Qwen4)
-/// gets them as messages of their own. Qwen4's `tools` stay as they are
-/// ([`tools::specs_from_request`]). `thinking_set`: the server has a thinking
+/// A family whose system messages stay in place ([`System::InPlace`]: Qwen4,
+/// Muse-Glimmer) gets them as messages of their own. Qwen4's `tools` stay as they
+/// are ([`tools::specs_from_request`]). `thinking_set`: the server has a thinking
 /// default of its own ([`crate::ServerConfig::thinking`]); without one a
 /// request that does not say thinks, as llama-server renders it.
 pub fn to_messages_request(req: &Json, family: Family, thinking_set: bool) -> Result<Json, String> {
@@ -61,7 +61,7 @@ pub fn to_messages_request(req: &Json, family: Family, thinking_set: bool) -> Re
 		let content = m.get("content");
 		match role {
 			"system" | "developer" if in_place => messages.push(obj(vec![
-				("role", s("system")),
+				("role", s(role)),
 				("content", Json::Arr(parts(content)?)),
 			])),
 			"system" | "developer" => {
@@ -80,6 +80,9 @@ pub fn to_messages_request(req: &Json, family: Family, thinking_set: bool) -> Re
 					.and_then(|v| v.as_str())
 				{
 					r.push(("tool_use_id", s(id)));
+				}
+				if let Some(name) = m.get("name").and_then(|v| v.as_str()) {
+					r.push(("name", s(name)));
 				}
 				messages.push(obj(vec![
 					("role", s("user")),
@@ -156,12 +159,12 @@ pub fn to_messages_request(req: &Json, family: Family, thinking_set: bool) -> Re
 			if let Some(desc) = f.get("description").and_then(|v| v.as_str()) {
 				d.push(("description", s(desc)));
 			}
-			d.push((
-				"input_schema",
-				f.get("parameters")
-					.cloned()
-					.unwrap_or_else(|| obj(vec![("type", s("object"))])),
-			));
+			// (Muse-Glimmer's format has a schema of its own for a function that
+			// takes nothing)
+			let none = || (family != Family::Muse).then(|| obj(vec![("type", s("object"))]));
+			if let Some(p) = f.get("parameters").cloned().or_else(none) {
+				d.push(("input_schema", p));
+			}
 			ts.push(obj(d));
 		}
 		out.push(("tools", Json::Arr(ts)));

@@ -5,7 +5,7 @@
 
 use crate::st::{parse_json, Checkpoint, Json};
 use std::path::Path;
-use vision::{VisionBlock, VisionConfig, VisionModel};
+use vision::{Rules, VisionBlock, VisionConfig, VisionModel};
 
 /// Patches per job (`s` of `vis.cfg`).
 pub const S: usize = 256;
@@ -69,6 +69,7 @@ pub fn config_any(ck: &Checkpoint) -> Result<VisionConfig, String> {
 		}
 	};
 	Ok(VisionConfig {
+		rules: Rules::Qwen,
 		image_size: 0,
 		patch_size: num("patch_size")?,
 		n_embd: num("hidden_size")?,
@@ -221,6 +222,10 @@ pub fn cfg_text_deep(c: &VisionConfig, s: usize, deep: &[usize]) -> String {
 		let v: Vec<String> = deep.iter().map(usize::to_string).collect();
 		format!("deep = {}\n", v.join(","))
 	};
+	let d = match c.rules {
+		Rules::Qwen => d,
+		r => format!("rules = {}\n{d}", r.name()),
+	};
 	d + &format!(
 		"patch = {}\nmerge = {}\nembd = {}\nheads = {}\nlayers = {}\nproj = {}\nnpos = {}\ns = {s}\nmean = {}\nstd = {}\n",
 		c.patch_size,
@@ -233,6 +238,13 @@ pub fn cfg_text_deep(c: &VisionConfig, s: usize, deep: &[usize]) -> String {
 		t(c.mean),
 		t(c.std)
 	)
+}
+
+/// An image as a tower takes it ([`VisCfg::prepare`]).
+pub struct Prepared {
+	pub patches: Vec<f32>,
+	pub pos: Vec<f32>,
+	pub hw: Vec<(u32, u32)>,
 }
 
 /// `vis.cfg` of a tower, as [`cfg_text_deep`] writes it.
@@ -255,6 +267,10 @@ pub struct VisCfg {
 	pub deep: Vec<usize>,
 	/// Tokens an image is scaled up to at least, if the set says.
 	pub least: Option<usize>,
+	/// Tokens an image may have at most, if the set says.
+	pub most: Option<usize>,
+	/// How its images are prepared.
+	pub rules: Rules,
 }
 
 impl VisCfg {
@@ -294,6 +310,11 @@ impl VisCfg {
 				"npos" => c.n_pos = n()?,
 				"s" => c.s = n()?,
 				"least" => c.least = Some(n()?),
+				"most" => c.most = Some(n()?),
+				"rules" => {
+					c.rules = Rules::of(v)
+						.ok_or_else(|| format!("{}: unknown rules {v}", path.display()))?
+				}
 				"mean" => c.mean = t3()?,
 				"std" => c.std = t3()?,
 				"deep" => {
@@ -327,6 +348,42 @@ impl VisCfg {
 	pub fn plen(&self) -> usize {
 		3 * self.patch * self.patch
 	}
+
+	/// Tokens an image may have at most: `asked` or, without that, what the model takes, which is the
+	/// limit in any case.
+	pub fn cap(&self, asked: Option<usize>) -> usize {
+		let most = self.most.unwrap_or(usize::MAX);
+		let own = self.most.unwrap_or(vision::DEFAULT_MAX_TOKENS);
+		asked.unwrap_or(own).min(most)
+	}
+
+	/// The grid an image of `width` x `height` pixels is resized to, with [`VisCfg::cap`] tokens at most.
+	pub fn grid(&self, size: [usize; 2], asked: Option<usize>) -> Result<vision::Grid, String> {
+		let most = self.cap(asked);
+		let least = self.least.unwrap_or(vision::DEFAULT_MIN_TOKENS);
+		self.rules
+			.grid(size, [self.patch, self.merge], [least, most])
+	}
+
+	/// What a tower takes of the image `img` on the grid `g`: its patches ([`Rules::patches`]), their
+	/// position embeddings from the learned grid `pos`, and their rows and columns.
+	pub fn prepare(&self, img: &imgio::Image, g: &vision::Grid, pos: &[f32]) -> Prepared {
+		let c = VisionConfig {
+			rules: self.rules,
+			patch_size: self.patch,
+			n_embd: self.embd,
+			merge_size: self.merge,
+			mean: self.mean,
+			std: self.std,
+			n_pos: self.n_pos,
+			..VisionConfig::default()
+		};
+		Prepared {
+			patches: self.rules.patches(&c, img, g),
+			pos: self.rules.positions(&c, pos, g),
+			hw: vision::patch_positions(g, self.merge),
+		}
+	}
 }
 
 #[cfg(test)]
@@ -343,6 +400,15 @@ mod tests {
 			(16, 2, 1152, 16, 27, 5120, 2304, 256)
 		);
 		assert_eq!((c.std, c.plen()), ([0.5, 0.25, 0.5], 768));
+		assert_eq!((c.rules, c.most), (vision::Rules::Qwen, None));
+		let t = "rules = muse\nmost = 9\npatch = 14\nmerge = 2\nembd = 8\nheads = 2\nlayers = 1\nproj = 8\nnpos = 4\ns = 4\n";
+		let c = super::VisCfg::of(t, &f).unwrap();
+		assert_eq!((c.rules, c.most), (vision::Rules::Muse, Some(9)));
+		assert_eq!(c.grid([280, 280], Some(100)).unwrap().tokens(), 9);
+		assert_eq!([None, Some(4), Some(100)].map(|n| c.cap(n)), [9, 4, 9]);
+		let c = super::VisCfg::default();
+		assert_eq!([None, Some(5000)].map(|n| c.cap(n)), [1024, 5000]);
+		assert!(super::VisCfg::of("rules = other", &f).is_err());
 		// a job must hold whole tokens; an unknown key is an error
 		std::fs::write(
 			&f,

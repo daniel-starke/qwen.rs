@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use crate::embeds::ImageSpan;
 use quant::snap::{Chunk, Data};
+use sampler::Fed;
 
 use offload::card::Card;
 
@@ -70,14 +71,15 @@ pub trait Core: Send {
 		pos: &[f32],
 		hw: &[(u32, u32)],
 	) -> Result<Vec<f32>, String>;
-	/// Feed `ids`; [`Core::last`] has the logits after each of them.
-	fn verify(&mut self, ids: &[u32]) -> Result<(), String>;
+	/// Feed the tokens of `fed`; [`Core::last`] has the logits after each of them. Only an engine whose
+	/// [`Core::drafts`] are trees takes one.
+	fn verify(&mut self, fed: &Fed) -> Result<(), String>;
 	/// The logits of the first `rows` positions of the last call.
 	fn last(&self, rows: usize) -> &[f32];
-	/// Keep the first `n` positions of the last [`Core::verify`].
-	fn commit(&mut self, n: usize) -> Result<(), String>;
-	/// Guesses at what follows `next`, the token after the last position.
-	fn drafts(&mut self, next: u32) -> Result<Vec<u32>, String>;
+	/// Of the last [`Core::verify`] keep the rows `path`, each behind the one before it.
+	fn commit(&mut self, path: &[usize]) -> Result<(), String>;
+	/// `next`, the token after the last position, and guesses at what follows it.
+	fn drafts(&mut self, next: u32) -> Result<Fed, String>;
 	/// The sampler's noise, for drafts that follow it.
 	fn set_coupling(&mut self, c: Option<sampler::Coupling>);
 	/// The time of a [`Core::verify`] of 1, 2, ... positions, in ms.
@@ -154,17 +156,21 @@ impl Core for Engine {
 	) -> Result<Vec<f32>, String> {
 		self.encode_image(patches, pos, hw)
 	}
-	fn verify(&mut self, ids: &[u32]) -> Result<(), String> {
-		self.verify(ids).map(|_| ())
+	fn verify(&mut self, fed: &Fed) -> Result<(), String> {
+		match fed.is_text() {
+			true => self.verify(&fed.ids).map(|_| ()),
+			false => Err("this engine takes no trees of drafts".into()),
+		}
 	}
 	fn last(&self, rows: usize) -> &[f32] {
 		self.last(rows)
 	}
-	fn commit(&mut self, n: usize) -> Result<(), String> {
-		self.commit(n)
+	fn commit(&mut self, path: &[usize]) -> Result<(), String> {
+		self.commit(path.len())
 	}
-	fn drafts(&mut self, next: u32) -> Result<Vec<u32>, String> {
-		self.drafts(next)
+	fn drafts(&mut self, next: u32) -> Result<Fed, String> {
+		let d = self.drafts(next)?;
+		Ok(Fed::text(std::iter::once(next).chain(d).collect()))
 	}
 	fn set_coupling(&mut self, c: Option<sampler::Coupling>) {
 		self.set_coupling(c)
@@ -187,7 +193,7 @@ impl Core for Engine {
 fn load(c: &Config, ctx: usize) -> Result<Box<dyn Core>, String> {
 	Ok(match c.arch {
 		Arch::Qwen4 => Box::new(Engine::load(c, ctx)?),
-		Arch::Qwen35 => Box::new(qwen35::engine::Engine::load(c, ctx)?),
+		Arch::Qwen35 | Arch::Muse => Box::new(qwen35::engine::Engine::load(c, ctx)?),
 	})
 }
 
@@ -446,34 +452,37 @@ impl Session {
 
 	/// [`Core::verify`]: the logits where the engine keeps them, valid until
 	/// its next step.
-	pub fn verify(&mut self, ids: &[u32]) -> Result<&[f32], String> {
-		self.run(|e| e.verify(ids))?;
-		self.fed(ids, &[]);
-		self.tried = ids.len();
+	pub fn verify(&mut self, fed: &Fed) -> Result<&[f32], String> {
+		self.run(|e| e.verify(fed))?;
+		self.fed(&fed.ids, &[]);
+		self.tried = fed.ids.len();
 		let e = self.eng.as_ref().ok_or("the card was lost")?;
-		Ok(e.last(ids.len()))
+		Ok(e.last(fed.ids.len()))
 	}
 
 	/// [`Core::commit`]
-	pub fn commit(&mut self, n: usize) -> Result<(), String> {
+	pub fn commit(&mut self, path: &[usize]) -> Result<(), String> {
 		let tried = std::mem::take(&mut self.tried);
-		if n >= tried {
+		if path.len() >= tried {
 			return Ok(());
 		}
-		if n == 0 {
+		if path.is_empty() {
 			return Err("a call cannot be taken back as a whole".into());
 		}
-		self.log.ids.truncate(self.log.ids.len() - (tried - n));
-		// (what is fed again after a loss is without them already)
+		let from = self.log.ids.len() - tried;
+		let kept: Vec<u32> = path.iter().map(|&r| self.log.ids[from + r]).collect();
+		self.log.ids.truncate(from);
+		self.log.ids.extend(kept);
+		// (what is fed again after a loss is without the others already)
 		let end = self.log.end();
 		self.run(|e| match e.pos() == end {
 			true => Ok(()),
-			false => e.commit(n),
+			false => e.commit(path),
 		})
 	}
 
 	/// [`Core::drafts`]
-	pub fn drafts(&mut self, next: u32) -> Result<Vec<u32>, String> {
+	pub fn drafts(&mut self, next: u32) -> Result<Fed, String> {
 		self.tried = 0;
 		self.run(|e| e.drafts(next))
 	}

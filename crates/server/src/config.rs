@@ -76,6 +76,10 @@ pub struct ServerConfig {
 	pub images: Option<images::ImageCfg>,
 	/// `--music-model`: the MCP tool for music.
 	pub music: Option<music::MusicCfg>,
+	/// `--ocr-model`: the MCP tool that reads images.
+	pub ocr: Option<ocr::OcrCfg>,
+	/// `--asr-model`: the MCP tool and the route that write down speech.
+	pub asr: Option<asr::AsrCfg>,
 	/// `--tune-profile`: [`serve_engine`] runs the tuner instead of listening.
 	pub tune: Option<TuneOpts>,
 }
@@ -91,6 +95,8 @@ impl Default for ServerConfig {
 			record_dir: None,
 			images: None,
 			music: None,
+			ocr: None,
+			asr: None,
 			tune: None,
 		}
 	}

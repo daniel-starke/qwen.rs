@@ -28,7 +28,7 @@ qcli OUT/music.card --txt2music "warm acoustic folk, fingerpicked guitar, soft f
 | `--steps N` | evaluations of the transformer, 14 by default |
 | `--noise-filter L` | `balanced` (default), `strong` for a voice that still sounds noisy, or `off` ([Noise filter](#noise-filter)) |
 
-Beside `song.flac` lie `song.abc`, the score, and `song.song`, which has what a retake needs: the
+Beside `song.flac` lie `song.abc`, the score (not with `--no-score`), and `song.song`, which has what a retake needs: the
 texts, the music tokens and the latent.
 
 **Score first.** `-o song.abc` stops after the score. Edited or not, `--score song.abc` makes the
@@ -151,7 +151,7 @@ song without. The power still pulses a little with the decoder's frames, 100 tim
 |---|---|---|
 | language model | trellis code, 4 bits (the delta-nets' two small projections int8) | the one of Qwen3.8-27B ([qwen38-27b.md](qwen38-27b.md)), with `loop` in `model.card` |
 | text encoders | f16 | `cardbuild`'s, layer by layer from the checkpoint |
-| transformer | int8 weights, made at load, and activations; the recurrence in blocks of 16 rows, f16 with f32 sums | `musicgen::tower`: all rows of the song in each dispatch |
+| transformer | int8 weights, made at load, and activations; the recurrence in blocks of 16 rows as the chat models' prefill has it, in both directions, f16 with f32 sums | `musicgen::tower`: all rows of the song in each dispatch |
 | decoder | f16, sums and the transform f32 | `musicgen::decoder` |
 | noise filter | f32 | `musicgen::filter` |
 
@@ -201,19 +201,20 @@ From start to end with the files in the system's cache, energy of the processor 
 
 | Music | Time | Language model with the encoders / transformer / decoder | Energy |
 |---|---|---|---|
-| 60 s | 7.7 s | 5.3 / 0.9 / 0.9 s | 1.9 kJ |
-| 230 s | 23.6 s | 17.0 / 2.6 / 3.0 s | 5.9 kJ |
-| 600 s | 60.5 s | 42.9 / 8.1 / 7.6 s | 15.7 kJ |
-| 479 s with `--no-score` and 6 GiB of VRAM | 39.5 s | 25.8 / 6.1 / 6.0 s | 10.2 kJ |
+| 60 s | 6.7 s | 4.6 / 0.6 / 0.9 s | 1.5 kJ |
+| 230 s | 20.9 s | 15.1 / 2.1 / 3.0 s | 4.9 kJ |
+| 600 s | 53.0 s | 37.2 / 7.3 / 7.6 s | 13.3 kJ |
+| 479 s with `--no-score` and 6 GiB of VRAM | 37.7 s | 25.3 / 5.4 / 6.0 s | 9.5 kJ |
 
 The language model writes about 495 music tokens a second, 20 seconds of music; the original writes
-31 on the same GPU. The first start of a new `qcli.exe` takes 8 s more, while the driver compiles the
+31 on the same GPU. The rest of its time in the table goes to the plan, the score and the text encoders. The first start of a new `qcli.exe` takes 8 s more, while the driver compiles the
 kernels.
 
 ## Checks
 
 `cargo run --release -p musicgen --features vulkan --example acecheck` compares every part with dumps of
-the original program (its head lists the commands) and runs the noise filter alone, and `q35check` (`crates/chat/examples`) the language
+the original program (its head lists the commands) and runs the noise filter alone; `dit-song` compares the transformer with itself in f16 on
+any `.song` file, for which no dump is needed. And `q35check` (`crates/chat/examples`) the language
 model's engine with reference points.
 
 ## License

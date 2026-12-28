@@ -30,9 +30,24 @@ the layer where it was, and the result is the same byte for byte, also with less
 | | |
 |---|---|
 | routed experts | trellis code, 4 bits |
-| all dense matrices, output head | int8, GPTQ; the head and the hyper-connections' first matrices to nearest |
+| all dense matrices, output head | int8, GPTQ; the head and the hyper-connections' first matrices, balanced, to nearest |
 | router | as in the checkpoint |
+| keys and values | int8, a scale per row and head, 13.5 KB a position |
 | embeddings, n-gram table, vision tower | f16 / bf16 |
+
+**The hyper-connections' first matrices are balanced** ([qwen4.md](qwen4.md) "Quantization", "The chosen format"): each of their columns is divided by its largest weight. Some columns
+have weights many times the others', which set the int8 scales of all rows. Balanced, the matrices' error is 1.0 instead of 1.8 %, and a layer alone
+chooses 15 % fewer other experts than the BF16 model. With the preparation of the keys below, the mean KL on code, over the last bits of the embeddings flipped in several ways, is 0.0274 instead of 0.0286 in prefill
+and 0.0274 instead of 0.0291 in calls of 8, and over the 32768 positions of `deep` 0.0266 instead of 0.0278.
+Nothing else in the build depends on them.
+
+**The MTP layer needs its keys prepared for int8** ([qwen4.md](qwen4.md), the same place). Two channels of them are nearly constant and 60 and 90 times as large as the others, which int8 with a scale per row
+then hardly sees: 3.4 % other experts than the BF16 model's instead of 0.8, a KL of its logits of 0.0095 instead of 0.0009. With their mean taken off it has 0.5 % and 0.0008, less than with f16.
+
+`nbcheck q4-mats BF16_DIR OUT int8 OLD` makes the dense matrices of all layers anew and takes the experts of the build OLD, which depend on none of this, in two thirds of a build's time.
+
+**int8 keys and values cost no accuracy that can be told from noise**: over the 32768 positions of `deep` the KL is 0.02785 with int8 and 0.02781 with f16, the same 94.3 % top-1, position by position
+-0.0001 +- 0.0002. Finer scales or a Hadamard transform of the rows change nothing. (Measured before the matrices were balanced.)
 
 **Dense matrices in the trellis code** ([qwen4.md](qwen4.md) "Dense matrices in the trellis code") were as accurate and slower. Both builds have the same
 experts and float inputs in calls of a few positions; the code had 4 bits for the attention queries and the delta-net's `z`, 8 for the others:
@@ -57,30 +72,30 @@ Against the BF16 model's reference points: mean KL divergence and top-1 agreemen
 
 | | Code (3220 tokens) | Chat (6362 of 8106) | Multilingual (6685 of 7777) |
 |---|---|---|---|
-| prefill, pieces of 4096 | 0.0275, 95.7 % | 0.0319, 92.5 % | 0.0125, 94.9 % |
-| calls of 8 positions | 0.0290, 95.4 % | 0.0448, 91.2 % | 0.0121, 94.9 % |
+| prefill, pieces of 4096 | 0.0281, 95.3 % | 0.0575, 90.5 % | 0.0115, 95.2 % |
+| calls of 8 positions | 0.0266, 95.3 % | 0.0360, 92.7 % | 0.0118, 95.2 % |
 
-- **Code and multilingual text pass the gate in both phases**, code in decode by a small margin. All 48 layers and the
-  MTP layer are within a layer's limits, with update errors of 0.01 to 0.08 and 0.2 to 1.1 % other experts.
-- **Chat does not, which is accepted for now**, as code decides. The figure is one draw from a wide range: with the dense matrices in the trellis
-  code, flipping the last bit of a quarter of the token embeddings' values gave 0.040 to 0.097. One conversation of 14 makes the
-  difference, a long, repetitive reply. So a change of the build cannot be judged by this text's mean.
+- **Code and multilingual text pass the gate in both phases**. Flipping the last bit of a quarter of the token embeddings' values, in three ways, moves the figure of code between 0.0266 and 0.0285. All 48 layers and the
+  MTP layer are within a layer's limits, with update errors of 0.01 to 0.08 and 0.2 to 0.8 % other experts.
+- **Chat does not, which is accepted for now**, as code decides. The figure is one draw from a wide range: the same flips give 0.040 to 0.057 in prefill, and 0.042 to 0.058 with f16 keys and values and without the balancing,
+  the same on average. One conversation of 14 makes the difference, a long, repetitive reply. So a change of the build cannot be judged by this text's mean.
 - The texts: Rust source for code, 14 conversations of the smoltalk test split and 32 questions with
-  answers from the Aya dataset in this model's chat format. The stored set has `short`, `long`, `deep`, `chat` and `multi` and takes 105 GB.
+  answers from the Aya dataset in this model's chat format. The stored set has `short`, `long`, `deep`, `chat` and `multi` and takes 12 GB,
+  with the streams of the layers for `short` and `long` only (112 GB with those of all).
   Its logits agree with those of an independent implementation (KL 0.00002 on code, 0 on the short text).
 
 ## Speed
 
-Of the 14.4 GiB of VRAM in use 7.4 to 8.9 hold experts, of which there are 57.4 GiB. The others are in RAM and come over the bus.
+Of the 14.4 GiB of VRAM in use 7.9 to 8.9 hold experts, of which there are 57.4 GiB. The others are in RAM and come over the bus.
 
 | Positions | Prefill, last piece of 4096 | One token on the card, no drafts |
 |---|---|---|
-| 4096 | 3450 tokens/s | 27 ms |
-| 8192 | 3260 tokens/s | 18 ms |
-| 16384 | 3170 tokens/s | 22 ms |
-| 32768 | 3150 tokens/s | 27 ms |
-| 65536 | 3100 tokens/s | 32 ms |
-| 131072 | 3010 tokens/s | 37 ms |
+| 4096 | 3300 tokens/s | 27 ms |
+| 8192 | 3340 tokens/s | 19 ms |
+| 16384 | 3330 tokens/s | 22 ms |
+| 32768 | 3280 tokens/s | 28 ms |
+| 65536 | 3210 tokens/s | 33 ms |
+| 131072 | 3160 tokens/s | 38 ms |
 
 The time of a token depends on the text more than on the depth: it is the number of experts it misses.
 
@@ -109,7 +124,7 @@ quarter of a piece, and the dense matrices', nearly as much, half of it those wi
 hindsight, would still miss 60 to 70 a token. A position more in a call costs nearly as much as a call of its own, so drafts gain less than
 on Qwen4-35B-A3B.
 
-**Short prompts** are bound by the bus: 64 tokens take 0.5 s, 320 take 0.85 s, 900 take 1.0 s.
+**Short prompts** are bound by the bus: 128 tokens take 0.77 s, 256 take 0.79 s, 512 take 0.87 s.
 
 | The same prompt of 3221 tokens (the whole prompt), 256 tokens of reply | Prefill | Decode | Cores busy in decode |
 |---|---|---|---|
@@ -122,7 +137,7 @@ With `q4layers` ([qwen4.md](qwen4.md)) on this model:
 
 - Drafts taken back in part: 0 of 1594 rows differ from calls of one position, also with keys and values in RAM.
 - Saved states at 30459 positions: what follows is the same bit by bit after each way back.
-- The last layer's attention computed again on the host, up to 131072 positions: within 4e-5.
+- The last layer's attention computed again on the host, up to 131072 positions: within 1.4e-4 in a prefill, 2e-7 in calls of a few positions.
 - A lost card: the model is loaded again and the text fed again, mostly in 10 to 21 s, at times in 60 to 64. The logits afterwards have a KL of 0.003 from
   those of the undisturbed run, since the replay is a prefill, whose kernels round otherwise, also for what was decoded before.
 - The server: tool calls with typed arguments and their results, thinking, images and the prefix cache.

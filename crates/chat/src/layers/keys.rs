@@ -11,6 +11,9 @@
 //!   ones from a cache, where the card itself puts those it had to read from
 //!   host memory, beside the steps after the attention.
 //!
+//! Keys and values are int8 with a scale per row and head, 1040 bytes a position (`kv.glsl`). A call writes them
+//! to VRAM, and whole blocks go from there to host memory.
+//!
 //! The indexer's own keys, 132 bytes for 4 positions, are always in VRAM.
 
 use super::*;
@@ -36,8 +39,14 @@ const PART: usize = 64 * SG as usize;
 /// Queries whose scores are held at once, and how many times that is a call.
 const QUERIES: usize = 256;
 const TURNS: usize = CHUNK / QUERIES;
-/// Bytes of a position's keys, or values.
-const ROW: usize = KV * 2;
+/// Bytes of a block's keys, or values, and of their scales.
+const ROWS: usize = IBLK * KV;
+const SCALES: usize = IBLK * 2 * HKV * 4;
+
+/// What the keys and values of a saved state are, for those that outlive the program: a state of
+/// another form is none for these layers.
+pub const STATES: &str = "keys and values int8 in blocks";
+
 /// Queries of a call whose attention one workgroup computes (`att_t.glsl`'s
 /// T, `QWEN_ATT_TILE`, up to 4), so that they load the keys they share once. More
 /// queries read more blocks that are not their own: 4 are slower than 2 past ~16k
@@ -110,9 +119,22 @@ impl Kv {
 	}
 }
 
-/// Keys and values in one buffer that has room for so many blocks of both.
+/// Bytes of the keys and values of so many blocks.
+fn size(blocks: usize) -> usize {
+	blocks * (2 * ROWS + SCALES)
+}
+
+/// The keys and values in a buffer that has room for so many blocks (`kv.glsl`). The kernels find
+/// the scales behind them by these two.
 fn both(b: Buf, blocks: usize) -> [u64; 2] {
-	[b.addr, b.addr + (blocks * IBLK * ROW) as u64]
+	[b.addr, b.addr + (blocks * ROWS) as u64]
+}
+
+/// The parts of a buffer with room for `of` blocks that hold the `n` blocks from `from` on: the
+/// keys, the values and the scales, first byte and number.
+fn parts(of: usize, from: usize, n: usize) -> [(u64, u64); 3] {
+	[(0, ROWS), (of * ROWS, ROWS), (2 * of * ROWS, SCALES)]
+		.map(|(at, len)| ((at + from * len) as u64, (n * len) as u64))
 }
 
 fn resident() -> usize {
@@ -137,7 +159,7 @@ impl Keys {
 			uni: p.vram(n.div_ceil(t) * entries(t) * 4)?,
 			cnt: p.vram(n.div_ceil(t) * 4)?,
 			stage: match paged && piece > FEW {
-				true => Some(p.vram(blocks * IBLK * ROW * 2)?),
+				true => Some(p.vram(size(blocks))?),
 				false => None,
 			},
 			list: p.vram(ITOP * 8)?,
@@ -146,7 +168,6 @@ impl Keys {
 	}
 
 	pub fn layer(&self, p: &mut Pool) -> Result<Kv, String> {
-		let size = |blocks: usize| blocks * IBLK * ROW * 2;
 		let far = |p: &mut Pool| -> Result<(Buf, Buf), String> {
 			Ok((
 				p.get(size(self.blocks), Mem::HostCached)?,
@@ -218,11 +239,10 @@ impl Layers {
 		n: usize,
 		slot: usize,
 		queries: bool,
-	) -> (Vec<Disp<'_>>, Disp<'_>) {
+	) -> (Vec<Disp<'_>>, Vec<Disp<'_>>) {
 		let (w, ks) = (&self.w, &self.keys);
 		let pos = self.pos.addr + 4 * slot as u64;
 		let rope = [self.rope[0].addr, self.rope[1].addr];
-		let far = kv.far.map_or([0; 2], |b| both(b, ks.blocks));
 		let near = self.near(kv);
 		// (without queries nobody reads the room all layers share)
 		let line = match queries || !ks.paged {
@@ -243,9 +263,8 @@ impl Layers {
 			line[1],
 			ring[0],
 			ring[1],
-			far[0],
-			far[1],
 			pos,
+			m.k_mean,
 		];
 		let q = [
 			index,
@@ -269,9 +288,14 @@ impl Layers {
 		];
 		let rows = [n as u32];
 		let (all, skip) = (self.dims.hq + 4, if queries { 0 } else { self.dims.hq });
-		let head = push(&head, &[self.ring(), skip as u32]);
+		let mut head = push(&head, &[self.ring(), skip as u32]);
+		let mut kernel = Kernel::Heads;
+		if !Self::few(n) {
+			head.push(n as u32);
+			kernel = Kernel::HeadsPiece;
+		}
 		let mut s = vec![
-			self.d(Kernel::Heads, head, all - skip, n),
+			self.d(kernel, head, all - skip, n),
 			self.d(Kernel::IxK, push(&k, &rows), n / IBLK + 1, 1),
 		];
 		if queries {
@@ -279,7 +303,16 @@ impl Layers {
 		}
 		// (it overwrites rows the keys were made of)
 		let old = push(&[index, kv.old.addr, pos], &rows);
-		(s, self.d(Kernel::IxOld, old, 1, 1))
+		let mut then = vec![self.d(Kernel::IxOld, old, 1, 1)];
+		if let Some(b) = kv.far {
+			let far = both(b, ks.blocks);
+			let a = push(
+				&[far[0], far[1], near[0], near[1], pos],
+				&[self.ring(), n as u32],
+			);
+			then.push(self.d(Kernel::KvStore, a, n.div_ceil(IBLK) + 1, 1));
+		}
+		(s, then)
 	}
 
 	/// Blocks of the ring, 0 if there is none.
@@ -294,7 +327,8 @@ impl Layers {
 	/// A layer's keys and values in VRAM: all, or the ring and the cache.
 	fn near(&self, kv: &Kv) -> [u64; 2] {
 		let ks = &self.keys;
-		both(kv.near, if ks.paged { RING + CACHE } else { ks.blocks })
+		let blocks = if ks.paged { RING + CACHE } else { ks.blocks };
+		both(kv.near, blocks)
 	}
 
 	/// Where `n` queries read them in the order of the positions, if they do.
@@ -326,7 +360,7 @@ impl Layers {
 		let far = kv.far.map_or([0; 2], |b| both(b, ks.blocks));
 		let (near, line, win) = (self.near(kv), self.line(kv, n), self.ring());
 		let (first, old) = self.heads(m, kv, sides, n, slot, true);
-		let (mut s, mut old) = (vec![first], Some(old));
+		let (mut s, mut old) = (vec![first], old);
 		if sparse {
 			for i in 0..n.div_ceil(QUERIES) {
 				let at = i * QUERIES;
@@ -347,7 +381,12 @@ impl Layers {
 						0,
 					)
 				};
-				s.push([score].into_iter().chain(old.take()).collect());
+				s.push(
+					[score]
+						.into_iter()
+						.chain(std::mem::take(&mut old))
+						.collect(),
+				);
 				let a = [ks.scores.addr, ks.sel.addr + (at * ITOP * 4) as u64, pos];
 				let top = push(&a, &[ks.blocks as u32, at as u32]);
 				s.push(vec![self.d(Kernel::TopK, top, k, 1)]);
@@ -358,7 +397,7 @@ impl Layers {
 			let (uni, cnt, tiles) = (ks.uni.addr, ks.cnt.addr, n.div_ceil(together()));
 			let u = [ks.sel.addr, uni, cnt, pos];
 			s.push(vec![self.d(Kernel::Uni, push(&u, &[n as u32]), tiles, 1)]);
-			let a = [line[0], line[1], heads, uni, cnt, out, self.count.addr, pos];
+			let a = [line[0], line[1], heads, uni, cnt, out, pos];
 			s.push(vec![self.d(Kernel::AttT, push(&a, &[n as u32]), 2, tiles)]);
 			s[at].extend(old);
 			return (s, Vec::new());
@@ -412,10 +451,10 @@ impl Layers {
 	}
 
 	/// The copies that bring layer `l`'s keys and values of the first `pos`
-	/// positions to where a piece reads them, in `parts` jobs of the same size;
+	/// positions to where a piece reads them, in `jobs` jobs of the same size;
 	/// none if it needs none. They may run once the attention layer before is
 	/// done, and the piece before.
-	pub fn bring(&self, l: usize, pos: usize, parts: usize) -> Result<Vec<Job>, String> {
+	pub fn bring(&self, l: usize, pos: usize, jobs: usize) -> Result<Vec<Job>, String> {
 		let Mixer::Attn { kv, .. } = &self.layers[l].mixer else {
 			return Ok(Vec::new());
 		};
@@ -425,14 +464,14 @@ impl Layers {
 		if pos == 0 {
 			return Ok(Vec::new());
 		}
-		let vals = (self.keys.blocks * IBLK * ROW) as u64;
-		let row = |i: usize| (pos * i / parts * ROW) as u64;
-		(0..parts)
+		let block = |i: usize| pos.div_ceil(IBLK) * i / jobs;
+		(0..jobs)
 			.map(|i| {
-				let (at, len) = (row(i), row(i + 1) - row(i));
-				let both = [at, vals + at].map(|at| (at, at, len)).to_vec();
+				let n = block(i + 1) - block(i);
+				let all = parts(self.keys.blocks, block(i), n);
+				let all = all.map(|(at, len)| (at, at, len));
 				// (a copy of nothing is not allowed)
-				let c = (len > 0).then_some((far, stage, both));
+				let c = (n > 0).then_some((far, stage, all.to_vec()));
 				self.card.record_copy(c.as_slice())
 			})
 			.collect()
@@ -470,6 +509,25 @@ mod tests {
 			let all = ctx / IBLK;
 			assert!(all < blocks(ctx) && ctx <= blocks(ctx) * IBLK, "{ctx}");
 		}
+	}
+
+	#[test]
+	fn the_parts_of_all_blocks_cover_the_buffer_once() {
+		let of = 512;
+		// (`kv.glsl`'s `scales_at`)
+		let [k, v, s] = parts(of, 0, of).map(|p| p.0);
+		assert_eq!(s, 2 * v - k);
+		let mut all: Vec<(u64, u64)> = (0..of)
+			.step_by(8)
+			.flat_map(|b| [parts(of, b, 3), parts(of, b + 3, 5)])
+			.flatten()
+			.collect();
+		all.sort_unstable();
+		let end = all.iter().fold(0, |end, p| {
+			assert_eq!(p.0, end);
+			end + p.1
+		});
+		assert_eq!(end, size(of) as u64);
 	}
 
 	#[test]

@@ -71,6 +71,7 @@ fn tiny_model(r: &mut Lcg) -> VisionModel {
 	let mm2_b = r.arr(PROJ);
 	VisionModel {
 		cfg: VisionConfig {
+			rules: Rules::Qwen,
 			image_size: SIDE * PATCH * MERGE,
 			patch_size: PATCH,
 			n_embd: E,

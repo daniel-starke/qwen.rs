@@ -4,20 +4,30 @@
 // The DFlash2 drafter's heads of 128: queries [n][HQ][128] (normalized, rotated, divided by
 // sqrt(128)) to `qo`, keys (normalized, rotated) and values to `kc` and `vc`, f16, which are rings
 // [HK][RING][128] of the last positions. Head `first` on: the queries, the key heads, the value heads.
-// Dimensions i and i + 64 turn by the position times 1e7^(-i / 64), from two tables as in `rope.glsl`,
-// [1024][32]: 16 vec4 of cosines, 16 of sines. `pos`: the first row's position.
+// Dimensions i and i + 64 turn by the position times b^(-i / 64), b the drafter's base, from two tables as
+// in `rope.glsl`, [1024][32]: 16 vec4 of cosines, 16 of sines. `pos`: the first row's position.
+// With -DTREE the rows may be a tree (`tree.glsl`).
 // Grid: x = heads, y = positions.
 layout(local_size_x = 32) in;
 layout(constant_id = 0) const uint HQ = 32;
 layout(constant_id = 1) const uint HK = 8;
 layout(constant_id = 2) const uint RING = 2304;
+#ifdef TREE
+#include "tree.glsl"
+#endif
 layout(push_constant) uniform Pc {
     V4 q; V4 k; V4 v; V4 qn; V4 kn; V4 lo; V4 hi; H4 qo; H4 kc; H4 vc; U1 pos; uint first;
+#ifdef TREE
+    Tree tree;
+#endif
 };
 
 void main() {
     uint t = gl_WorkGroupID.y, h = gl_WorkGroupID.x + first, i = gl_SubgroupInvocationID;
     uint p = pos.v[0] + t, slot = p % RING;
+#ifdef TREE
+    p = pos.v[0] + depth_of(tree, t);
+#endif
     if (h >= HQ + HK) {
         h -= HQ + HK;
         vc.v[(h * RING + slot) * 32u + i] = f16vec4(v.v[(t * HK + h) * 32u + i]);

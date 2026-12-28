@@ -11,7 +11,7 @@ pub const PAGE: usize = 4096;
 /// A tensor to write.
 pub struct Tensor {
 	pub name: String,
-	/// `F32`, `F16`, `I8` or `U8`
+	/// `F32`, `F16`, `BF16`, `I8` or `U8`
 	pub dtype: &'static str,
 	pub shape: Vec<usize>,
 	pub data: Vec<u8>,
@@ -50,7 +50,7 @@ pub fn write(p: &Path, meta: &[(&str, String)], ts: &[Tensor]) -> Result<(), Str
 	for t in ts {
 		let size = match t.dtype {
 			"F32" => 4,
-			"F16" => 2,
+			"F16" | "BF16" => 2,
 			_ => 1,
 		};
 		if t.shape.iter().product::<usize>() * size != t.data.len() {

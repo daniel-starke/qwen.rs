@@ -32,21 +32,17 @@ impl Kept for Layers {
 		v
 	}
 
-	/// The first `n` positions of chunk `seg`: per layer the keys, the values,
-	/// and the codes and scales of the complete blocks.
+	/// The first `n` positions of chunk `seg`: per layer the blocks' keys, values and their scales,
+	/// and the indexer's codes and scales of the complete ones.
 	fn chunk(&self, seg: usize, n: usize) -> Vec<Place> {
-		let vals = (self.keys.blocks * IBLK * ROW) as u64;
-		let (at, len) = ((seg * SEG * ROW) as u64, (n * ROW) as u64);
-		let (b, k) = ((seg * SEG / IBLK) as u64, (n / IBLK) as u64);
+		let first = seg * SEG / IBLK;
+		let all = parts(self.keys.blocks, first, n.div_ceil(IBLK));
+		let (b, k) = (first as u64, (n / IBLK) as u64);
 		self.kvs()
 			.flat_map(|kv| {
-				let all = kv.far.unwrap_or(kv.near);
-				[
-					(all, at, len),
-					(all, vals + at, len),
-					(kv.codes, b * 128, k * 128),
-					(kv.scales, b * 4, k * 4),
-				]
+				let from = kv.far.unwrap_or(kv.near);
+				let own = [(kv.codes, b * 128, k * 128), (kv.scales, b * 4, k * 4)];
+				all.map(|(at, len)| (from, at, len)).into_iter().chain(own)
 			})
 			.filter(|p| p.2 > 0)
 			.collect()
@@ -79,19 +75,18 @@ impl Layers {
 	/// memory, and an empty cache.
 	fn refill(&self, pos: usize) -> Result<(), String> {
 		let runs = ring_runs(pos);
-		let (vals, near) = (self.keys.blocks, RING + CACHE);
 		let (mut dirs, mut c) = (Vec::new(), Vec::new());
 		for kv in self.kvs() {
 			let (Some(far), Some(dir)) = (kv.far, kv.dir) else {
 				continue;
 			};
 			dirs.push(dir);
-			let block = (IBLK * ROW) as u64;
 			let r = runs.iter().flat_map(|&(b, n)| {
-				[(0, 0), (vals, near)].map(|(from, to)| {
-					let at = |b: usize| b as u64 * block;
-					(at(from + b), at(to + b % RING), at(n))
-				})
+				let from = parts(self.keys.blocks, b, n);
+				let to = parts(RING + CACHE, b % RING, n);
+				from.into_iter()
+					.zip(to)
+					.map(|(from, to)| (from.0, to.0, from.1))
 			});
 			c.push((far, kv.near, r.collect()));
 		}

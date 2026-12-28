@@ -3,6 +3,7 @@
 #include "common.glsl"
 #include "dims.glsl"
 #include "place.glsl"
+#include "kv.glsl"
 // `att_t.glsl`'s attention for one or a few queries, where its few workgroups
 // leave the card idle: three steps of many small workgroups, scores and
 // probabilities in a buffer.
@@ -14,7 +15,7 @@
 //           SPLIT, y = queries
 //   STEP 3  the SPLIT sums of STEP 2 in order. Grid: x = PER, y = queries
 //   s [Q][16 heads][520 blocks][4]
-// Blocks are where `place` says, in host memory by `kr`, `vr`. `n`: queries.
+// Keys and values are in blocks (`kv.glsl`), these where `place` says, in host memory by `kr`, `vr`. `n`: queries.
 #define BLK 520u
 // layers.rs's ATT_SPLIT
 #define SPLIT 8u
@@ -31,7 +32,7 @@ layout(local_size_x = 256) in;
 layout(local_size_x = 512) in;
 #endif
 layout(push_constant) uniform Pc {
-    H4 k; H4 v; H4 qq; U1 sel; V4 o; V4 s; U1 pos; U1 tab; H4 kr; H4 vr; uint win; uint n;
+    V2U k; U4 v; H4 qq; U1 sel; V4 o; V4 s; U1 pos; U1 tab; V2U kr; U4 vr; uint win; uint n;
 };
 
 // first key of entry `e` of query y's blocks, ~0 = none
@@ -42,11 +43,14 @@ uint block(uint e, uint y, uint t) {
     return b * 4u > t ? ~0u : b * 4u;
 }
 
-// The same key's row in VRAM, or in host memory (`far`).
-uint row(uint p, out bool far) {
+// The keys, values and scales of the same key's block, in VRAM or in host memory, and which block it is there.
+uint block_at(uint p, out V2U ks, out U4 vs, out V4 sc) {
     uint b = place(tab, p / 4u, (pos.v[0] + n - 1u) / 4u, win);
-    far = (b & FAR) != 0u;
-    return (b & ~FAR) * 4u;
+    bool far = (b & FAR) != 0u;
+    ks = V2U(far ? uvec2(kr) : uvec2(k));
+    vs = U4(far ? uvec2(vr) : uvec2(v));
+    sc = V4(scales_at(uint64_t(ks), uint64_t(vs)));
+    return b & ~FAR;
 }
 
 #if STEP == 0
@@ -59,21 +63,21 @@ void main() {
         [[unroll]] for (uint h = 0u; h < HG; h++) { a[h] = vec4(-1e30); }
     } else {
         [[unroll]] for (uint h = 0u; h < HG; h++) { a[h] = vec4(0.0); }
-        f16vec4 kv[8];
-        bool far;
-        uint r = row(p, far);
-        H4 kk = H4(far ? uvec2(kr) : uvec2(k));
-        [[unroll]] for (uint j = 0u; j < 8u; j++) {
-            kv[j] = kk.v[(r + j / 2u) * 128u + g * 64u + l * 2u + (j & 1u)];
-        }
+        V2U kk;
+        U4 vv;
+        V4 sc;
+        uint b = block_at(p, kk, vv, sc);
+        f16vec4 kv[4][2];
+        [[unroll]] for (uint j = 0u; j < 4u; j++) { load8(kk, ((b * 4u + j) * 2u + g) * 32u + l, kv[j]); }
+        vec4 ks = sc.v[b * 4u + g];
         bvec4 live = lessThanEqual(uvec4(p) + uvec4(0u, 1u, 2u, 3u), uvec4(t));
         [[unroll]] for (uint h = 0u; h < HG; h++) {
             uint qb = ((y * 2u + g) * HG + h) * 64u + l * 2u;
             vec4 q0 = vec4(qq.v[qb]), q1 = vec4(qq.v[qb + 1u]);
             [[unroll]] for (uint j = 0u; j < 4u; j++) {
-                a[h][j] = dot(q0, vec4(kv[2u * j])) + dot(q1, vec4(kv[2u * j + 1u]));
+                a[h][j] = dot(q0, vec4(kv[j][0])) + dot(q1, vec4(kv[j][1]));
             }
-            a[h] = mix(vec4(-1e30), subgroupAdd(a[h]), live);
+            a[h] = mix(vec4(-1e30), subgroupAdd(a[h]) * ks, live);
         }
     }
     if (l < HG) { s.v[((y * 2u + g) * HG + l) * BLK + e] = a[l]; }
@@ -112,13 +116,17 @@ void main() {
     for (uint e = sp * 16u + sg; e <= min((t + 1u) / 4u, 512u); e += 16u * SPLIT) {
         uint p = block(e, y, t);
         if (p == ~0u) { continue; }
-        vec4 w[4];
-        bool far;
-        uint r = row(p, far);
-        H4 vv = H4(far ? uvec2(vr) : uvec2(v));
-        [[unroll]] for (uint j = 0u; j < 4u; j++) { w[j] = vec4(vv.v[(r + j) * 128u + g * 64u + c]); }
+        V2U kk;
+        U4 vv;
+        V4 sc;
+        uint b = block_at(p, kk, vv, sc);
+        // (columns by positions, turned)
+        f16vec4 x[4];
+        load16(vv, (b * 2u + g) * 64u + c, x);
+        mat4 w = transpose(mat4(vec4(x[0]), vec4(x[1]), vec4(x[2]), vec4(x[3])));
+        vec4 vs = sc.v[b * 4u + 2u + g];
         [[unroll]] for (uint h = 0u; h < HP; h++) {
-            vec4 pr = s.v[((y * 2u + g) * HG + h0 + h) * BLK + e];
+            vec4 pr = s.v[((y * 2u + g) * HG + h0 + h) * BLK + e] * vs;
             [[unroll]] for (uint j = 0u; j < 4u; j++) { a[h] = fma(w[j], vec4(pr[j]), a[h]); }
         }
     }

@@ -33,6 +33,7 @@ macro_rules! spv {
 
 spv!(
 	Gemm = "gemm",
+	GemmH = "gemmh",
 	Had = "had",
 	Elem = "elem",
 	Norm = "norm",
@@ -46,7 +47,11 @@ spv!(
 	SeekGu = "seek_gu",
 	SeekDn = "seek_dn",
 	Trellis = "trellis",
+	Chain = "chain",
+	Chol = "chol",
+	Fit = "fit",
 	Act = "act",
+	ActNv = "act_nv",
 	Kl = "kl",
 	MulH = "mulh",
 	GramH = "gramh",
@@ -134,6 +139,11 @@ pub enum El {
 	Mul = 20,
 	AddDiagonal = 21,
 	GateSilu = 22,
+	Cap = 23,
+	Reverse = 24,
+	Columns = 25,
+	Nibbles = 26,
+	Halves = 27,
 }
 
 struct Op {
@@ -227,6 +237,38 @@ impl Steps {
 		self.op(Kernel::Gemm, &[bf as u32], &p, g, cost)
 	}
 
+	/// [`Steps::gemm`] with products in f16 and sums in f32, `tb` for [`mode::TB`]; sizes and row
+	/// strides are multiples of 16.
+	pub fn gemm_half(&mut self, a: M, b: M, c: M, dims: [usize; 3], tb: bool) -> &mut Self {
+		self.gemm_half_with(&[tb as u32], a, b, c, dims)
+	}
+
+	/// `C[n][n] -= A[n][k] B[n][k]^T` in C's lower triangle, and some of the rest, as
+	/// [`Steps::gemm_half`] computes.
+	pub fn rest_half(&mut self, a: M, b: M, c: M, [n, k]: [usize; 2]) -> &mut Self {
+		self.gemm_half_with(&[0, 1], a, b, c, [n, n, k])
+	}
+
+	fn gemm_half_with(
+		&mut self,
+		spec: &[u32],
+		a: M,
+		b: M,
+		c: M,
+		[m, n, k]: [usize; 3],
+	) -> &mut Self {
+		if m * n * k == 0 {
+			return self;
+		}
+		let of = [a.1, b.1, c.1, m, n, k];
+		assert!(of.iter().all(|v| v.is_multiple_of(16)), "{of:?}");
+		let mut p = vec![P::A(a.0), P::A(b.0), P::A(c.0)];
+		p.extend(of.map(P::N));
+		let g = [m.div_ceil(64) as u32, n.div_ceil(64) as u32, 1];
+		let cost = (m * n * k) as f64 / 8.0;
+		self.op(Kernel::GemmH, spec, &p, g, cost)
+	}
+
 	/// `h += x^T x` `[k][k]` of `n` rows. Sums of many rows lose digits in f32, so they are made of
 	/// sums of few.
 	pub fn gram(&mut self, x: At, h: At, n: usize, k: usize) -> &mut Self {
@@ -256,14 +298,16 @@ impl Steps {
 		)
 	}
 
-	/// `h += x^T x` of `n` rows (a multiple of 16), computed as [`Steps::mul`] does; of `h` `[k][k]` at
-	/// least the lower triangle.
+	/// `h += x^T x` of `n` rows (a multiple of 16) of f16 values, computed as [`Steps::mul`] does; of `h`
+	/// `[k][k]` at least the lower triangle.
 	pub fn gram_half(&mut self, x: At, h: At, n: usize, k: usize) -> &mut Self {
 		assert!(n.is_multiple_of(16) && k.is_multiple_of(64));
-		let g = (k / 64) as u32;
+		// (squares of 16 x 16 blocks of 64 x 64)
+		let g = k.div_ceil(16 * 64);
 		let p = [P::A(x), P::A(h), P::N(n)];
 		let cost = (n * k * k) as f64 / 16.0;
-		self.op(Kernel::GramH, &[k as u32], &p, [g, g, 1], cost)
+		let g = grid(256 * (g * (g + 1) / 2));
+		self.op(Kernel::GramH, &[k as u32], &p, g, cost)
 	}
 
 	/// The Hadamard transform of the `n` rows of `k` values at `x`, to `y`, over
@@ -313,7 +357,30 @@ impl Steps {
 	}
 
 	/// The RMS norm of `n` rows of `k` values, `ld` apart, by weights that repeat after `wr` rows.
-	pub fn norm(&mut self, x: M, w: (At, usize), y: At, [n, k]: [usize; 2]) -> &mut Self {
+	pub fn norm(&mut self, x: M, w: (At, usize), y: At, dims: [usize; 2]) -> &mut Self {
+		self.norm_with(&[dims[1] as u32], x, w, y, dims)
+	}
+
+	/// The same with `eps` added to the mean square.
+	pub fn norm_eps(
+		&mut self,
+		x: M,
+		w: (At, usize),
+		y: At,
+		dims: [usize; 2],
+		eps: f32,
+	) -> &mut Self {
+		self.norm_with(&[dims[1] as u32, 64, eps.to_bits()], x, w, y, dims)
+	}
+
+	fn norm_with(
+		&mut self,
+		spec: &[u32],
+		x: M,
+		w: (At, usize),
+		y: At,
+		[n, k]: [usize; 2],
+	) -> &mut Self {
 		let p = [
 			P::A(x.0),
 			P::A(w.0),
@@ -324,12 +391,32 @@ impl Steps {
 			P::N(x.1),
 			P::N(1),
 		];
-		self.op(Kernel::Norm, &[k as u32], &p, grid(n), (n * k * 10) as f64)
+		self.op(Kernel::Norm, spec, &p, grid(n), (n * k * 10) as f64)
 	}
 
-	/// The norm of `[n][heads][k]` values and their rotation by `cs`, to `[heads][n][k]`.
-	pub fn norm_turn(
+	/// The norm of `[n][heads][k]` values and the rotation of the first 64 of each head by `cs`, to
+	/// `[heads][n][k]`.
+	pub fn norm_turn(&mut self, x: M, w: At, cs: At, y: At, dims: [usize; 3]) -> &mut Self {
+		self.norm_turn_with(&[dims[2] as u32], x, w, cs, y, dims)
+	}
+
+	/// The same with whole heads rotated and `eps` added to the mean square.
+	pub fn norm_turn_all(
 		&mut self,
+		x: M,
+		w: At,
+		cs: At,
+		y: At,
+		dims: [usize; 3],
+		eps: f32,
+	) -> &mut Self {
+		let k = dims[2] as u32;
+		self.norm_turn_with(&[k, k, eps.to_bits()], x, w, cs, y, dims)
+	}
+
+	fn norm_turn_with(
+		&mut self,
+		spec: &[u32],
 		x: M,
 		w: At,
 		cs: At,
@@ -348,7 +435,7 @@ impl Steps {
 			P::N(heads),
 		];
 		let cost = (rows * k * 10) as f64;
-		self.op(Kernel::Norm, &[k as u32], &p, grid(rows), cost)
+		self.op(Kernel::Norm, spec, &p, grid(rows), cost)
 	}
 
 	/// The delta-net's convolution of `[n][nq]`.
@@ -378,6 +465,14 @@ impl Steps {
 		self.op(Kernel::Soft, &[], &p, grid(n), (n * n * 20) as f64)
 	}
 
+	/// The same of the products `[m][n]` of `m <= n` queries with the keys of heads of `width` values.
+	pub fn soft_masked(&mut self, s: At, mask: At, [m, n]: [usize; 2], width: usize) -> &mut Self {
+		assert!(m <= n);
+		let p = [P::A(s), P::A(mask), P::N(n), P::N(0)];
+		let spec = [(width as f32).sqrt().to_bits()];
+		self.op(Kernel::Soft, &spec, &p, grid(m), (m * n * 20) as f64)
+	}
+
 	/// The same of the products `[m][n]` of the queries from `t0` on with all keys, each query
 	/// seeing those up to its own.
 	pub fn soft_causal(&mut self, s: At, t0: usize, [m, n]: [usize; 2]) -> &mut Self {
@@ -385,7 +480,23 @@ impl Steps {
 		self.op(Kernel::Soft, &[], &p, grid(m), (m * n * 20) as f64)
 	}
 
-	/// The same with each of the `m` queries seeing all `n` keys.
+	/// The same for heads of `width` values; with a `window` a query sees that many keys, its own the
+	/// last.
+	pub fn soft_window(
+		&mut self,
+		s: At,
+		t0: usize,
+		[m, n]: [usize; 2],
+		width: usize,
+		window: Option<usize>,
+	) -> &mut Self {
+		let p = [P::A(s), P::Null, P::N(n), P::N(t0)];
+		let root = (width as f32).sqrt().to_bits();
+		let spec = [root, window.unwrap_or(0) as u32];
+		self.op(Kernel::Soft, &spec, &p, grid(m), (m * n * 20) as f64)
+	}
+
+	/// [`Steps::soft_causal`] with each of the `m` queries seeing all `n` keys.
 	pub fn soft_all(&mut self, s: At, [m, n]: [usize; 2]) -> &mut Self {
 		let p = [P::A(s), P::N(m), P::N(0), P::N(n), P::N(u32::MAX as usize)];
 		self.op(Kernel::Soft, &[], &p, grid(m), (m * n * 20) as f64)
@@ -393,8 +504,21 @@ impl Steps {
 
 	/// `n` values in place as int8 codes with a scale per `b` of them stand for them.
 	pub fn act8(&mut self, x: At, n: usize, b: usize) -> &mut Self {
-		let p = [P::A(x), P::A(x), P::N(b)];
+		self.act8_to(x, x, n, b)
+	}
+
+	/// The same to `y`.
+	pub fn act8_to(&mut self, x: At, y: At, n: usize, b: usize) -> &mut Self {
+		let p = [P::A(x), P::A(y), P::N(b)];
 		self.op(Kernel::Act, &[], &p, grid(n / b), (n * 4) as f64)
+	}
+
+	/// To `y` what NVFP4 with a factor per row stands for of the `n` rows of `k` values at `x`
+	/// ([`crate::muse::nvfp4::rounded`]).
+	pub fn act_nv(&mut self, x: At, y: At, [n, k]: [usize; 2]) -> &mut Self {
+		assert!(k.is_multiple_of(128));
+		let p = [P::A(x), P::A(y), P::N(k)];
+		self.op(Kernel::ActNv, &[], &p, grid(n), (n * k * 20) as f64)
 	}
 
 	/// To `o` `[n][2]` the KL divergence of each row of logits `q` `[n][v]` from `p`'s, and 1 where
@@ -408,6 +532,16 @@ impl Steps {
 	pub fn scales(&mut self, w: At, s: At, [n, k]: [usize; 2], hi: usize) -> &mut Self {
 		let p = [P::A(w), P::A(s), P::N(n), P::N(k), P::N(hi), P::F(0.0)];
 		self.op(Kernel::Scale, &[], &p, grid(n), (n * k * 60) as f64)
+	}
+
+	/// The scales of `n` rows of `k` weights for the trellis code ([`crate::qwen4::trellis::scales`]),
+	/// or with `first` for the first of two ([`crate::qwen4::trellis::scales_first`]).
+	pub fn fit(&mut self, w: At, s: At, [n, k]: [usize; 2], first: bool) -> &mut Self {
+		let (error, tries) = crate::qwen4::trellis::tries(first);
+		let p = [P::A(w), P::A(s), P::N(n), P::N(k)];
+		let spec = [tries as u32, error.to_bits()];
+		let cost = (n * k * tries * 4) as f64;
+		self.op(Kernel::Fit, &spec, &p, grid(n), cost)
 	}
 
 	/// `f` times the root mean square of each of `n` rows of `k` weights, to `s`.
@@ -438,6 +572,74 @@ impl Steps {
 			];
 			let cost = (n * j.cr * j.k * (j.k + 256 * 40)) as f64;
 			self.then().op(Kernel::Trellis, &[], &p, grid(n), cost);
+		}
+		self.then()
+	}
+
+	/// The feedback ([`crate::qwen4::trellis::Feedback`], `d` not yet 1 in the mean) of the second
+	/// moments `h` `[k][k]`, of which the lower triangle counts, with `add` on their diagonal and all
+	/// else times `by`: to `m` `[k][k]` and `d` `[k]`, through `r` `[k][k]`. `order`: the encoder's.
+	/// `k`: a multiple of [`FACTOR`]. Moments that are not positive leave NaN in `d`.
+	pub fn feedback(&mut self, j: &Moments, (by, add): (f32, f32)) -> &mut Self {
+		const B: usize = FACTOR;
+		let k = j.k;
+		assert!(k.is_multiple_of(B));
+		let ridge = [by, add].map(|v| v.to_bits() as usize);
+		self.then()
+			.el(El::Zero, [None, None, Some(j.m), None], [k, k], [0, 0])
+			.el(
+				El::Reverse,
+				[Some(j.h), Some(j.order), Some(j.r), None],
+				[k, k],
+				ridge,
+			);
+		for c in (0..k).step_by(B) {
+			let (at, rest) = (j.r.plus(c * k + c), k - c - B);
+			let p = [P::A(at), P::A(j.l), P::A(j.x), P::N(k)];
+			self.then()
+				.op(Kernel::Chol, &[], &p, [1, 1, 1], (B * B * B) as f64)
+				.then();
+			// L21 = A21 L11^-T, A22 -= L21 L21^T
+			let (a21, l21) = ((at.plus(B * k), k), (j.l21, B));
+			self.gemm(a21, (j.x, B), l21, [rest, B, B], 0).then();
+			let to = [Some(j.l21), Some(j.l), Some(j.m), Some(j.d)];
+			self.el(El::Columns, to, [k - c, B], [k, c]);
+			let a22 = (at.plus(B * k + B), k);
+			self.rest_half(l21, l21, a22, [rest, B]);
+		}
+		self.then()
+	}
+
+	/// Chain `c` of the trellis code of the groups of rows `j.rows`, after the chains before it
+	/// (`chain.glsl`).
+	pub fn chain(&mut self, j: &Chains, c: usize) -> &mut Self {
+		let (k, l) = (j.k, j.k / 32);
+		let j0 = c * l;
+		// (the feedback's rows are zero from their own weight on)
+		self.then()
+			.gemm_half(
+				(j.e, k),
+				(j.m.plus(j0 * k), k),
+				(j.t, l),
+				[j.n, l, j0 + l],
+				false,
+			)
+			.then();
+		for (rows, groups, cr) in &j.rows {
+			let p = [
+				P::A(j.s),
+				P::A(j.m),
+				P::A(j.d),
+				P::A(j.t),
+				P::A(j.c),
+				P::A(j.e),
+				P::A(*rows),
+				P::N(k),
+				P::N(*cr),
+				P::N(j0),
+			];
+			let cost = (groups * cr * l * 256 * 20) as f64;
+			self.op(Kernel::Chain, &[l as u32], &p, grid(*groups), cost);
 		}
 		self.then()
 	}
@@ -600,6 +802,44 @@ pub struct Trellis {
 	pub cr: usize,
 }
 
+/// Columns that [`Steps::feedback`] factors at once (`chol.glsl`).
+pub const FACTOR: usize = 128;
+
+/// Second moments for [`Steps::feedback`], and where its results and what it works in are.
+pub struct Moments {
+	pub k: usize,
+	pub h: At,
+	pub order: At,
+	pub m: At,
+	pub d: At,
+	pub r: At,
+	/// `[FACTOR][FACTOR]`
+	pub l: At,
+	pub x: At,
+	/// `[k][FACTOR]`
+	pub l21: At,
+}
+
+/// A matrix for [`Steps::chain`]: `n` rows of `k` weights.
+pub struct Chains {
+	pub n: usize,
+	pub k: usize,
+	/// a scale a row
+	pub s: At,
+	/// the feedback `[k][k]` and `[k]`
+	pub m: At,
+	pub d: At,
+	/// room for a chain's feedback `[n][k / 32]`
+	pub t: At,
+	/// where the codes go, a byte a weight
+	pub c: At,
+	/// the weights `[n][k]` in the encoder's order, of which the errors are left
+	pub e: At,
+	/// by the groups' size `cr`: the rows of each group `[groups][cr]`, the chain's last row first,
+	/// how many groups, `cr`
+	pub rows: Vec<(At, usize, usize)>,
+}
+
 /// What both searches need.
 pub struct Seek {
 	pub n: usize,
@@ -618,11 +858,26 @@ pub struct Seek {
 #[derive(Clone)]
 pub struct Mark(Vec<u64>);
 
+/// With a value here every piece of the arena is followed by a zone of [`ZONE`] bytes of it, and
+/// [`Gpu::run`] fails if its kernels wrote to one. Kernels take addresses and the arena is a few
+/// large buffers, so the card itself reports nothing that stays within them. Two runs with different
+/// values show reads there: they give other results. This crate's own tests always have zones.
+pub static GUARD: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+/// (more than a row of any matrix or of logits, so that what leaves out columns is seen too)
+const ZONE: u64 = 1 << 20;
+
+fn guard() -> Option<u32> {
+	// (NaN as f32 and as f16)
+	(GUARD.get().copied()).or(cfg!(test).then_some(0x7fff_7fff))
+}
+
 pub struct Gpu {
 	card: Card,
 	pipes: HashMap<(Kernel, Vec<u32>), Pipe>,
 	arena: Vec<Buf>,
 	used: Mark,
+	/// Zones of [`GUARD`]: the block of the arena, where in it, and the bytes of the piece before
+	zones: Vec<(usize, u64, u64)>,
 	/// two for each direction
 	up: [Buf; 2],
 	down: [Buf; 2],
@@ -631,6 +886,10 @@ pub struct Gpu {
 	/// Where to: per kernel (the first of a step), if this is there. Every step is timed by
 	/// itself then.
 	pub shares: Option<HashMap<(Kernel, Vec<u32>), f64>>,
+	/// Dense matrices are encoded chain by chain ([`Steps::chain`]) where their width allows it:
+	/// the same search several times as fast, whose sums are rounded differently, so that some codes
+	/// are others.
+	pub chains: bool,
 }
 
 fn bytes<T: Copy>(v: &[T]) -> &[u8] {
@@ -660,6 +919,7 @@ impl Gpu {
 		let mut g = Gpu {
 			arena: Vec::new(),
 			used: Mark(Vec::new()),
+			zones: Vec::new(),
 			up: [
 				card.buf(STAGE as u64, Mem::HostWc)?,
 				card.buf(STAGE as u64, Mem::HostWc)?,
@@ -671,6 +931,7 @@ impl Gpu {
 			pipes: HashMap::new(),
 			busy: 0.0,
 			shares: None,
+			chains: false,
 			card,
 		};
 		let room = g.card.vram().left(vram::reserve(RESERVE));
@@ -742,10 +1003,21 @@ impl Gpu {
 	/// Room for `n` values of 4 bytes.
 	pub fn alloc(&mut self, n: usize) -> Result<At, String> {
 		let size = (4 * n as u64).next_multiple_of(256);
-		for (&buf, used) in self.arena.iter().zip(&mut self.used.0) {
-			if buf.size - *used >= size {
+		let zone = guard().map_or(0, |_| ZONE);
+		for (i, (&buf, used)) in self.arena.iter().zip(&mut self.used.0).enumerate() {
+			if buf.size - *used >= size + zone {
 				let off = *used;
-				*used += size;
+				*used += size + zone;
+				if let Some(v) = guard() {
+					// (what was given back since, and is taken again now)
+					self.zones.retain(|z| z.0 != i || z.1 + ZONE <= off);
+					self.zones.push((i, off + size, size));
+					let at = At {
+						buf,
+						off: off + size,
+					};
+					self.upload(at, &vec![v; ZONE as usize / 4])?;
+				}
 				return Ok(At { buf, off });
 			}
 		}
@@ -754,6 +1026,35 @@ impl Gpu {
 			self.card.name,
 			size >> 20
 		))
+	}
+
+	/// Whether all zones of [`GUARD`] still have its value.
+	fn intact(&mut self, s: &Steps) -> Result<(), String> {
+		let Some(v) = guard() else {
+			return Ok(());
+		};
+		let used = &self.used.0;
+		self.zones.retain(|z| z.1 + ZONE <= used[z.0]);
+		for zones in self.zones.chunks(STAGE / ZONE as usize) {
+			let to = self.down[0];
+			let part = |(n, z): (usize, &(usize, u64, u64))| {
+				(self.arena[z.0], to, vec![(z.1, n as u64 * ZONE, ZONE)])
+			};
+			let parts: Vec<_> = zones.iter().enumerate().map(part).collect();
+			self.card.run_copy(&parts)?;
+			let all = to.slice::<u32>(zones.len() * ZONE as usize / 4);
+			for (z, (.., size)) in all.chunks(ZONE as usize / 4).zip(zones) {
+				let n = z.iter().filter(|&&x| x != v).count();
+				if n > 0 {
+					let at = 4 * z.iter().position(|&x| x != v).unwrap_or(0);
+					let ks: Vec<_> = s.0.iter().flatten().map(|o| (o.k, &o.spec)).collect();
+					return Err(format!(
+						"{n} values written behind a piece of {size} bytes, the first {at} bytes behind it, by one of {ks:?}"
+					));
+				}
+			}
+		}
+		Ok(())
 	}
 
 	/// Write `v` (4-byte values) to `to`.
@@ -869,7 +1170,7 @@ impl Gpu {
 				}
 			}
 		}
-		Ok(())
+		self.intact(s)
 	}
 
 	/// `x^T x` `[k][k]` of the rows `x`, after their Hadamard transform with `rot`.
@@ -892,6 +1193,55 @@ impl Gpu {
 		let h = self.download(h, k * k);
 		self.reset(&m);
 		h
+	}
+
+	/// The encoder's feedback from the second moments `h` `[k][k]` (their lower triangle), as
+	/// [`crate::qwen4::trellis::Feedback::new`] makes it with the first of the `ridges` that is
+	/// enough: `[k][k]` and `[k]`.
+	pub fn feedback(&mut self, h: At, k: usize, ridges: &[f32]) -> Result<[At; 2], String> {
+		let (m, d) = (self.alloc(k * k)?, self.alloc(k)?);
+		let mark = self.mark();
+		let order = crate::qwen4::trellis::order(k);
+		let order: Vec<u32> = order.iter().map(|&c| c as u32).collect();
+		let j = Moments {
+			k,
+			h,
+			order: self.put(&order)?,
+			m,
+			d,
+			r: self.alloc(k * k)?,
+			l: self.alloc(FACTOR * FACTOR)?,
+			x: self.alloc(FACTOR * FACTOR)?,
+			l21: self.alloc(k * FACTOR)?,
+		};
+		let mut s = Steps::default();
+		s.el(El::Zero, [None, None, Some(d), None], [1, k], [0, 0]);
+		s.then().el(
+			El::AddDiagonal,
+			[Some(d), Some(h), Some(d), None],
+			[1, k],
+			[0, 0],
+		);
+		self.run(&s)?;
+		let diagonal: Vec<f32> = self.download(d, k)?;
+		let mean = diagonal.iter().map(|&v| v as f64).sum::<f64>() / k as f64;
+		for ridge in ridges {
+			// (1 in the mean, so that the factor is well within f16)
+			let how = match mean > 0.0 {
+				true => ((1.0 / mean) as f32, *ridge),
+				false => (0.0, 1.0),
+			};
+			self.run(Steps::default().feedback(&j, how))?;
+			let mut v: Vec<f32> = self.download(d, k)?;
+			if v.iter().all(|v| v.is_finite() && *v > 0.0) {
+				let mean = v.iter().sum::<f32>() / k as f32;
+				v.iter_mut().for_each(|v| *v /= mean);
+				self.upload(d, &v)?;
+				self.reset(&mark);
+				return Ok([m, d]);
+			}
+		}
+		Err(format!("moments of {k} columns are not positive"))
 	}
 
 	/// `f` in VRAM.
@@ -985,6 +1335,42 @@ fn small(mut h: Vec<f32>, k: usize, damp: f32) -> Result<Factor, String> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	/// The products of matrices of several sizes, both ways B is stored: small whole numbers, whose
+	/// sums are exact; what is not of the result stays.
+	#[test]
+	fn half_products_are_whole() {
+		let Ok(mut g) = Gpu::new() else {
+			eprintln!("no card: skipped");
+			return;
+		};
+		let whole = |i: usize, by: usize| ((i.wrapping_mul(by) >> 7) as i32 % 5 - 2) as f32;
+		for ([m, n, k], more) in [([16, 16, 16], 0), ([64, 208, 48], 16), ([176, 80, 208], 32)] {
+			for tb in [false, true] {
+				let mark = g.mark();
+				let (la, lb, lc) = (k + more, more + if tb { n } else { k }, n + more);
+				let a: Vec<f32> = (0..m * la).map(|i| whole(i, 40503)).collect();
+				let rows = if tb { k } else { n };
+				let b: Vec<f32> = (0..rows * lb).map(|i| whole(i, 7919)).collect();
+				let (pa, pb) = (g.put(&a).unwrap(), g.put(&b).unwrap());
+				let pc = g.put(&vec![-7f32; m * lc]).unwrap();
+				let mut s = Steps::default();
+				s.gemm_half((pa, la), (pb, lb), (pc, lc), [m, n, k], tb);
+				g.run(&s).unwrap();
+				let got: Vec<f32> = g.download(pc, m * lc).unwrap();
+				for (i, got) in got.iter().enumerate() {
+					let (i, j) = (i / lc, i % lc);
+					let at = |t: usize| b[if tb { t * lb + j } else { j * lb + t }];
+					let want = match j < n {
+						true => (0..k).map(|t| a[i * la + t] * at(t)).sum(),
+						false => -7.0,
+					};
+					assert_eq!(*got, want, "{m} {n} {k} {tb}: {i}, {j}");
+				}
+				g.reset(&mark);
+			}
+		}
+	}
 
 	/// Every position and row, also where the last run of positions is not full: small whole
 	/// numbers, whose sums are exact.

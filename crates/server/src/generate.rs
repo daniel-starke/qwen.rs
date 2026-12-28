@@ -53,7 +53,8 @@ pub(crate) fn generate(
 		Ok(p) => p,
 		Err(e) => return write_error(w, 400, &e),
 	};
-	let out = Output::new(tok, &prompt, &stop_seqs, loaded.cfg.stream_interval());
+	let mut prompt = prompt;
+	let out = Output::new(tok, &mut prompt, &stop_seqs, loaded.cfg.stream_interval());
 	let Prompt {
 		ids,
 		text,
@@ -167,6 +168,9 @@ pub(crate) fn generate(
 	generate_engine(w, loaded, job, out, wire)
 }
 
+/// Between two messages of a reply.
+pub(crate) const GAP: &str = "\n\n";
+
 /// The generated tokens' way to the client, the same for every backend:
 /// text decoding, the tool-call splitter, stop sequences.
 pub(crate) struct Output<'a> {
@@ -179,30 +183,33 @@ pub(crate) struct Output<'a> {
 	/// other.
 	sp: tools::OutputSplitter,
 	gate: LeadingSpace,
+	/// Another message to the user, or of reasoning, has begun: a blank line
+	/// parts it from the one before.
+	gaps: [bool; 2],
 	stop_seqs: &'a [String],
 	debug: bool,
 	raw_out: String,
 	/// All the visible text so far.
 	full: String,
-	/// The chat family's tokens, and its parser of calls.
-	format: &'static Format,
+	/// The chat family's parser of calls.
 	codec: &'static dyn family::Codec,
-	/// The markers are these tokens and never text (Qwen4), or text (`None`).
+	/// The markers are these tokens and never text (Qwen4, Muse-Glimmer), or
+	/// text (`None`).
 	controls: Option<family::Controls>,
-	/// Whether the request asked for thinking: the reply starts inside the
-	/// prompt's open `<think>`, and its reasoning goes to the client. Without
-	/// it a stray think block is dropped.
+	/// Whether the request asked for thinking: the reply's reasoning goes to the
+	/// client. Without it a think block is dropped.
 	think: bool,
 	/// All the reasoning so far.
 	full_think: String,
-	/// `thinking.budget_tokens`: tokens inside the think block after which
-	/// it is closed for the model ([`Output::forced`]).
+	/// `thinking.budget_tokens`: tokens inside think blocks after which
+	/// they are closed for the model ([`Output::forced`]).
 	budget: Option<usize>,
 	think_tokens: usize,
 	/// Tokens fed in place of samples: the think block's closing, once the
 	/// budget is spent.
 	queue: std::collections::VecDeque<u32>,
-	closed: bool,
+	/// What closes it the first time, and after that ([`Prompt::think_end`]).
+	think_end: [Vec<u32>; 2],
 	/// Streamed deltas are coalesced: text of kind `pend_think` (reasoning
 	/// or visible text) waits in `pend` until `interval` has passed since
 	/// the last delta (`sent`). The first delta, a switch of kind and the
@@ -216,45 +223,30 @@ pub(crate) struct Output<'a> {
 impl<'a> Output<'a> {
 	fn new<T>(
 		tok: &'a Tokenizer,
-		prompt: &Prompt<T>,
+		prompt: &mut Prompt<T>,
 		stop_seqs: &'a [String],
 		interval: std::time::Duration,
 	) -> Output<'a> {
 		let on = prompt.thinking;
 		let codec = codec(prompt.opening.family);
-		let format = codec.format();
-		let controls = codec.controls(tok);
-		let mut sp = if on {
-			tools::OutputSplitter::thinking()
-		} else {
-			tools::OutputSplitter::new()
-		};
-		if controls.is_some() {
-			if let Some(body) = prompt.forced.strip_prefix(format.call_open) {
-				sp.mark(tools::Mark::CallOpen);
-				let _ = sp.push_plain(body);
-			}
-		} else if !prompt.forced.is_empty() {
-			let _ = sp.push(&prompt.forced);
-		}
 		Output {
 			tok,
 			sd: StreamDecoder::new(),
-			sp,
+			sp: std::mem::take(&mut prompt.reply),
 			gate: LeadingSpace::default(),
+			gaps: [false; 2],
 			stop_seqs,
 			debug: std::env::var("QWEN_SERVER_DEBUG").is_ok(),
 			raw_out: String::new(),
 			full: String::new(),
-			format,
 			codec,
-			controls,
+			controls: codec.controls(tok),
 			think: on,
 			full_think: String::new(),
 			budget: prompt.budget.filter(|_| on),
 			think_tokens: 0,
 			queue: Default::default(),
-			closed: false,
+			think_end: std::mem::take(&mut prompt.think_end),
 			pend: String::new(),
 			pend_think: false,
 			sent: None,
@@ -306,10 +298,10 @@ impl<'a> Output<'a> {
 	/// has used up `budget_tokens`. The model then answers as it would after
 	/// closing the block itself.
 	fn forced(&mut self) -> Option<u32> {
-		if !self.closed && self.sp.in_think() && self.budget.is_some_and(|b| self.think_tokens >= b)
-		{
-			self.closed = true;
-			self.queue.extend(self.tok.encode(self.format.think_end));
+		let spent = self.budget.is_some_and(|b| self.think_tokens >= b);
+		if spent && self.queue.is_empty() && self.sp.in_think() {
+			let [now, later] = &mut self.think_end;
+			self.queue.extend(std::mem::replace(now, later.clone()));
 		}
 		self.queue.pop_front()
 	}
@@ -330,9 +322,14 @@ impl<'a> Output<'a> {
 			None => self.sd.push(self.tok, next, true),
 		};
 		let vis = self.split(&piece);
-		let vis = self.gate.push(&vis);
+		let vis = self.visible(&vis);
 		if let Some(m) = mark {
 			self.sp.mark(m);
+			if self.sp.take_begun() {
+				self.gate = LeadingSpace::default();
+				let gap = |s: &String| !s.is_empty() && !s.ends_with(GAP);
+				self.gaps = [gap(&self.full), gap(&self.full_think)];
+			}
 			if self.debug {
 				self.raw_out.push_str(&self.tok.decode(&[next], false));
 			}
@@ -349,6 +346,15 @@ impl<'a> Output<'a> {
 			.stop_seqs
 			.iter()
 			.any(|st| self.full.ends_with(st.as_str())))
+	}
+
+	/// What goes to the client of the visible text `t`.
+	fn visible(&mut self, t: &str) -> String {
+		let mut t = self.gate.push(t);
+		if !t.is_empty() && std::mem::take(&mut self.gaps[0]) {
+			t.insert_str(0, GAP);
+		}
+		t
 	}
 
 	/// Pass `piece` through the splitter; returns its visible text.
@@ -374,8 +380,9 @@ impl<'a> Output<'a> {
 	) -> std::io::Result<()> {
 		let flushed = self.sd.flush();
 		let tail = self.split(&flushed);
-		let tail = self.gate.push(&tail);
-		let tail = format!("{tail}{}", self.gate.push(&self.sp.finish()));
+		let tail = self.visible(&tail);
+		let rest = self.sp.finish();
+		let tail = tail + &self.visible(&rest);
 		self.reasoning(w, wire)?;
 		if !tail.is_empty() {
 			self.full.push_str(&tail);
@@ -407,7 +414,7 @@ impl<'a> Output<'a> {
 			.sp
 			.calls
 			.iter()
-			.filter_map(|raw| self.codec.parse_call(raw, tool_specs))
+			.flat_map(|raw| self.codec.parse_calls(raw, tool_specs))
 			.collect();
 		if !calls.is_empty() {
 			stop = Stop::ToolUse;
@@ -417,8 +424,11 @@ impl<'a> Output<'a> {
 
 	/// Pass on the reasoning the splitter has released, when asked for.
 	fn reasoning(&mut self, w: &mut dyn Write, wire: &mut dyn Wire) -> std::io::Result<()> {
-		let t = self.sp.take_think();
+		let mut t = self.sp.take_think();
 		if self.think && !t.is_empty() {
+			if std::mem::take(&mut self.gaps[1]) {
+				t.insert_str(0, GAP);
+			}
 			self.full_think.push_str(&t);
 			self.queue_delta(w, wire, true, &t)?;
 		}
@@ -631,7 +641,8 @@ pub(crate) fn generate_engine(
 			// follow come from its accept
 			feed(&mut eng, from, ids.len() - 1)?;
 			mark(format!("feed {from}..{}", ids.len() - 1));
-			let r = eng.verify(&ids[ids.len() - 1..]).map(Rows::owned);
+			let last = Fed::text(ids[ids.len() - 1..].to_vec());
+			let r = eng.verify(&last).map(Rows::owned);
 			mark("verify".into());
 			r
 		} else if images.iter().any(|i| i.0 >= from) {
@@ -710,9 +721,9 @@ pub(crate) fn generate_engine(
 	let mut stop = Stop::MaxTokens;
 	let t_decode = std::time::Instant::now();
 	let m_decode = quant::cputime::Meter::start();
-	// the tokens behind `rows`: row j's logits follow fed[j]; a sample that
-	// equals fed[j + 1] (a draft) is accepted and row j + 1 continues
-	let mut fed: Vec<u32> = ids[ids.len() - 1..].to_vec();
+	// the tokens behind `rows`: row j's logits follow the j-th; a sample that
+	// equals a draft behind it is accepted, and that one's row continues
+	let mut fed = Fed::text(ids[ids.len() - 1..].to_vec());
 	let mut steps = 0usize;
 	// context drafts ([`suffix`]) in place of the engine's own on a
 	// long match: this conversation and earlier responses
@@ -764,14 +775,15 @@ pub(crate) fn generate_engine(
 	};
 	// the rows of the last step used and the tokens the engine then holds:
 	// the state left for the next request ([`Loaded::live`])
-	let (mut last_n, mut live_len) = (0usize, 0usize);
+	let (mut path, mut live_len) = (Vec::new(), 0usize);
 	'decode: while output_tokens < max_tokens {
-		let mut next = 0;
-		let mut n = 0;
-		// (fed[0] is ids[base - 1]: the engine holds ids[..base - 1] and fed)
-		let base = ids.len();
-		for (j, logits) in rows.iter().enumerate() {
-			(last_n, live_len) = (j + 1, base + j);
+		let mut next;
+		// (the first token fed is the last of `ids` here, up to which the engine holds them)
+		live_len = ids.len();
+		path = vec![0];
+		loop {
+			let j = path[path.len() - 1];
+			let logits = rows.row(j);
 			next = match (out.forced(), &coupling) {
 				(Some(t), _) => t,
 				(None, Some(c)) => sampler::sample_coupled(
@@ -783,7 +795,6 @@ pub(crate) fn generate_engine(
 				),
 				(None, None) => sample(logits, &ids[input_tokens..], &params, &mut rng),
 			};
-			n = j + 1;
 			if info.stop.contains(&next) {
 				stop = Stop::EndTurn;
 				break 'decode;
@@ -805,19 +816,22 @@ pub(crate) fn generate_engine(
 			if output_tokens == max_tokens {
 				break 'decode;
 			}
-			if fed.get(j + 1) != Some(&next) {
+			let Some(k) = fed.next(j, next) else {
 				break;
-			}
+			};
+			path.push(k);
+			live_len += 1;
 		}
+		let (n, drafts) = (path.len(), fed.ids.len() - 1);
 		tick(&mut t_host);
 		steps += 1;
-		// the drafts of the step whose rows these were: rows 0..n were used,
-		// so drafts 1..n were accepted
-		if fed.len() > 1 && draft_log {
+		// the drafts of the step whose rows these were: n rows were used,
+		// so n - 1 drafts were accepted
+		if drafts > 0 && draft_log {
 			eprintln!(
 				"draftlog src={} m={fed_m} len={} acc={} pos={}",
 				["mtp", "ctx", "glob"][fed_src + fed_glob as usize],
-				fed.len() - 1,
+				drafts,
 				n - 1,
 				ids.len()
 			);
@@ -826,11 +840,11 @@ pub(crate) fn generate_engine(
 			ctx_policy()
 				.lock()
 				.unwrap_or_else(|e| e.into_inner())
-				.model_step(fed.len() - 1, n - 1, c);
+				.model_step(drafts, n - 1, c);
 		}
-		if fed.len() > 1 {
+		if drafts > 0 {
 			let d = &mut dstat[fed_src];
-			d[0] += fed.len() - 1;
+			d[0] += drafts;
 			d[1] += n - 1;
 			d[2] += 1;
 			d[3] += (n > 1) as usize;
@@ -861,27 +875,26 @@ pub(crate) fn generate_engine(
 				_ => ctxd,
 			};
 			tick(&mut t_ctx);
-			let drafts = match ctxd {
+			fed = match ctxd {
 				Some((d, m, g)) => {
 					(fed_m, fed_glob) = (m, g);
 					ctx_steps += 1;
 					fed_src = 1;
-					eng.accept(n, None).map_err(fail)?;
-					d
+					eng.accept(&path, None).map_err(fail)?;
+					Fed::text(std::iter::once(next).chain(d).collect())
 				}
 				None => {
 					(fed_m, fed_glob) = (0, false);
 					fed_src = 0;
-					eng.accept(n, Some(next)).map_err(fail)?
+					eng.accept(&path, Some(next)).map_err(fail)?
 				}
 			};
 			tick(&mut t_accept);
-			fed = std::iter::once(next).chain(drafts).take(spec_k).collect();
 			rows = eng.verify(&fed).map_err(fail)?;
 			tick(&mut t_verify);
 		} else {
-			fed = vec![next];
-			rows = vec![eng.forward(&fed).map_err(fail)?].into();
+			fed = Fed::text(vec![next]);
+			rows = vec![eng.forward(&fed.ids).map_err(fail)?].into();
 			tick(&mut t_verify);
 		}
 	}
@@ -930,9 +943,13 @@ pub(crate) fn generate_engine(
 	// keep the rows the last step used (the rest was fed tentatively): the
 	// engine then holds ids[..live_len], which the next request continues
 	// when its prompt extends them
-	if loaded.keep_live && (spec_k > 1 || cacheable) && images.is_empty() && last_n > 0 && r.is_ok()
+	if loaded.keep_live
+		&& (spec_k > 1 || cacheable)
+		&& images.is_empty()
+		&& !path.is_empty()
+		&& r.is_ok()
 	{
-		let ok = spec_k <= 1 || eng.accept(last_n, None).is_ok();
+		let ok = spec_k <= 1 || eng.accept(&path, None).is_ok();
 		if ok && live_len <= ids.len() {
 			*loaded.live.lock().unwrap_or_else(|e| e.into_inner()) = Some(ids[..live_len].to_vec());
 		}

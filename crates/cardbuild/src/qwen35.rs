@@ -21,7 +21,7 @@ pub mod looped;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use quant::ltime::span;
 
@@ -43,7 +43,7 @@ pub fn is_model(ck: &Checkpoint) -> bool {
 }
 
 /// Positions of the feed-forward part, and queries of the attention, that are computed at once.
-const CHUNK: usize = 4096;
+pub(crate) const CHUNK: usize = 4096;
 /// Texts up to this length have their hidden states in the reference points.
 pub(crate) const SHORT: usize = 4096;
 
@@ -53,7 +53,7 @@ pub struct Matrix {
 	pub tensor: &'static str,
 	pub n: usize,
 	pub k: usize,
-	tap: usize,
+	pub(crate) tap: usize,
 }
 
 /// The widths of what a layer's matrices read: the mixer's projections, its output projection,
@@ -179,7 +179,7 @@ pub struct Consts {
 }
 
 /// The weights are f16 and the product's are too ([`Steps::mul`]), far faster than in f32.
-const HALF: u32 = 1 << 31;
+pub(crate) const HALF: u32 = 1 << 31;
 
 /// Where the matrices are, as [`matrices`] has them, and [`mode::BF`], [`HALF`] or 0 for f32.
 pub type Weights = Vec<(At, u32)>;
@@ -212,7 +212,7 @@ impl Refiner {
 }
 
 /// Per scored position the KL divergence, and whether the arg max agrees.
-type Scores = Vec<(f64, bool)>;
+pub(crate) type Scores = Vec<(f64, bool)>;
 
 /// The card and the layers' forward on it, for a model of the sizes `d`.
 pub struct Net {
@@ -310,26 +310,13 @@ impl Net {
 		};
 	}
 
-	/// `w` `[rows][k]` in VRAM, as f16 if a product with such weights takes it.
+	/// [`put_mat`].
 	pub fn put_mat(&mut self, w: &[f32], rows: usize) -> Result<(At, u32), String> {
-		if !rows.is_multiple_of(256) {
-			return Ok((self.g.put(w)?, 0));
-		}
-		let mut h = vec![0u16; w.len()];
-		let p = h.as_mut_ptr() as usize;
-		const PART: usize = 1 << 18;
-		quant::par_for(w.len().div_ceil(PART), |i| {
-			let w = &w[i * PART..((i + 1) * PART).min(w.len())];
-			// SAFETY: a part is one task's
-			let h =
-				unsafe { std::slice::from_raw_parts_mut((p as *mut u16).add(i * PART), w.len()) };
-			quant::f32_to_f16_slice(w, h);
-		});
-		Ok((self.g.put(&h)?, HALF))
+		put_mat(&mut self.g, w, rows)
 	}
 
 	/// `x` `[n][k]` as `act` rounds it, in `r`; with `fold`, transformed in blocks of that many.
-	fn rounded(
+	pub(crate) fn rounded(
 		s: &mut Steps,
 		x: At,
 		r: At,
@@ -364,43 +351,26 @@ impl Net {
 		}
 	}
 
-	/// Adds those of `x` `[n][k]` to `to`; `r` and `x` have room for a multiple of 64 rows.
-	fn moments(s: &mut Steps, x: At, r: At, [n, k]: [usize; 2], to: At) {
+	/// Room that [`Net::moments`] needs to work in for `n` values.
+	pub(crate) fn room(n: usize) -> usize {
+		n + n / 2
+	}
+
+	/// Adds those of `x` `[n][k]` to `to`; `x` has room for a multiple of 64 rows, `r` [`Net::room`]
+	/// for them.
+	pub(crate) fn moments(s: &mut Steps, x: At, r: At, [n, k]: [usize; 2], to: At) {
 		let all = n.next_multiple_of(64);
 		s.then().hadamard(x, r, n, k, false);
 		let rest = [None, None, Some(r.plus(n * k)), None];
 		s.el(El::Zero, rest, [all - n, k], [0, 0]).then();
-		s.gram_half(r, to, all, k).then();
-	}
-
-	/// Zeros for the second moments of inputs this wide.
-	fn no_moments(&mut self, widths: &[usize]) -> Result<Vec<At>, String> {
-		let mut s = Steps::default();
-		let mut at = Vec::new();
-		for &k in widths {
-			let a = self.g.alloc(k * k)?;
-			s.el(El::Zero, [None, None, Some(a), None], [k, k], [0, 0]);
-			at.push(a);
-		}
-		self.g.run(&s)?;
-		Ok(at)
-	}
-
-	/// The encoder's feedback from the moments `[k][k]` at `a`.
-	fn feedback(&mut self, a: At, k: usize) -> Result<Feedback, String> {
-		feedback(&self.summed(a, k)?, k)
-	}
-
-	/// The moments `[k][k]` at `a`, of which the card has the lower triangle.
-	fn summed(&mut self, a: At, k: usize) -> Result<Vec<f32>, String> {
-		let mut h: Vec<f32> = self.g.download(a, k * k)?;
-		let p = h.as_mut_ptr() as usize;
-		quant::par_for(k, |i| {
-			let h = p as *mut f32;
-			// SAFETY: writes above the diagonal, a row a task, and reads below it
-			(i + 1..k).for_each(|j| unsafe { *h.add(i * k + j) = *h.add(j * k + i) });
-		});
-		Ok(h)
+		let halves = r.plus(all * k);
+		s.el(
+			El::Halves,
+			[Some(r), None, Some(halves), None],
+			[all, k / 2],
+			[0, 0],
+		);
+		s.then().gram_half(halves, to, all, k).then();
 	}
 
 	/// A layer over the sequence `x` `[n][w]` from zero state, in place.
@@ -440,7 +410,8 @@ impl Net {
 		let y = g.alloc(all.min(CHUNK) * w)?;
 		let keep = g.mark();
 		// the mixer
-		let (xn, r, o) = (g.alloc(all * w)?, g.alloc(all * wo)?, g.alloc(all * wo)?);
+		let r = g.alloc(Self::room(all * wo))?;
+		let (xn, o) = (g.alloc(all * w)?, g.alloc(all * wo)?);
 		let mut s = Steps::default();
 		s.norm((xs, w), (c.ln1, 1), xn, [n, w]);
 		// (the rows `a` of so many values in the delta-net's order, or back)
@@ -573,7 +544,7 @@ impl Net {
 		g.reset(&keep);
 		// the feed-forward part
 		let most = all.min(CHUNK);
-		let (xn, r) = (g.alloc(most * w)?, g.alloc(most * ff)?);
+		let (xn, r) = (g.alloc(most * w)?, g.alloc(Self::room(most * ff))?);
 		let (gt, up) = (g.alloc(most * ff)?, g.alloc(most * ff)?);
 		let [gate, u, d] = [ws[iout + 1], ws[iout + 2], ws[iout + 3]];
 		let mut s = Steps::default();
@@ -617,8 +588,7 @@ impl Net {
 		Ok(())
 	}
 
-	/// `x[n][k] w[rows][k]^T` for each of `ws`, weights from [`Net::put_mat`] and their rows; adds the
-	/// second moments of `x`, transformed, to `gram`.
+	/// [`products`].
 	fn products(
 		&mut self,
 		x: &[f32],
@@ -626,36 +596,10 @@ impl Net {
 		ws: &[((At, u32), usize)],
 		gram: Option<At>,
 	) -> Result<Vec<Vec<f32>>, String> {
-		let n = x.len() / k;
-		let mut out: Vec<_> = ws.iter().map(|w| vec![0f32; n * w.1]).collect();
-		for t0 in (0..n).step_by(CHUNK) {
-			let m = CHUNK.min(n - t0);
-			let (all, g) = (m.next_multiple_of(64), &mut self.g);
-			let mark = g.mark();
-			let xa = g.alloc(all * k)?;
-			g.upload(xa, &x[t0 * k..][..m * k])?;
-			let mut s = Steps::default();
-			let mut ys = Vec::new();
-			for &(w, rows) in ws {
-				let y = g.alloc(all * rows)?;
-				Self::mul(&mut s, xa, w, y, [m, rows, k]);
-				ys.push(y);
-			}
-			if let Some(to) = gram {
-				let r = g.alloc(all * k)?;
-				Self::moments(&mut s, xa, r, [m, k], to);
-			}
-			g.run(&s)?;
-			for ((y, o), w) in ys.iter().zip(&mut out).zip(ws) {
-				g.download_to(*y, &mut o[t0 * w.1..][..m * w.1])?;
-			}
-			g.reset(&mark);
-		}
-		Ok(out)
+		products(&mut self.g, x, k, ws, gram)
 	}
 
-	/// The scores of the logits of the rows `rows` of each of `qs` `[s][w]` through `head` (none: the
-	/// reference's) against those of `p` through the reference's head `bf`.
+	/// [`scores`] of logits as they are.
 	pub(crate) fn kl(
 		&mut self,
 		bf: &Head,
@@ -664,53 +608,159 @@ impl Net {
 		qs: &[&[f32]],
 		rows: &[usize],
 	) -> Result<Vec<Scores>, String> {
-		const ROWS: usize = 256;
-		let w = self.d.w;
-		let (v, g, e) = (bf.rows(w), &mut self.g, bf.size());
-		let start = g.mark();
-		// (a half's bytes stay below what one allocation may have)
-		let half = v.div_ceil(2);
-		let cut = |i: usize| i * half..((i + 1) * half).min(v);
-		let (mut want, mut ours) = (Vec::new(), Vec::new());
-		for i in 0..2 {
-			if let Some(h) = head {
-				ours.push((g.put(&h[cut(i).start * w..cut(i).end * w])?, 0));
-			}
-			want.push((
-				g.put(&bf.bytes[cut(i).start * e * w..cut(i).end * e * w])?,
-				bf.mode(),
-			));
-		}
-		if head.is_none() {
-			ours.clone_from(&want);
-		}
-		let x = g.alloc(ROWS * w)?;
-		let (lp, lq) = (g.alloc(ROWS * v)?, g.alloc(ROWS * v)?);
-		let o = g.alloc(ROWS * 2)?;
-		let mut out = vec![Vec::with_capacity(rows.len()); qs.len()];
-		for rows in rows.chunks(ROWS) {
-			let n = rows.len();
-			let logits = |g: &mut Gpu, h: &[f32], m: &[(At, u32)], to: At| {
-				let part = rows.iter().flat_map(|&r| &h[r * w..][..w]);
-				g.upload(x, &part.copied().collect::<Vec<f32>>())?;
-				let mut s = Steps::default();
-				for (i, m) in m.iter().enumerate() {
-					let to = (to.plus(cut(i).start), v);
-					s.gemm((x, w), (m.0, w), to, [n, cut(i).len(), w], m.1);
-				}
-				g.run(&s)
-			};
-			logits(g, p, &want, lp)?;
-			for (q, out) in qs.iter().zip(&mut out) {
-				logits(g, q, &ours, lq)?;
-				g.run(Steps::default().kl(lp, lq, o, [n, v]))?;
-				let k: Vec<f32> = g.download(o, 2 * n)?;
-				out.extend(k.chunks_exact(2).map(|k| (k[0] as f64, k[1] == 1.0)));
-			}
-		}
-		g.reset(&start);
-		Ok(out)
+		scores(&mut self.g, (self.d.w, None), (bf, head), p, qs, rows)
 	}
+}
+
+/// `x[n][k] w[rows][k]^T` for each of `ws`, weights from [`put_mat`] and their rows; adds the second
+/// moments of `x`, transformed, to `gram`.
+fn products(
+	g: &mut Gpu,
+	x: &[f32],
+	k: usize,
+	ws: &[((At, u32), usize)],
+	gram: Option<At>,
+) -> Result<Vec<Vec<f32>>, String> {
+	let n = x.len() / k;
+	let mut out: Vec<_> = ws.iter().map(|w| vec![0f32; n * w.1]).collect();
+	for t0 in (0..n).step_by(CHUNK) {
+		let m = CHUNK.min(n - t0);
+		let (all, mark) = (m.next_multiple_of(64), g.mark());
+		let xa = g.alloc(all * k)?;
+		g.upload(xa, &x[t0 * k..][..m * k])?;
+		let mut s = Steps::default();
+		let mut ys = Vec::new();
+		for &(w, rows) in ws {
+			let y = g.alloc(all * rows)?;
+			Net::mul(&mut s, xa, w, y, [m, rows, k]);
+			ys.push(y);
+		}
+		if let Some(to) = gram {
+			let r = g.alloc(Net::room(all * k))?;
+			Net::moments(&mut s, xa, r, [m, k], to);
+		}
+		g.run(&s)?;
+		for ((y, o), w) in ys.iter().zip(&mut out).zip(ws) {
+			g.download_to(*y, &mut o[t0 * w.1..][..m * w.1])?;
+		}
+		g.reset(&mark);
+	}
+	Ok(out)
+}
+
+/// `w` `[rows][k]` in VRAM, as f16 if a product with such weights takes it.
+pub(crate) fn put_mat(g: &mut Gpu, w: &[f32], rows: usize) -> Result<(At, u32), String> {
+	match rows.is_multiple_of(256) {
+		true => Ok((g.put(&halves(w))?, HALF)),
+		false => Ok((g.put(w)?, 0)),
+	}
+}
+
+/// `w` in f16.
+pub(crate) fn halves(w: &[f32]) -> Vec<u16> {
+	let mut h = vec![0u16; w.len()];
+	let p = h.as_mut_ptr() as usize;
+	const PART: usize = 1 << 18;
+	quant::par_for(w.len().div_ceil(PART), |i| {
+		let w = &w[i * PART..((i + 1) * PART).min(w.len())];
+		// SAFETY: a part is one task's
+		let h = unsafe { std::slice::from_raw_parts_mut((p as *mut u16).add(i * PART), w.len()) };
+		quant::f32_to_f16_slice(w, h);
+	});
+	h
+}
+
+/// Zeros for the second moments of inputs this wide.
+pub(crate) fn no_moments(g: &mut Gpu, widths: &[usize]) -> Result<Vec<At>, String> {
+	let mut s = Steps::default();
+	let mut at = Vec::new();
+	for &k in widths {
+		let a = g.alloc(k * k)?;
+		s.el(El::Zero, [None, None, Some(a), None], [k, k], [0, 0]);
+		at.push(a);
+	}
+	g.run(&s)?;
+	Ok(at)
+}
+
+/// The moments `[k][k]` at `a`, of which the card has the lower triangle.
+pub(crate) fn summed(g: &mut Gpu, a: At, k: usize) -> Result<Vec<f32>, String> {
+	let mut h: Vec<f32> = g.download(a, k * k)?;
+	let p = h.as_mut_ptr() as usize;
+	quant::par_for(k, |i| {
+		let h = p as *mut f32;
+		// SAFETY: writes above the diagonal, a row a task, and reads below it
+		(i + 1..k).for_each(|j| unsafe { *h.add(i * k + j) = *h.add(j * k + i) });
+	});
+	Ok(h)
+}
+
+/// The encoder's feedback from the moments `[k][k]` at `a`.
+pub(crate) fn feedback_of(g: &mut Gpu, a: At, k: usize) -> Result<Feedback, String> {
+	feedback(&summed(g, a, k)?, k)
+}
+
+/// The scores of the logits of the rows `rows` of each of `qs` `[s][w]` through `head` (none: the
+/// reference's) against those of `p` through the reference's head `bf`. With `cap` `(c, m)` a logit
+/// `x` counts as `c tanh(m x / c)`.
+pub(crate) fn scores(
+	g: &mut Gpu,
+	(w, cap): (usize, Option<(f32, f32)>),
+	(bf, head): (&Head, Option<&[f32]>),
+	p: &[f32],
+	qs: &[&[f32]],
+	rows: &[usize],
+) -> Result<Vec<Scores>, String> {
+	const ROWS: usize = 256;
+	let (v, e) = (bf.rows(w), bf.size());
+	let start = g.mark();
+	// (a half's bytes stay below what one allocation may have)
+	let half = v.div_ceil(2);
+	let cut = |i: usize| i * half..((i + 1) * half).min(v);
+	let (mut want, mut ours) = (Vec::new(), Vec::new());
+	for i in 0..2 {
+		if let Some(h) = head {
+			ours.push((g.put(&h[cut(i).start * w..cut(i).end * w])?, 0));
+		}
+		want.push((
+			g.put(&bf.bytes[cut(i).start * e * w..cut(i).end * e * w])?,
+			bf.mode(),
+		));
+	}
+	if head.is_none() {
+		ours.clone_from(&want);
+	}
+	let x = g.alloc(ROWS * w)?;
+	let (lp, lq) = (g.alloc(ROWS * v)?, g.alloc(ROWS * v)?);
+	let o = g.alloc(ROWS * 2)?;
+	let mut out = vec![Vec::with_capacity(rows.len()); qs.len()];
+	for rows in rows.chunks(ROWS) {
+		let n = rows.len();
+		let logits = |g: &mut Gpu, h: &[f32], m: &[(At, u32)], to: At| {
+			let part = rows.iter().flat_map(|&r| &h[r * w..][..w]);
+			g.upload(x, &part.copied().collect::<Vec<f32>>())?;
+			let mut s = Steps::default();
+			for (i, m) in m.iter().enumerate() {
+				let to = (to.plus(cut(i).start), v);
+				s.gemm((x, w), (m.0, w), to, [n, cut(i).len(), w], m.1);
+			}
+			if let Some((c, m)) = cap {
+				let by = [c, m / c].map(|v| v.to_bits() as usize);
+				s.then()
+					.el(El::Cap, [Some(to), None, Some(to), None], [n, v], by);
+			}
+			g.run(&s)
+		};
+		logits(g, p, &want, lp)?;
+		for (q, out) in qs.iter().zip(&mut out) {
+			logits(g, q, &ours, lq)?;
+			g.run(Steps::default().kl(lp, lq, o, [n, v]))?;
+			let k: Vec<f32> = g.download(o, 2 * n)?;
+			out.extend(k.chunks_exact(2).map(|k| (k[0] as f64, k[1] == 1.0)));
+		}
+	}
+	g.reset(&start);
+	Ok(out)
 }
 
 /// The output head of a set of reference points: `head.f32` if it has one, else `head.bf16`.
@@ -804,6 +854,39 @@ impl Text {
 		let s = d.join("scored.txt");
 		Text::read(name, &d.join("ids.txt"), s.exists().then_some(&s))
 	}
+
+	/// Writes `ids.txt` and, if not every position counts, `scored.txt` to the text's directory in
+	/// `out`, which it returns.
+	pub(crate) fn save(&self, out: &Path) -> Result<PathBuf, String> {
+		let d = out.join(&self.name);
+		std::fs::create_dir_all(&d).map_err(|e| format!("{}: {e}", d.display()))?;
+		let list = |f: &str, v: Vec<String>| {
+			let p = d.join(f);
+			std::fs::write(&p, v.join(" ") + "\n").map_err(|e| format!("{}: {e}", p.display()))
+		};
+		list("ids.txt", self.ids.iter().map(u32::to_string).collect())?;
+		if self.scored.len() < self.ids.len() {
+			let on = |i| (self.scored.binary_search(&i).is_ok() as u8).to_string();
+			list("scored.txt", (0..self.ids.len()).map(on).collect())?;
+		}
+		Ok(d)
+	}
+}
+
+/// The head's inputs `[..][w]` that the reference points `dir` have for `texts`, one after the other, and
+/// the rows of them that count.
+pub(crate) fn wanted(
+	dir: &Path,
+	texts: &[Text],
+	w: usize,
+) -> Result<(Vec<f32>, Vec<usize>), String> {
+	let (mut want, mut rows) = (Vec::new(), Vec::new());
+	for t in texts {
+		let at = want.len() / w;
+		rows.extend(t.scored.iter().map(|r| at + r));
+		want.extend(get(&dir.join(&t.name).join("H.f32"))?);
+	}
+	Ok((want, rows))
 }
 
 pub(crate) fn put(p: &Path, v: &[f32]) -> Result<(), String> {
@@ -840,9 +923,16 @@ fn fuse(ck: &Checkpoint, h: &[f32], ids: &[u32]) -> Result<Vec<f32>, String> {
 	Ok(la::linear(&x, s, 2 * w, &fc, w))
 }
 
-fn embeddings(ck: &Checkpoint, ids: impl Iterator<Item = u32>) -> Result<Vec<f32>, String> {
+/// The rows `ids` of a checkpoint's embeddings, `[ids][w]`.
+pub(crate) fn embeddings(
+	ck: &Checkpoint,
+	ids: impl Iterator<Item = u32>,
+) -> Result<Vec<f32>, String> {
 	let name = "model.language_model.embed_tokens.weight";
-	let (b, w) = (ck.bytes(name, 0, ck.shape(name)?[0])?, Dims::of(ck)?.w);
+	let &[v, w] = ck.shape(name)? else {
+		return Err(format!("{name}: not a matrix"));
+	};
+	let b = ck.bytes(name, 0, v)?;
 	let mut x = Vec::new();
 	for i in ids {
 		let row = b[i as usize * 2 * w..][..2 * w].chunks_exact(2);
@@ -865,21 +955,10 @@ pub fn write_ref(
 	texts: &[Text],
 	log: &mut dyn FnMut(&str),
 ) -> Result<(), String> {
-	let er = |p: &Path, e: std::io::Error| format!("{}: {e}", p.display());
 	let short = |t: &Text| t.ids.len() <= SHORT;
 	let mut xs = Vec::new();
 	for t in texts {
-		let d = out.join(&t.name);
-		std::fs::create_dir_all(&d).map_err(|e| er(&d, e))?;
-		let list = |f: &str, v: Vec<String>| {
-			let p = d.join(f);
-			std::fs::write(&p, v.join(" ") + "\n").map_err(|e| er(&p, e))
-		};
-		list("ids.txt", t.ids.iter().map(u32::to_string).collect())?;
-		if t.scored.len() < t.ids.len() {
-			let on = |i| (t.scored.binary_search(&i).is_ok() as u8).to_string();
-			list("scored.txt", (0..t.ids.len()).map(on).collect())?;
-		}
+		let d = t.save(out)?;
 		let x = embeddings(ck, t.ids.iter().copied())?;
 		if short(t) {
 			put(&d.join("X.f32"), &x)?;
@@ -918,12 +997,24 @@ pub fn write_ref(
 		let h = refm::rmsnorm(&x, dm.w, &refm::norm_w(ck, "mtp.norm.weight", dm.w)?);
 		put(&d.join("HM.f32"), &h)?;
 	}
+	finish_ref(ck, out)
+}
+
+/// The output head and, last, the `config.json` of a set of reference points.
+pub(crate) fn finish_ref(ck: &Checkpoint, out: &Path) -> Result<(), String> {
+	let er = |p: &Path, e: std::io::Error| format!("{}: {e}", p.display());
 	let p = out.join("head.bf16");
 	let mut f = std::fs::File::create(&p).map_err(|e| er(&p, e))?;
 	ck.copy_raw("lm_head.weight", &mut f)?;
 	let p = out.join("config.json");
 	std::fs::copy(ck.dir.join("config.json"), &p).map_err(|e| er(&p, e))?;
 	Ok(())
+}
+
+/// How far `x` is from `y`, relative to `y`.
+pub(crate) fn off(x: &[f32], y: &[f32]) -> f64 {
+	let d = x.iter().zip(y).map(|(x, y)| ((x - y) as f64).powi(2));
+	(d.sum::<f64>() / y.iter().map(|&y| (y as f64).powi(2)).sum::<f64>()).sqrt()
 }
 
 /// The reference points of a short text in `dir` against another implementation's in `other`: the
@@ -935,10 +1026,6 @@ pub fn compare(
 	say: &mut dyn FnMut(&str),
 ) -> Result<(), String> {
 	let (t, a) = (Text::open(dir, name)?, dir.join(name));
-	let off = |x: &[f32], y: &[f32]| {
-		let d = x.iter().zip(y).map(|(x, y)| ((x - y) as f64).powi(2));
-		(d.sum::<f64>() / y.iter().map(|&y| (y as f64).powi(2)).sum::<f64>()).sqrt()
-	};
 	let both = |f: &str| -> Result<(Vec<f32>, Vec<f32>), String> {
 		let (x, y) = (get(&a.join(f))?, get(&other.join(f))?);
 		match x.len() == y.len() {
@@ -1031,8 +1118,8 @@ pub fn int8(mut w: Vec<f32>, k: usize, f: &Feedback) -> Mat {
 }
 
 /// Appends `w` `[..][k]` as `NAME@FORMAT` in the [`FORMATS`], the slow `t8` only if asked.
-fn formats(
-	net: &mut Net,
+pub(crate) fn formats(
+	g: &mut Gpu,
 	out: &mut Dense,
 	n: &str,
 	w: Vec<f32>,
@@ -1047,7 +1134,7 @@ fn formats(
 				continue;
 			}
 			let _s = span(|| format!("{n} {fmt}"));
-			let c = net.g.trellis(w.clone(), k, true, f, fine)?;
+			let c = g.trellis(w.clone(), k, true, f, fine)?;
 			out.coded(&format!("{n}@{fmt}"), &c);
 		}
 		i8.join().map_err(|_| format!("{n}: int8 failed"))
@@ -1064,17 +1151,18 @@ fn bank_path(d: &Dims, out: &Path, l: usize) -> PathBuf {
 	}
 }
 
-fn feedback(h: &[f32], k: usize) -> Result<Feedback, String> {
-	/// times the mean of the diagonal that is added to the moments
-	const RIDGE: f32 = 0.02;
+pub(crate) fn feedback(h: &[f32], k: usize) -> Result<Feedback, String> {
 	let _s = span(|| format!("feedback of {k} columns"));
-	let mut f = Feedback::new(h, k, RIDGE, true);
-	// (f32 may not be enough for moments that a few directions dominate)
-	for more in [4.0, 16.0] {
-		f = f.or_else(|_| Feedback::new(h, k, more * RIDGE, true));
+	let mut f = Feedback::new(h, k, RIDGES[0], true);
+	for r in &RIDGES[1..] {
+		f = f.or_else(|_| Feedback::new(h, k, *r, true));
 	}
 	f
 }
+
+/// Times the mean of the diagonal that is added to the moments: the first that is enough (f32 may not
+/// be for moments that a few directions dominate).
+pub(crate) const RIDGES: [f32; 3] = [0.02, 0.08, 0.32];
 
 /// Every matrix of every layer, and the output head, in the [`FORMATS`], calibrated on the pieces
 /// `calib`: one file a layer. Files that are there stay. `t8`, as slow as all the rest together, is in
@@ -1099,7 +1187,7 @@ pub fn bank(
 		let p = bank_path(&d, out, l);
 		let mut grams = None;
 		if !p.exists() {
-			let at = net.no_moments(&t)?;
+			let at = no_moments(net.g(), &t)?;
 			grams = Some([at[0], at[1], at[2], at[3]]);
 		}
 		let c = net.consts(&small(ck, l)?, most)?;
@@ -1120,12 +1208,12 @@ pub fn bank(
 		};
 		let mut fb = Vec::new();
 		for (a, k) in grams.into_iter().zip(t) {
-			fb.push(net.feedback(a, k)?);
+			fb.push(feedback_of(net.g(), a, k)?);
 		}
 		net.g().reset(&start);
 		let (mut o, t8) = (Dense(Vec::new()), matches!(l % 16, 0 | 7));
 		for (m, w) in matrices(&d, is_attn(&d, l)).iter().zip(mats) {
-			formats(&mut net, &mut o, m.name, w, m.k, &fb[m.tap], t8)?;
+			formats(net.g(), &mut o, m.name, w, m.k, &fb[m.tap], t8)?;
 		}
 		drop(fb);
 		write(&p, l, &o.0)?;
@@ -1136,25 +1224,55 @@ pub fn bank(
 	}
 	let p = bank_path(&d, out, d.nl);
 	if !p.exists() && layers >= d.nl {
-		let h = refm::final_norm(ck, &x)?;
-		let h = net.g.moments(&h, d.w, true)?;
-		let (f, mut o) = (feedback(&h, d.w)?, Dense(Vec::new()));
-		let v = ck.shape("lm_head.weight")?[0];
-		// (in parts, for the memory of all formats)
-		for (i, r) in (0..v).step_by(HEAD).enumerate() {
-			let w = ck.rows("lm_head.weight", r, (r + HEAD).min(v))?;
-			formats(&mut net, &mut o, &format!("head{i}"), w, d.w, &f, true)?;
-		}
-		write(&p, d.nl, &o.0)?;
+		bank_head(
+			net.g(),
+			ck,
+			&p,
+			d.nl,
+			&refm::final_norm(ck, &x)?,
+			Duration::ZERO,
+		)?;
 		log("output head");
 	}
 	Ok(())
 }
 
+/// The output head's file `p` in a bank of `nl` layers, calibrated on its input `h`; the card rests for
+/// `pause` after each part.
+pub(crate) fn bank_head(
+	g: &mut Gpu,
+	ck: &Checkpoint,
+	p: &Path,
+	nl: usize,
+	h: &[f32],
+	pause: Duration,
+) -> Result<(), String> {
+	let &[v, w] = ck.shape("lm_head.weight")? else {
+		return Err("lm_head.weight: not a matrix".into());
+	};
+	let h = g.moments(h, w, true)?;
+	let (f, mut o) = (feedback(&h, w)?, Dense(Vec::new()));
+	// (in parts, for the memory of all formats)
+	for (i, r) in (0..v).step_by(HEAD).enumerate() {
+		let rows = ck.rows("lm_head.weight", r, (r + HEAD).min(v))?;
+		formats(g, &mut o, &format!("head{i}"), rows, w, &f, true)?;
+		std::thread::sleep(pause);
+	}
+	write(p, nl, &o.0)
+}
+
+/// The output head of `v` rows from its file `p` in a bank, in the format `fmt`.
+pub(crate) fn banked_head(p: &Path, v: usize, fmt: &str) -> Result<Vec<f32>, String> {
+	let (f, _) = layer::open(p)?;
+	let part = |i| layer::read_float(&f, &format!("head{i}@{fmt}"), true);
+	let parts = (0..v.div_ceil(HEAD)).map(part);
+	Ok(parts.collect::<Result<Vec<_>, _>>()?.concat())
+}
+
 /// Rows of a part of the output head in a bank.
 const HEAD: usize = 62080;
 
-fn write(p: &Path, l: usize, ts: &[Tensor]) -> Result<(), String> {
+pub(crate) fn write(p: &Path, l: usize, ts: &[Tensor]) -> Result<(), String> {
 	let _s = span(|| format!("write {l}"));
 	let meta = [
 		("format", "qwen35-bank".to_string()),
@@ -1175,6 +1293,11 @@ pub struct Spec {
 
 impl Spec {
 	pub fn parse(s: &str) -> Result<Spec, String> {
+		Spec::parse_of(s, &FORMATS, &["row", "block"])
+	}
+
+	/// The same with these formats of matrices and of activations beside `f`.
+	pub fn parse_of(s: &str, formats: &[&str], acts: &[&str]) -> Result<Spec, String> {
 		let mut rules = Vec::new();
 		for r in s.split(',') {
 			let (what, f) = r
@@ -1189,10 +1312,10 @@ impl Spec {
 				}
 			};
 			let known = match what.starts_with("act.") {
-				true => ["f", "row", "block"].contains(&f),
-				false => f == "f" || FORMATS.contains(&f),
+				true => acts,
+				false => formats,
 			};
-			if !known {
+			if f != "f" && !known.contains(&f) {
 				return Err(format!("{r}: no such format"));
 			}
 			rules.push((what.to_string(), at, f.to_string()));
@@ -1217,6 +1340,19 @@ impl Spec {
 			"block" => Act::Block,
 			_ => Act::Float,
 		})
+	}
+
+	/// What a trial says of a model of this many bytes and its scores on `texts`, one after the other.
+	pub(crate) fn line(&self, bytes: f64, texts: &[Text], mut k: &[(f64, bool)]) -> String {
+		let mut line = format!("{:6.2} GiB", bytes / (1u64 << 30) as f64);
+		for t in texts {
+			let (a, b) = k.split_at(t.scored.len());
+			let r = Kl::of(a);
+			let top = 100.0 * r.top1 as f64 / r.n as f64;
+			line += &format!("  {} {:.4} {top:.2} %", t.name, r.mean);
+			k = b;
+		}
+		line + "  " + &self.text
 	}
 
 	/// The bytes of all matrices of a model of the sizes `d`, and of a head of `v` rows.
@@ -1307,12 +1443,7 @@ pub fn trial(
 	}
 	let bf = Head::read(dir)?;
 	let v = bf.rows(d.w);
-	let (mut want, mut rows) = (Vec::new(), Vec::new());
-	for t in &texts {
-		let at = want.len() / d.w;
-		rows.extend(t.scored.iter().map(|r| at + r));
-		want.extend(get(&dir.join(&t.name).join("H.f32"))?);
-	}
+	let (want, rows) = wanted(dir, &texts, d.w)?;
 	let mut got: Vec<Scores> = vec![Vec::new(); specs.len()];
 	for fmt in ["f"].iter().chain(&FORMATS) {
 		let of = |&i: &usize| specs[i].of("head", d.nl) == *fmt;
@@ -1322,28 +1453,14 @@ pub fn trial(
 		}
 		let head = match *fmt {
 			"f" => None,
-			_ => {
-				let (f, _) = layer::open(&bank_path(&d, from, d.nl))?;
-				let part = |i| layer::read_float(&f, &format!("head{i}@{fmt}"), true);
-				let parts = (0..v.div_ceil(HEAD)).map(part);
-				Some(parts.collect::<Result<Vec<_>, _>>()?.concat())
-			}
+			_ => Some(banked_head(&bank_path(&d, from, d.nl), v, fmt)?),
 		};
 		let qs: Vec<&[f32]> = of.iter().map(|&i| &xs[i][..]).collect();
 		let k = net.kl(&bf, head.as_deref(), &want, &qs, &rows)?;
 		of.into_iter().zip(k).for_each(|(i, k)| got[i] = k);
 	}
 	for (s, k) in specs.iter().zip(&got) {
-		let (mut k, mut line) = (&k[..], String::new());
-		for t in &texts {
-			let (a, b) = k.split_at(t.scored.len());
-			let r = Kl::of(a);
-			let top = 100.0 * r.top1 as f64 / r.n as f64;
-			line += &format!("  {} {:.4} {top:.2} %", t.name, r.mean);
-			k = b;
-		}
-		let size = s.bytes(&d, v) / (1u64 << 30) as f64;
-		say(&format!("{size:6.2} GiB{line}  {}", s.text));
+		say(&s.line(s.bytes(&d, v), &texts, k));
 	}
 	Ok(())
 }

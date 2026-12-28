@@ -8,14 +8,16 @@ use cardbuild::loyal::reference::Loyal;
 use cardbuild::qwen35::build::{CONFIG, HEAD};
 use cardbuild::qwen35::{drafter, looped};
 use cardbuild::qwen4::{layer, layer_path};
-use cardbuild::refm::Dims;
 use cardbuild::st::{parse_json, Checkpoint};
+use cardbuild::{muse, refm};
 use offload::card::{Buf, Card};
 use quant::ltime::span;
 
 use super::loyal;
-use crate::config::Config;
+use super::sizes::Sizes;
+use crate::config::{Arch, Config};
 use crate::embeds::Embeds;
+use crate::layers::FEW;
 use crate::weights::Dense;
 
 /// Threads that read files.
@@ -28,7 +30,12 @@ pub struct Layer {
 	pub file: Dense,
 	/// a delta-net's int8 projections a and b, their columns in the order of the activations
 	pub small: Option<[Buf; 2]>,
+	/// the scales of the second codes of [`FINE`]
+	pub fine: Option<[Buf; 2]>,
 }
+
+/// Muse-Glimmer's matrices of 8 bits a weight: a second code has what the first one leaves over.
+pub const FINE: [&str; 2] = ["attn.k", "attn.v"];
 
 /// The names of [`Tables`].
 const TABLES: [&str; 2] = ["selector.before", "selector.after"];
@@ -38,13 +45,12 @@ pub struct Tables {
 	pub before: Vec<u8>,
 	pub after: Vec<u8>,
 	pub mask: u32,
-	pub best: usize,
 }
 
 pub struct Files {
 	pub card: Card,
 	/// the model's sizes, its layers as often as they run
-	pub d: Dims,
+	pub d: Sizes,
 	/// the MTP layer last, if it drafts
 	pub layers: Vec<Layer>,
 	/// which of them runs at each of `d`'s layers
@@ -79,9 +85,9 @@ pub enum Drafts {
 }
 
 impl Drafts {
-	/// Those of the model `c`, the faster one first, and their files. `QWEN_DRAFTER` at load
-	/// keeps only one (`dflash`, `mtp`) or none (`none`); unset, the engine picks by the context.
-	pub fn of(c: &Config) -> Result<Vec<(Drafts, &Path)>, String> {
+	/// Those of the model `c` and their file, the faster ones if it has both. `QWEN_DRAFTER` at load takes
+	/// only one (`dflash`, `mtp`) or none (`none`).
+	pub fn of(c: &Config) -> Result<Option<(Drafts, &Path)>, String> {
 		let only = quant::knob::var("QWEN_DRAFTER");
 		let (dflash, mtp) = match only.as_deref().map(str::trim) {
 			None | Some("") => (true, true),
@@ -93,20 +99,7 @@ impl Drafts {
 		let dflash = c.dflash.as_deref().filter(|_| dflash);
 		let mtp = c.mtp.as_deref().filter(|_| mtp);
 		let dflash = dflash.map(|p| (Drafts::Dflash, p));
-		Ok(dflash
-			.into_iter()
-			.chain(mtp.map(|p| (Drafts::Mtp, p)))
-			.collect())
-	}
-
-	/// Bytes of VRAM that the weights in its file `p` take: the drafter's [`Tables`] stay in RAM.
-	pub fn bytes(self, p: &Path, vocab: usize) -> u64 {
-		let tables = match self {
-			Drafts::Dflash => TABLES.len() * vocab * 256 * 2,
-			Drafts::Mtp => 0,
-		};
-		let all = std::fs::metadata(p).map_or(0, |m| m.len());
-		all.saturating_sub(tables as u64)
+		Ok(dflash.or(mtp.map(|p| (Drafts::Mtp, p))))
 	}
 }
 
@@ -129,10 +122,15 @@ impl Files {
 		let _sp = span(|| "qwen35: files".into());
 		let p = c.weights.join(CONFIG);
 		let b = std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?;
-		let d = Dims::from_config(&parse_json(&b)?).map_err(|e| format!("{}: {e}", p.display()))?;
+		let config = parse_json(&b)?;
+		let (d, of): (Result<Sizes, String>, _) = match c.arch {
+			Arch::Muse => (muse::Dims::from_config(&config).map(Sizes::from), "muse"),
+			_ => (refm::Dims::from_config(&config).map(Sizes::from), "qwen35"),
+		};
+		let d = d.map_err(|e| format!("{}: {e}", p.display()))?;
 		let (w, h) = (d.w, d.h);
 		let card = Card::new(c.gpu.as_deref())?;
-		let (head, f) = file(&card, &c.weights.join(HEAD), "qwen35-head", d.nl)?;
+		let (head, f) = file(&card, &c.weights.join(HEAD), &format!("{of}-head"), d.nl)?;
 		let vocab = f.shape("lm_head")?[0];
 		let looped = match &c.looped {
 			None => None,
@@ -147,8 +145,10 @@ impl Files {
 		};
 		let mut s = Files {
 			card: card.clone(),
-			d: Dims {
+			d: Sizes {
 				nl: visits.len(),
+				// (one that nothing drafts for but the caller, a few tokens at a time)
+				few: if looped.is_some() { FEW } else { d.few },
 				..d
 			},
 			layers: Vec::with_capacity(d.nl),
@@ -161,9 +161,20 @@ impl Files {
 			loyal: None,
 		};
 		for l in 0..d.nl {
-			let (file, f) = file(&card, &layer_path(&c.weights, l), "qwen35-layer", l)?;
-			s.layers.push(Layer { file, small: None });
-			if !d.is_attn(l) {
+			let (file, f) = file(&card, &layer_path(&c.weights, l), &format!("{of}-layer"), l)?;
+			s.layers.push(Layer {
+				file,
+				small: None,
+				fine: None,
+			});
+			if d.window.is_some() {
+				let scales = |n: &str| {
+					let by = |s: &str| f.vec(&format!("{n}.{s}"), d.kv());
+					let both = by("scale")?.into_iter().zip(by("scale2")?);
+					card.upload(&both.map(|(a, b)| a * b).collect::<Vec<f32>>())
+				};
+				s.layers[l].fine = Some([scales(FINE[0])?, scales(FINE[1])?]);
+			} else if !d.is_attn(l) {
 				let get = |n: &str| match (f.dtype(n)?, f.shape(n)?) {
 					("I8", &[r, k]) if (r, k) == (h, w) => {
 						card.upload(&swapped(&f.bytes(n, 0, h)?))
@@ -180,7 +191,11 @@ impl Files {
 	pub fn draft_with(&mut self, d: Drafts, p: &Path) -> Result<(), String> {
 		if d == Drafts::Mtp {
 			let file = file(&self.card, p, "qwen35-mtp", self.d.nl)?.0;
-			self.layers.push(Layer { file, small: None });
+			self.layers.push(Layer {
+				file,
+				small: None,
+				fine: None,
+			});
 			return Ok(());
 		}
 		let (f, hadamard) = layer::open(p)?;
@@ -193,14 +208,13 @@ impl Files {
 			(t, s) => Err(format!("{}: {n} is {t} {s:?}", p.display())),
 		};
 		let d = drafter::Config::of_file(&f)?;
-		if !d.fits(&self.d) {
+		if !d.fits(self.d.w, self.d.nl) {
 			return Err(format!("{}: no drafter of this model", p.display()));
 		}
 		self.tables = Some(Tables {
 			before: table(TABLES[0])?,
 			after: table(TABLES[1])?,
 			mask: d.mask,
-			best: d.best(),
 		});
 		self.dflash = Some((d, Dense::without(&self.card, p, &f, &TABLES)?));
 		Ok(())
@@ -253,8 +267,9 @@ impl Files {
 
 impl Drop for Files {
 	fn drop(&mut self) {
-		for b in self.layers.iter_mut().filter_map(|l| l.small.take()) {
-			b.into_iter().for_each(|b| self.card.free(b));
+		for l in &mut self.layers {
+			let own = l.small.take().into_iter().chain(l.fine.take());
+			own.flatten().for_each(|b| self.card.free(b));
 		}
 	}
 }

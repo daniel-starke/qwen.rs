@@ -192,6 +192,7 @@ const P: &str = "model.language_model.";
 
 /// A hyper-connection: the per-stream norm, the low-rank input mix and (not
 /// for the final mixer) the four injection weights.
+#[derive(Clone)]
 pub struct Hc {
 	pub d: Dims,
 	/// `1 + weight`, `[HC w]`
@@ -202,6 +203,9 @@ pub struct Hc {
 	pub up: Vec<f32>,
 	/// `[HC][HC w]`
 	pub inject: Option<Vec<f32>>,
+	/// What the mix multiplies the normed streams with, `[HC w]`; empty: nothing. It takes back what
+	/// the build multiplies `norm` with for the sake of `down` (`qwen4::weights::matrices`).
+	pub gain: Vec<f32>,
 }
 
 /// What a hyper-connection hands its sublayer: the mixed input `[s][w]`, the
@@ -229,6 +233,7 @@ impl Hc {
 			} else {
 				None
 			},
+			gain: Vec::new(),
 		})
 	}
 
@@ -245,6 +250,11 @@ impl Hc {
 		par_map(&mut mid, |v| silu(v / HC as f32));
 		let mut m = linear(&mid, s, d.rank, &self.up, hcw);
 		par_map(&mut m, sigmoid);
+		if !self.gain.is_empty() {
+			par_rows(&mut m, hcw, |_, r| {
+				r.iter_mut().zip(&self.gain).for_each(|(a, g)| *a *= g);
+			});
+		}
 		let mut mixed = vec![0f32; s * w];
 		par_rows(&mut mixed, w, |t, o| {
 			for c in 0..HC {
@@ -325,6 +335,9 @@ pub struct Attn {
 	pub wi: Vec<f32>,
 	pub iqn: Vec<f32>,
 	pub ikn: Vec<f32>,
+	/// What the engine takes off the keys, `[HKV][DA]`, before it rounds them to int8: what they have in common, which a
+	/// softmax over them does not see. So nothing is taken off here. Empty: nothing.
+	pub kmean: Vec<f32>,
 	/// where each position stands in the rotary embedding; none: text, where
 	/// that is its number
 	pub turns: Option<Turns>,
@@ -512,6 +525,7 @@ fn layer_at(ck: &Checkpoint, p: &str, attn: bool, ple: bool) -> Result<Layer, St
 			)?,
 			iqn: norm_w(ck, &format!("{a}indexer.q_layernorm.weight"), ID)?,
 			ikn: norm_w(ck, &format!("{a}indexer.k_layernorm.weight"), ID)?,
+			kmean: Vec::new(),
 			turns: None,
 		})
 	} else {

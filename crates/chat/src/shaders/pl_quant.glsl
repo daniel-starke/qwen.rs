@@ -2,8 +2,11 @@
 #include "common.glsl"
 // `pl_glu.glsl`'s rows as int8 with a scale per row, of every 32 elements the even ones first.
 // With -DSUMS in their order, and the sums of each 256 of them, [K / 256][XS] by position, to `xs`.
-// Grid: x = K / 1024, y = positions.
-layout(local_size_x = 256) in;
+// Grid: x = K / (4 VEC), y = positions.
+#ifndef VEC
+#define VEC 256
+#endif
+layout(local_size_x = VEC) in;
 layout(constant_id = 0) const uint K = 17408;
 // the transform's blocks
 layout(constant_id = 2) const uint B = 1024;
@@ -21,7 +24,7 @@ void main() {
     float m = 1e-20;
     [[unroll]] for (uint j = 0u; j < K / B; j++) { m = max(m, mx.v[t * (K / B) + j]); }
     if (gl_WorkGroupID.x == 0u && i == 0u) { ts.v[t] = m / 127.0; }
-    uint at = (t * K + gl_WorkGroupID.x * 1024u) / 4u + i;
+    uint at = (t * K + gl_WorkGroupID.x * (VEC * 4u)) / 4u + i;
     i8vec4 b = i8vec4(clamp(roundEven(vec4(x.v[at]) * (127.0 / m)), -127.0, 127.0));
 #ifdef SUMS
     q.v[at] = pack32(b);

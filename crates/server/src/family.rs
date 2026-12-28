@@ -2,13 +2,13 @@
 //! a reply is taken apart. The tokens and levels each family uses are its
 //! [`Format`] (`tokenizer::chat`); the code that renders and parses is the
 //! family's own (Qwen3.8: `render_qwen38`, `tools::parse_call`; Qwen4:
-//! [`chatfmt`]).
+//! [`chatfmt`]; Muse-Glimmer: [`musefmt`]).
 
-use tokenizer::chat::{Family, Format, QWEN38, QWEN4};
+use tokenizer::chat::{Family, Format, MUSE, QWEN4};
 use tokenizer::{Thinking, Tokenizer};
 
-use crate::tools::{Mark, ParsedCall, ToolSpec};
-use crate::{chatfmt, tools, Json, Prompt};
+use crate::tools::{Choice, Mark, ParsedCall, ToolSpec};
+use crate::{chatfmt, musefmt, tools, Json, Prompt};
 
 /// What opens a prompt, for the prefixes other conversations share
 /// ([`Codec::shared_cuts`]).
@@ -26,12 +26,9 @@ pub(crate) struct Opening {
 
 /// A chat family's renderer and reply parser.
 pub(crate) trait Codec: Sync {
-	fn format(&self) -> &'static Format;
-
 	/// Render `req` (Messages shape) with the server's thinking default `def`,
-	/// `tools` (their JSON, none when
-	/// `tool_choice` is `none`) and the reply opened with `forced`
-	/// ([`tools::forced_prefix`]). `on_image` takes an image block and says
+	/// `tools` (none when `tool_choice` is `none`) and, if `choice` asks for a
+	/// call, the reply opened with it. `on_image` takes an image block and says
 	/// how many tokens it needs; the prompt's `images` are the indices of the
 	/// calls, in prompt order.
 	fn render(
@@ -39,8 +36,8 @@ pub(crate) trait Codec: Sync {
 		tok: &Tokenizer,
 		req: &Json,
 		def: Thinking,
-		tools: Vec<String>,
-		forced: String,
+		tools: &[ToolSpec],
+		choice: &Choice,
 		on_image: &mut dyn FnMut(imgio::Image) -> Result<usize, String>,
 	) -> Result<Prompt<usize>, String>;
 
@@ -51,8 +48,9 @@ pub(crate) trait Codec: Sync {
 	/// The ids of the markers of a reply, when they are tokens and never text.
 	fn controls(&self, tok: &Tokenizer) -> Option<Controls>;
 
-	/// A call from what stands between the call markers.
-	fn parse_call(&self, raw: &str, tools: &[ToolSpec]) -> Option<ParsedCall>;
+	/// The calls in what stands between the call markers, or in a message to a
+	/// function.
+	fn parse_calls(&self, raw: &str, tools: &[ToolSpec]) -> Vec<ParsedCall>;
 
 	/// The type a tool parameter's schema declares, for [`tools::coerce`];
 	/// empty when the text decides.
@@ -64,6 +62,7 @@ pub(crate) fn codec(family: Family) -> &'static dyn Codec {
 	match family {
 		Family::Qwen38 => &Qwen38,
 		Family::Qwen4 => &Qwen4,
+		Family::Muse => &Muse,
 	}
 }
 
@@ -71,20 +70,17 @@ pub(crate) fn codec(family: Family) -> &'static dyn Codec {
 struct Qwen38;
 
 impl Codec for Qwen38 {
-	fn format(&self) -> &'static Format {
-		&QWEN38
-	}
-
 	fn render(
 		&self,
 		tok: &Tokenizer,
 		req: &Json,
 		def: Thinking,
-		tools: Vec<String>,
-		forced: String,
+		tools: &[ToolSpec],
+		choice: &Choice,
 		on_image: &mut dyn FnMut(imgio::Image) -> Result<usize, String>,
 	) -> Result<Prompt<usize>, String> {
-		crate::render_qwen38(tok, req, def, tools, forced, on_image)
+		let forced = tools::forced_prefix(choice);
+		crate::render_qwen38(tok, req, def, json(tools), forced, on_image)
 	}
 
 	fn shared_cuts(&self, tok: &Tokenizer, opening: &Opening, ids: &[u32]) -> Vec<usize> {
@@ -95,8 +91,8 @@ impl Codec for Qwen38 {
 		None
 	}
 
-	fn parse_call(&self, raw: &str, tools: &[ToolSpec]) -> Option<ParsedCall> {
-		tools::parse_call(raw, tools)
+	fn parse_calls(&self, raw: &str, tools: &[ToolSpec]) -> Vec<ParsedCall> {
+		tools::parse_call(raw, tools).into_iter().collect()
 	}
 
 	fn param_type(&self, schema: &Json) -> String {
@@ -114,35 +110,29 @@ impl Codec for Qwen38 {
 struct Qwen4;
 
 impl Codec for Qwen4 {
-	fn format(&self) -> &'static Format {
-		&QWEN4
-	}
-
 	fn render(
 		&self,
 		tok: &Tokenizer,
 		req: &Json,
 		def: Thinking,
-		tools: Vec<String>,
-		forced: String,
+		tools: &[ToolSpec],
+		choice: &Choice,
 		on_image: &mut dyn FnMut(imgio::Image) -> Result<usize, String>,
 	) -> Result<Prompt<usize>, String> {
-		chatfmt::render(tok, req, def, &tools, forced, on_image)
+		let forced = tools::forced_prefix(choice);
+		chatfmt::render(tok, req, def, &json(tools), forced, on_image)
 	}
 
 	fn shared_cuts(&self, tok: &Tokenizer, opening: &Opening, ids: &[u32]) -> Vec<usize> {
-		crate::turn_starts(tok, &QWEN4, ids)
-			.skip(1)
-			.take(opening.system_turns)
-			.collect()
+		system_ends(tok, &QWEN4, opening, ids)
 	}
 
 	fn controls(&self, tok: &Tokenizer) -> Option<Controls> {
 		Controls::new(tok, &QWEN4).ok()
 	}
 
-	fn parse_call(&self, raw: &str, tools: &[ToolSpec]) -> Option<ParsedCall> {
-		chatfmt::parse_call(raw, tools)
+	fn parse_calls(&self, raw: &str, tools: &[ToolSpec]) -> Vec<ParsedCall> {
+		chatfmt::parse_call(raw, tools).into_iter().collect()
 	}
 
 	fn param_type(&self, schema: &Json) -> String {
@@ -150,35 +140,85 @@ impl Codec for Qwen4 {
 	}
 }
 
-/// The ids of the control tokens that structure a reply.
-pub struct Controls {
-	think_open: u32,
-	pub think_close: u32,
-	call_open: u32,
-	call_close: u32,
+/// Muse-Glimmer's format: segments, and replies of messages to named recipients.
+struct Muse;
+
+impl Codec for Muse {
+	fn render(
+		&self,
+		tok: &Tokenizer,
+		req: &Json,
+		def: Thinking,
+		tools: &[ToolSpec],
+		choice: &Choice,
+		on_image: &mut dyn FnMut(imgio::Image) -> Result<usize, String>,
+	) -> Result<Prompt<usize>, String> {
+		musefmt::render(tok, req, def, tools, choice, on_image)
+	}
+
+	fn shared_cuts(&self, tok: &Tokenizer, opening: &Opening, ids: &[u32]) -> Vec<usize> {
+		system_ends(tok, &MUSE, opening, ids)
+	}
+
+	fn controls(&self, tok: &Tokenizer) -> Option<Controls> {
+		Controls::of_messages(tok).ok()
+	}
+
+	fn parse_calls(&self, raw: &str, tools: &[ToolSpec]) -> Vec<ParsedCall> {
+		musefmt::parse_calls(raw, tools)
+	}
+
+	fn param_type(&self, schema: &Json) -> String {
+		chatfmt::schema_type(schema)
+	}
 }
 
+/// The tools as the Qwen formats have them in the prompt.
+fn json(tools: &[ToolSpec]) -> Vec<String> {
+	tools.iter().map(|t| t.json.clone()).collect()
+}
+
+/// Where each of the opening's system turns ends.
+fn system_ends(tok: &Tokenizer, f: &Format, opening: &Opening, ids: &[u32]) -> Vec<usize> {
+	let turns = crate::turn_starts(tok, f, ids).skip(1);
+	turns.take(opening.system_turns).collect()
+}
+
+/// The control tokens that structure a reply, by id.
+pub struct Controls(Vec<(u32, Mark)>);
+
 impl Controls {
+	/// Those of a format with think blocks and calls between markers.
 	pub fn new(tok: &Tokenizer, f: &Format) -> Result<Controls, String> {
+		let marks = [
+			(f.think_open, Mark::ThinkOpen),
+			(f.think_close, Mark::ThinkClose),
+			(f.call_open, Mark::CallOpen),
+			(f.call_close, Mark::CallClose),
+		];
+		Controls::of(tok, &marks)
+	}
+
+	/// Those of messages to named recipients (Muse-Glimmer).
+	pub fn of_messages(tok: &Tokenizer) -> Result<Controls, String> {
+		let marks = [
+			(MUSE.turn_open, Mark::Header),
+			("<|message|>", Mark::Body),
+			(MUSE.think_close, Mark::End),
+		];
+		Controls::of(tok, &marks)
+	}
+
+	fn of(tok: &Tokenizer, marks: &[(&str, Mark)]) -> Result<Controls, String> {
 		let id = |s: &str| {
 			tok.token_id(s)
 				.ok_or_else(|| format!("tokenizer: this model has no {s} token"))
 		};
-		Ok(Controls {
-			think_open: id(f.think_open)?,
-			think_close: id(f.think_close)?,
-			call_open: id(f.call_open)?,
-			call_close: id(f.call_close)?,
-		})
+		let ids = marks.iter().map(|&(s, m)| Ok((id(s)?, m)));
+		ids.collect::<Result<_, String>>().map(Controls)
 	}
 
 	pub fn mark(&self, id: u32) -> Option<Mark> {
-		match id {
-			i if i == self.think_open => Some(Mark::ThinkOpen),
-			i if i == self.think_close => Some(Mark::ThinkClose),
-			i if i == self.call_open => Some(Mark::CallOpen),
-			i if i == self.call_close => Some(Mark::CallClose),
-			_ => None,
-		}
+		self.0.iter().find(|(i, _)| *i == id).map(|(_, m)| *m)
 	}
 }

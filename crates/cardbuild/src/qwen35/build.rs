@@ -16,6 +16,8 @@
 //! `OUT/cal` is the build's own state: the calibration texts' tokens and their hidden states before
 //! some layers, from which a stopped build goes on.
 
+use std::thread::ScopedJoinHandle;
+
 use super::*;
 use crate::{mkdir, say, step_emb, step_tokenizer, Options};
 
@@ -68,34 +70,60 @@ const KEPT: [usize; 5] = [6, 20, 34, 48, 62];
 const TRIES: usize = 6;
 const PAUSE: u64 = 20;
 
+/// The encoder's feedback: in RAM, or for [`Gpu::chains`] where the card has it, `[k][k]` and `[k]`,
+/// and `k`.
+pub(crate) enum Fed {
+	Ram(Feedback),
+	Card([At; 2], usize),
+}
+
 /// Appends `w` `[..][k]` as `n`.
-pub(super) fn quantize(
-	net: &mut Net,
+pub(crate) fn quantize(
+	g: &mut Gpu,
 	out: &mut Dense,
 	n: &str,
 	w: Vec<f32>,
-	f: &Feedback,
+	f: &Fed,
 	fmt: Format,
 ) -> Result<(), String> {
 	let _s = span(|| format!("encode {n}"));
-	match fmt {
-		Format::I8 => out.mat(n, &int8(w, f.k, f)),
-		_ => out.coded(n, &net.g.trellis(w, f.k, true, f, fmt == Format::T8)?),
+	let fine = fmt == Format::T8;
+	match (f, fmt) {
+		(Fed::Ram(f), Format::I8) => out.mat(n, &int8(w, f.k, f)),
+		(Fed::Ram(f), _) => out.coded(n, &g.trellis(w, f.k, true, f, fine)?),
+		(Fed::Card(..), Format::I8) => return Err(format!("{n}: int8 is made on the cores")),
+		(Fed::Card(at, k), _) => out.coded(n, &g.coded(&w, *k, true, *at, fine)?),
 	}
 	Ok(())
 }
 
 /// The calibration: its texts in pieces, and their hidden states.
-pub(super) struct Cal<'a> {
-	ck: &'a Checkpoint,
-	d: Dims,
+pub(crate) struct Cal<'a> {
+	pub ck: &'a Checkpoint,
 	dir: PathBuf,
 	pub ids: Vec<Vec<u32>>,
+	/// the model's layers and its width
+	pub nl: usize,
+	pub w: usize,
+	/// the layers before which the hidden states are kept beside the ones after the last
+	kept: &'static [usize],
+}
+
+/// The 27B's.
+pub(super) fn calibration<'a>(ck: &'a Checkpoint, out: &Path) -> Result<Cal<'a>, String> {
+	let d = Dims::of(ck)?;
+	Cal::open(ck, out, crate::qwen35_calibration(ck)?, [d.nl, d.w], &KEPT)
 }
 
 impl<'a> Cal<'a> {
-	pub fn open(ck: &'a Checkpoint, out: &Path) -> Result<Cal<'a>, String> {
-		let (dir, ids) = (out.join("cal"), crate::qwen35_calibration(ck)?);
+	pub fn open(
+		ck: &'a Checkpoint,
+		out: &Path,
+		ids: Vec<Vec<u32>>,
+		[nl, w]: [usize; 2],
+		kept: &'static [usize],
+	) -> Result<Cal<'a>, String> {
+		let dir = out.join("cal");
 		mkdir(&dir)?;
 		let p = dir.join("ids.txt");
 		let list = |v: &Vec<u32>| v.iter().map(u32::to_string).collect::<Vec<_>>().join(" ");
@@ -107,8 +135,14 @@ impl<'a> Cal<'a> {
 			Ok(_) => {}
 			Err(_) => crate::qwen4::cal::put(&p, text.as_bytes())?,
 		}
-		let d = Dims::of(ck)?;
-		Ok(Cal { ck, d, dir, ids })
+		Ok(Cal {
+			ck,
+			dir,
+			ids,
+			nl,
+			w,
+			kept,
+		})
 	}
 
 	fn path(&self, l: usize) -> PathBuf {
@@ -119,16 +153,22 @@ impl<'a> Cal<'a> {
 		self.ids.iter().map(Vec::len).collect()
 	}
 
-	/// The layers before which the hidden states are kept: [`KEPT`] and after the last.
+	/// The layers before which the hidden states are kept, the number of layers for after the last.
 	fn kept(&self) -> impl Iterator<Item = usize> + '_ {
-		let nl = self.d.nl;
-		KEPT.into_iter().filter(move |&l| l < nl).chain([nl])
+		let nl = self.nl;
+		let kept = self.kept.iter().copied();
+		kept.filter(move |&l| l < nl).chain([nl])
+	}
+
+	/// The hidden states after the last layer.
+	pub fn after(&self) -> Result<Vec<f32>, String> {
+		self.before(self.nl)
 	}
 
 	/// The hidden states before layer `l`, one of [`Cal::kept`].
 	pub fn before(&self, l: usize) -> Result<Vec<f32>, String> {
 		let x = get(&self.path(l))?;
-		match x.len() == self.pieces().iter().sum::<usize>() * self.d.w {
+		match x.len() == self.pieces().iter().sum::<usize>() * self.w {
 			true => Ok(x),
 			false => Err(format!("{}: not whole", self.path(l).display())),
 		}
@@ -136,7 +176,7 @@ impl<'a> Cal<'a> {
 
 	/// The last layer up to which all layers' files and all kept states are there.
 	fn reached(&self, out: &Path) -> usize {
-		let built = (0..self.d.nl).take_while(|&l| crate::qwen4::layer_path(out, l).exists());
+		let built = (0..self.nl).take_while(|&l| crate::qwen4::layer_path(out, l).exists());
 		let built = built.count();
 		self.kept()
 			.take_while(|&l| l <= built && self.path(l).exists())
@@ -145,80 +185,190 @@ impl<'a> Cal<'a> {
 	}
 }
 
-/// The layers that are missing in `out`, and the hidden states the other parts are calibrated on.
-fn layers(
-	net: &mut Net,
-	c: &Cal,
-	out: &Path,
-	f: &Formats,
-	log: &mut dyn FnMut(&str),
-) -> Result<(), String> {
-	let (from, d) = (c.reached(out), c.d);
-	if from == d.nl {
-		return Ok(());
-	}
-	let (ck, pieces) = (c.ck, c.pieces());
-	let most = *pieces.iter().max().ok_or("no text")?;
-	let mut x = match from {
-		0 => embeddings(ck, c.ids.iter().flatten().copied())?,
-		l => c.before(l)?,
-	};
-	for l in from..d.nl {
-		let (t0, start) = (Instant::now(), net.g().mark());
-		if net.g().crowded() {
-			return Err("another application needs the card's memory".into());
-		}
-		let p = crate::qwen4::layer_path(out, l);
-		let todo = !p.exists();
-		let grams = match todo {
-			true => {
-				let at = net.no_moments(&taps(&d))?;
-				Some([at[0], at[1], at[2], at[3]])
-			}
-			false => None,
-		};
-		let s = small(ck, l)?;
-		let mats = part(net, ck, l, &s, &mut x, (&pieces, most), grams)?;
-		let tf = t0.elapsed().as_secs_f64();
-		if let Some((mats, hs)) = mats {
-			net.g().reset(&start);
-			let mut o = Dense(Vec::new());
-			encode(net, &mut o, named(&d, l, mats, f.layers), hs)?;
-			vectors(&mut o, &s);
-			write(&p, "qwen35-layer", l, &o)?;
-		}
-		net.g().reset(&start);
-		if c.kept().any(|k| k == l + 1) {
-			put(&c.path(l + 1), &x)?;
-		}
-		log(&format!(
-			"layer {l}: forward {tf:.1} s, all {:.1} s",
-			t0.elapsed().as_secs_f64()
-		));
-	}
-	Ok(())
+/// What a layer's file is made of: the matrices to encode, the second moments they go through, and the
+/// vectors.
+pub(crate) type Todo = (Vec<Job>, Vec<Moments>, Small);
+
+/// A model whose layers [`layers`] builds.
+pub(crate) trait Layered {
+	/// What the metadata of a layer's file call it.
+	const FORMAT: &'static str;
+	/// What [`Layered::part`] needs of the checkpoint; the next layer's is read while the card
+	/// computes.
+	type Read: Send;
+	fn g(&mut self) -> &mut Gpu;
+	/// The first layer's input for all pieces of `c`.
+	fn first(&self, c: &Cal) -> Result<Vec<f32>, String>;
+	fn read(ck: &Checkpoint, l: usize) -> Result<Self::Read, String>;
+	/// Layer `l`, with what was read of it, over the pieces of `c` in `x`; with `todo` what its file is
+	/// made of. Of what it takes of the card's memory only moments in it are needed afterwards.
+	fn part(
+		&mut self,
+		c: &Cal,
+		l: (usize, Self::Read),
+		x: &mut [f32],
+		todo: bool,
+	) -> Result<Option<Todo>, String>;
 }
 
-/// A layer's matrices as they are read, and the second moments of its [`taps`].
-type Todo = (Vec<Vec<f32>>, Vec<Moments>);
+/// The 27B with the formats of its parts.
+struct Main<'a>(&'a mut Net, &'a Formats);
 
-/// Second moments `[k][k]`, and `k`.
-pub(super) type Moments = (Vec<f32>, usize);
+impl Layered for Main<'_> {
+	const FORMAT: &'static str = "qwen35-layer";
+	type Read = ();
+
+	fn g(&mut self) -> &mut Gpu {
+		self.0.g()
+	}
+
+	fn first(&self, c: &Cal) -> Result<Vec<f32>, String> {
+		embeddings(c.ck, c.ids.iter().flatten().copied())
+	}
+
+	fn read(_: &Checkpoint, _: usize) -> Result<(), String> {
+		Ok(())
+	}
+
+	fn part(
+		&mut self,
+		c: &Cal,
+		(l, ()): (usize, ()),
+		x: &mut [f32],
+		todo: bool,
+	) -> Result<Option<Todo>, String> {
+		let (pieces, d, s) = (c.pieces(), self.0.d, small(c.ck, l)?);
+		let made = part(self.0, c.ck, l, &s, x, &pieces, todo)?;
+		Ok(made.map(|(mats, hs)| (named(&d, l, mats, self.1.layers), hs, s)))
+	}
+}
+
+/// The layers that are missing in `out`, and the hidden states the other parts are calibrated on: the
+/// next layer is read and the last one written while the card computes. It rests for `pause` after each
+/// matrix and each layer.
+pub(crate) fn layers<M: Layered>(
+	net: &mut M,
+	c: &Cal,
+	out: &Path,
+	pause: Duration,
+	log: &mut dyn FnMut(&str),
+) -> Result<(), String> {
+	let from = c.reached(out);
+	if from == c.nl {
+		return Ok(());
+	}
+	let mut x = match from {
+		0 => net.first(c)?,
+		l => c.before(l)?,
+	};
+	std::thread::scope(|all| {
+		let read = |l: usize| {
+			let ck = c.ck;
+			(l < c.nl).then(|| all.spawn(move || M::read(ck, l)))
+		};
+		let mut ahead = read(from);
+		// (the files of one layer at a time)
+		let mut writing: Option<ScopedJoinHandle<Result<(), String>>> = None;
+		for l in from..c.nl {
+			let (t0, start) = (Instant::now(), net.g().mark());
+			if net.g().crowded() {
+				return Err("another application needs the card's memory".into());
+			}
+			let p = crate::qwen4::layer_path(out, l);
+			let r = joined(ahead.take().ok_or("no layer was read")?)?;
+			ahead = read(l + 1);
+			let made = net.part(c, (l, r), &mut x, !p.exists())?;
+			let tf = t0.elapsed().as_secs_f64();
+			let mut file = None;
+			if let Some((jobs, hs, s)) = made {
+				if !hs.iter().any(Moments::on_card) {
+					net.g().reset(&start);
+				}
+				let mut o = Dense(Vec::new());
+				encode(net.g(), &mut o, jobs, hs, pause)?;
+				vectors(&mut o, &s);
+				file = Some((p, o));
+			}
+			net.g().reset(&start);
+			let keep = c.kept().any(|k| k == l + 1);
+			let keep = keep.then(|| (c.path(l + 1), x.clone()));
+			if let Some(w) = writing.take() {
+				joined(w)?;
+			}
+			writing = Some(all.spawn(move || {
+				let _s = span(|| format!("write layer {l}"));
+				if let Some((p, o)) = file {
+					write(&p, M::FORMAT, l, &o)?;
+				}
+				keep.map_or(Ok(()), |(p, x)| put(&p, &x))
+			}));
+			std::thread::sleep(pause);
+			log(&format!(
+				"layer {l}: forward {tf:.1} s, all {:.1} s",
+				t0.elapsed().as_secs_f64()
+			));
+		}
+		writing.map_or(Ok(()), joined)
+	})
+}
+
+fn joined<T>(h: ScopedJoinHandle<T>) -> T {
+	h.join().unwrap_or_else(|e| std::panic::resume_unwind(e))
+}
+
+/// Second moments `[k][k]` and `k`: in RAM, or for [`Gpu::chains`] where the card has them.
+pub(crate) enum Moments {
+	Ram(Vec<f32>, usize),
+	Card(At, usize),
+}
+
+impl Moments {
+	/// Those at `a`, of which the card has the lower triangle.
+	pub fn at(g: &mut Gpu, a: At, k: usize) -> Result<Moments, String> {
+		match g.chains && crate::chains::takes(k) {
+			true => Ok(Moments::Card(a, k)),
+			false => Ok(Moments::Ram(summed(g, a, k)?, k)),
+		}
+	}
+
+	pub fn on_card(&self) -> bool {
+		matches!(self, Moments::Card(..))
+	}
+
+	fn feedback(&self, g: &mut Gpu) -> Result<Fed, String> {
+		match self {
+			Moments::Ram(h, k) => Ok(Fed::Ram(feedback(h, *k)?)),
+			Moments::Card(a, k) => {
+				let _s = span(|| format!("feedback of {k} columns"));
+				Ok(Fed::Card(g.feedback(*a, *k, &RIDGES)?, *k))
+			}
+		}
+	}
+}
 
 /// A matrix to encode: its name, which moments are its input's, its format and its values.
-pub(super) type Job = (String, usize, Format, Vec<f32>);
+pub(crate) type Job = (String, usize, Format, Vec<f32>);
 
-/// Layer `l` over the pieces in `x`; with `grams` what its quantization needs.
+/// Layer `l` over the pieces of these lengths in `x`; with `todo` its matrices as they are read, and the
+/// second moments of its [`taps`].
 fn part(
 	net: &mut Net,
 	ck: &Checkpoint,
 	l: usize,
 	s: &Small,
 	x: &mut [f32],
-	(pieces, most): (&[usize], usize),
-	grams: Option<[At; 4]>,
-) -> Result<Option<Todo>, String> {
-	let (c, d) = (net.consts(s, most)?, net.d);
+	pieces: &[usize],
+	todo: bool,
+) -> Result<Option<(Vec<Vec<f32>>, Vec<Moments>)>, String> {
+	let d = net.d;
+	let grams = match todo {
+		true => {
+			let at = no_moments(net.g(), &taps(&d))?;
+			Some([at[0], at[1], at[2], at[3]])
+		}
+		false => None,
+	};
+	let c = net.consts(s, *pieces.iter().max().ok_or("no text")?)?;
 	let (mut mats, mut w) = (Vec::new(), Vec::new());
 	for m in matrices(&d, is_attn(&d, l)) {
 		let v = ck.mat(&format!("{}.{}.weight", prefix(&d, l), m.tensor), m.n, m.k)?;
@@ -230,7 +380,7 @@ fn part(
 		return Ok(None);
 	};
 	let hs = grams.into_iter().zip(taps(&d));
-	let hs = hs.map(|(a, k)| Ok((net.summed(a, k)?, k)));
+	let hs = hs.map(|(a, k)| Moments::at(net.g(), a, k));
 	Ok(Some((mats, hs.collect::<Result<_, String>>()?)))
 }
 
@@ -251,28 +401,52 @@ pub(super) fn named(d: &Dims, l: usize, mats: Vec<Vec<f32>>, fmt: Format) -> Vec
 }
 
 /// Appends `jobs`, which go through the moments `hs` in order: the cores make the next ones' feedback
-/// while the card encodes.
-pub(super) fn encode(
-	net: &mut Net,
+/// while the card encodes, unless the card has the moments. It rests for `pause` after each.
+pub(crate) fn encode(
+	g: &mut Gpu,
 	d: &mut Dense,
 	jobs: Vec<Job>,
 	hs: Vec<Moments>,
+	pause: Duration,
 ) -> Result<(), String> {
+	if hs.iter().any(Moments::on_card) {
+		let start = g.mark();
+		let mut fed = None;
+		for (n, of, fmt, w) in jobs {
+			let f = match fed.take() {
+				Some((at, f)) if at == of => f,
+				_ => {
+					g.reset(&start);
+					hs[of].feedback(g)?
+				}
+			};
+			quantize(g, d, &n, w, &f, fmt)?;
+			fed = Some((of, f));
+			std::thread::sleep(pause);
+		}
+		g.reset(&start);
+		return Ok(());
+	}
 	std::thread::scope(|s| {
 		let (tx, rx) = std::sync::mpsc::channel();
 		s.spawn(move || {
-			for (h, k) in hs {
-				if tx.send(feedback(&h, k)).is_err() {
+			for h in hs {
+				let f = match h {
+					Moments::Ram(h, k) => feedback(&h, k).map(Fed::Ram),
+					Moments::Card(..) => unreachable!(),
+				};
+				if tx.send(f).is_err() {
 					break;
 				}
 			}
 		});
-		let mut fb: Vec<Feedback> = Vec::new();
+		let mut fb: Vec<Fed> = Vec::new();
 		for (n, of, fmt, w) in jobs {
 			while fb.len() <= of {
 				fb.push(rx.recv().map_err(|_| format!("{n}: no feedback"))??);
 			}
-			quantize(net, d, &n, w, &fb[of], fmt)?;
+			quantize(g, d, &n, w, &fb[of], fmt)?;
+			std::thread::sleep(pause);
 		}
 		Ok(())
 	})
@@ -282,37 +456,56 @@ fn vectors(d: &mut Dense, s: &Small) {
 	s.iter().for_each(|(n, k, v)| d.vector(n, *k, v));
 }
 
-pub(super) fn write(p: &Path, format: &str, l: usize, d: &Dense) -> Result<(), String> {
+pub(crate) fn write(p: &Path, format: &str, l: usize, d: &Dense) -> Result<(), String> {
 	layer::write(p, format, l, true, layer::Code::Int4, &d.0)
 }
 
 /// [`HEAD`], calibrated on the head's input `h`.
 fn head(net: &mut Net, ck: &Checkpoint, out: &Path, h: &[f32], fmt: Format) -> Result<(), String> {
-	let w = net.d.w;
-	let f = moments_of(net, h, w)?;
-	let mut d = Dense(Vec::new());
-	let v = ck.shape("lm_head.weight")?[0];
-	d.vector("norm", w, &refm::norm_w(ck, FINAL, w)?);
-	quantize(
-		net,
-		&mut d,
-		"lm_head",
-		ck.mat("lm_head.weight", v, w)?,
-		&f,
+	let (w, nl) = (net.d.w, net.d.nl);
+	let norm = refm::norm_w(ck, FINAL, w)?;
+	head_of(
+		net.g(),
+		ck,
+		&out.join(HEAD),
+		("qwen35-head", nl),
+		(&norm, h),
 		fmt,
-	)?;
-	write(&out.join(HEAD), "qwen35-head", net.d.nl, &d)
+	)
+}
+
+/// The output head's file `p`, of this format and a model of `nl` layers: the factors `norm` of the
+/// final norm and the head, calibrated on its input `h`.
+pub(crate) fn head_of(
+	g: &mut Gpu,
+	ck: &Checkpoint,
+	p: &Path,
+	(format, nl): (&str, usize),
+	(norm, h): (&[f32], &[f32]),
+	fmt: Format,
+) -> Result<(), String> {
+	let (w, name, start) = (norm.len(), "lm_head.weight", g.mark());
+	let f = moments_of(g, h, w)?;
+	let mut d = Dense(Vec::new());
+	d.vector("norm", w, norm);
+	let v = ck.shape(name)?[0];
+	quantize(g, &mut d, "lm_head", ck.mat(name, v, w)?, &f, fmt)?;
+	g.reset(&start);
+	write(p, format, nl, &d)
 }
 
 const FINAL: &str = "model.language_model.norm.weight";
 
-/// The feedback for the inputs `x` `[..][k]`.
-pub(super) fn moments_of(net: &mut Net, x: &[f32], k: usize) -> Result<Feedback, String> {
-	let mark = net.g().mark();
-	let a = net.no_moments(&[k])?[0];
-	net.products(x, k, &[], Some(a))?;
-	let f = net.feedback(a, k);
-	net.g().reset(&mark);
+/// The feedback for the inputs `x` `[..][k]`; the card's memory it is in, if it is, is the caller's to
+/// give back.
+pub(super) fn moments_of(g: &mut Gpu, x: &[f32], k: usize) -> Result<Fed, String> {
+	let mark = g.mark();
+	let a = no_moments(g, &[k])?[0];
+	products(g, x, k, &[], Some(a))?;
+	let f = Moments::at(g, a, k)?.feedback(g);
+	if let Ok(Fed::Ram(_)) = f {
+		g.reset(&mark);
+	}
 	f
 }
 
@@ -326,7 +519,6 @@ pub fn mtp(
 ) -> Result<(), String> {
 	// (a piece's last position has no next token)
 	let pieces: Vec<usize> = ids.iter().map(|p| p.len() - 1).collect();
-	let most = *pieces.iter().max().ok_or("no text")?;
 	let (dm, w) = (net.d, net.d.w);
 	let norm = |n: &str| refm::norm_w(ck, &format!("mtp.{n}.weight"), w);
 	let next = ids.iter().flat_map(|p| p[1..].iter().copied());
@@ -344,16 +536,15 @@ pub fn mtp(
 		let y = net.products(&v, w, &[(at, w)], None)?;
 		net.g().reset(&mark);
 		x.iter_mut().zip(&y[0]).for_each(|(x, y)| *x += y);
-		let f = moments_of(net, &v, w)?;
+		let f = moments_of(net.g(), &v, w)?;
 		d.vector(&format!("{n}_norm"), w, &nw);
-		quantize(net, &mut d, n, m, &f, fmt)?;
+		quantize(net.g(), &mut d, n, m, &f, fmt)?;
 	}
 	let (s, start) = (small(ck, dm.nl)?, net.g().mark());
-	let g = net.no_moments(&taps(&dm))?;
-	let g = Some([g[0], g[1], g[2], g[3]]);
-	let (mats, hs) = part(net, ck, dm.nl, &s, &mut x, (&pieces, most), g)?.ok_or("no moments")?;
+	let (mats, hs) = part(net, ck, dm.nl, &s, &mut x, &pieces, true)?.ok_or("no moments")?;
 	net.g().reset(&start);
-	encode(net, &mut d, named(&dm, dm.nl, mats, fmt), hs)?;
+	let jobs = named(&dm, dm.nl, mats, fmt);
+	encode(net.g(), &mut d, jobs, hs, Duration::ZERO)?;
 	vectors(&mut d, &s);
 	d.vector("norm", w, &norm("norm")?);
 	write(p, "qwen35-mtp", dm.nl, &d)
@@ -381,14 +572,14 @@ fn weights(
 	ck: &Checkpoint,
 	out: &Path,
 	from: Option<&Path>,
-	f: &Formats,
+	(f, pause): (&Formats, Duration),
 	log: &mut dyn FnMut(&str),
 ) -> Result<(), String> {
-	let c = Cal::open(ck, out)?;
-	layers(net, &c, out, f, log)?;
+	let c = calibration(ck, out)?;
+	layers(&mut Main(net, f), &c, out, pause, log)?;
 	let (ph, pm) = (out.join(HEAD), out.join(MTP));
 	if !(ph.exists() && pm.exists()) {
-		let h = refm::final_norm(ck, &c.before(c.d.nl)?)?;
+		let h = refm::final_norm(ck, &c.after()?)?;
 		if !ph.exists() {
 			head(net, ck, out, &h, f.head)?;
 			log("output head");
@@ -400,7 +591,7 @@ fn weights(
 	}
 	let pd = out.join(drafter::FILE);
 	if let (Some(from), false) = (from, pd.exists()) {
-		drafter::build(net, ck, from, &c, &pd, f.drafter)?;
+		drafter::build(net.g(), from, &c, &pd, (f.drafter, pause))?;
 		log("drafter");
 	}
 	Ok(())
@@ -413,12 +604,14 @@ fn whole(d: &Dims, out: &Path, drafter: bool) -> bool {
 	(0..d.nl).all(layer) && has(HEAD) && has(MTP) && (!drafter || has(drafter::FILE))
 }
 
-/// [`weights`], gone on with after a failure that may pass.
+/// [`weights`], gone on with after a failure that may pass; the card rests for `pause` after each
+/// matrix of a layer.
 pub fn all(
 	ck: &Checkpoint,
 	out: &Path,
 	drafter: Option<&Path>,
 	f: &Formats,
+	pause: Duration,
 	log: &mut dyn FnMut(&str),
 ) -> Result<(), String> {
 	mkdir(out)?;
@@ -426,16 +619,25 @@ pub fn all(
 	if whole(&d, out, drafter.is_some()) {
 		return Ok(());
 	}
+	tries(log, |log| match Net::new(d) {
+		Err(e) => (Err(e), true),
+		Ok(mut net) => {
+			let r = weights(&mut net, ck, out, drafter, (f, pause), log);
+			(r, net.g().may_pass())
+		}
+	})
+}
+
+/// `f` until it succeeds, or fails in a way that does not pass, which it says beside its result, or for
+/// the last time.
+pub(crate) fn tries(
+	log: &mut dyn FnMut(&str),
+	mut f: impl FnMut(&mut dyn FnMut(&str)) -> (Result<(), String>, bool),
+) -> Result<(), String> {
 	let mut left = TRIES;
 	loop {
 		left -= 1;
-		let (r, may_pass) = match Net::new(d) {
-			Err(e) => (Err(e), true),
-			Ok(mut net) => {
-				let r = weights(&mut net, ck, out, drafter, f, log);
-				(r, net.g().may_pass())
-			}
-		};
+		let (r, may_pass) = f(log);
 		match r {
 			Err(e) if may_pass && left > 0 => {
 				log(&format!("{e}; trying again in {PAUSE} s"));
@@ -446,24 +648,24 @@ pub fn all(
 	}
 }
 
-/// `OUT/model.card`.
-fn describe(out: &Path) -> Result<(), String> {
+/// `OUT/model.card` of the model `name`; of the `parts`, what they are for, their key and their file, it
+/// has the ones that are there.
+pub(crate) fn describe(
+	out: &Path,
+	(name, arch): (&str, &str),
+	parts: &[(&str, &str, &str)],
+) -> Result<(), String> {
 	let mut t = format!(
-		"# {} on the discrete GPU
-arch      = qwen35
+		"# {name} on the discrete GPU
+arch      = {arch}
 weights   = .
 emb       = emb_table.f16
 tokenizer = tokenizer
-",
-		crate::QWEN35_NAME
+"
 	);
-	for (what, key, f) in [
-		("drafts of the MTP layer", "mtp       ", MTP),
-		("drafts of DFlash2", "dflash    ", drafter::FILE),
-		("images", "vision    ", VISION),
-	] {
+	for (what, key, f) in parts {
 		if out.join(f).exists() {
-			t += &format!("# {what}\n{key}= {f}\n");
+			t += &format!("# {what}\n{key:10}= {f}\n");
 		}
 	}
 	let p = out.join("model.card");
@@ -481,14 +683,20 @@ pub fn build(o: &Options, ck: &Checkpoint) -> Result<(), String> {
 		step_emb(o, ck)?;
 	}
 	if o.wants("weights") {
-		all(ck, &o.out, o.drafter.as_deref(), &DECIDED, &mut |m| say(m))?;
+		let drafter = o.drafter.as_deref();
+		all(ck, &o.out, drafter, &DECIDED, o.pause, &mut |m| say(m))?;
 	}
 	if o.wants("vis") && !o.out.join(VISION).exists() {
 		crate::qwen4::tower::write(ck, &o.out.join(VISION))?;
 		say("vision tower");
 	}
 	if o.wants("sets") {
-		describe(&o.out)?;
+		let parts = [
+			("drafts of the MTP layer", "mtp", MTP),
+			("drafts of DFlash2", "dflash", drafter::FILE),
+			("images", "vision", VISION),
+		];
+		describe(&o.out, (crate::QWEN35_NAME, "qwen35"), &parts)?;
 	}
 	Ok(())
 }

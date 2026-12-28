@@ -15,6 +15,7 @@ use std::rc::Rc;
 #[global_allocator]
 static ALLOC: quant::alloc::RecyclingAlloc = quant::alloc::RecyclingAlloc::new();
 
+mod asrcmd;
 mod awake;
 mod cardbuildcmd;
 // only the card engines read it (`--features vulkan`)
@@ -27,6 +28,7 @@ mod getopt;
 mod imagecmd;
 mod mcpstdio;
 mod musiccmd;
+mod ocrcmd;
 mod tst;
 
 use chat::GenOptions;
@@ -74,13 +76,17 @@ impl Iterator for InjectIter {
 
 fn main() {
 	quant::ltime::start();
+	// (this program started by itself, to draw the pages of PDFs)
+	if std::env::args_os().nth(1).is_some_and(|a| a == pdf::WORKER) {
+		exit(pdf::worker());
+	}
 	let args: Vec<String> = std::env::args().collect();
 	if args.len() < 2 {
 		eprintln!(
 			"usage: {0} --version
        {0} <model.card> [--generate [<prompt>] | --interactive | --tokenize <text> | --serve [PORT]]  (a --card-build output)\n\
              \n\
-             generation : [--chat] [--system <text>] [--think off|low|medium|xhigh] [--no-preserve-thinking] [--progress] [--no-keep-awake] [--max-new N --temp T --top-k K --top-p P --min-p P --presence-penalty X --rep R --seed S --ctx N]\n\
+             generation : [--chat] [--system <text>] [--think off|low|medium|high|xhigh]  (high: Qwen4, Muse-Glimmer) [--no-preserve-thinking] [--progress] [--no-keep-awake] [--max-new N --temp T --top-k K --top-p P --min-p P --presence-penalty X --rep R --seed S --ctx N]\n\
              profile    : [--profile FILE]  (sampling and decode knobs per thinking mode and depth; else QWEN_PROFILE, else <model>.profile beside the model, else built in)\n\
              drafts     : [--dflash FILE]  (a GGUF's DFlash2 drafter; else dflash.safetensors beside the GGUF, if there is one)\n\
              vision     : [--image <png|jpg|bmp|ppm>]... [--image-max-tokens N]  (with `vision = FILE` in model.card)\n\
@@ -91,8 +97,12 @@ fn main() {
              image server: any --serve above, or {0} <image.card> --serve [PORT] (images only), with [--image-model image.card] [--image-out-dir DIR]... [--image-idle SECS]  (MCP at /mcp, /v1/images/*)
              music server: any --serve above, or {0} <music.card> --serve [PORT] (music only), with [--music-model music.card] [--image-out-dir DIR]...  (MCP at /mcp)
              music      : {0} <music.card> --txt2music DESCRIPTION -o FILE.flac|.wav|.abc|.mid [--lyrics FILE|TEXT] [--duration S] [--bpm N] [--key K] [--metre N] [--language CODE] [--score FILE.abc | --no-score] [--midi]  (melodies, chords, bass and drums as FILE.mid too) [--print-text]  (plan, score and the transformer's texts on stdout) [--seed N] [--steps N] [--noise-filter off|balanced|strong] [--progress]
-                          {0} <music.card> --retake FILE.song --from S -o FILE.flac [--duration S] [--midi] [--print-text] [--seed N]  (the model is ACE Music v1 Flash, acemusic.ai)
+                          {0} <music.card> --retake FILE.song --from S -o FILE.flac|.wav [--duration S] [--midi] [--print-text] [--seed N] [--steps N] [--noise-filter off|balanced|strong] [--progress]  (the model is ACE Music v1 Flash, acemusic.ai)
                           {0} <music.card> --score FILE.abc -o FILE.mid [--bpm N]  (a score as a MIDI file, without the model)
+             ocr        : {0} <GLM-OCR checkpoint dir> --ocr IMAGE|PDF... [--pages 5-9,12] [--layout-model PP-DocLayoutV3 checkpoint dir] [--task page|text|table|formula | --fields FILE.json|JSON | --prompt TEXT] [-o FILE] [--page-numbers] [--first-page N] [--image-max-tokens N] [--max-new N] [--progress]  (what images and PDFs say, pages in Markdown with --layout-model)
+             ocr server : any --serve above, or {0} <GLM-OCR checkpoint dir> --serve [PORT] (OCR only), with [--ocr-model GLM-OCR checkpoint dir] [--layout-model PP-DocLayoutV3 checkpoint dir] [--image-out-dir DIR]...  (MCP at /mcp)
+             speech     : {0} <Cohere Transcribe 2 checkpoint dir> --transcribe AUDIO.wav|.flac|DIR...  (others and videos by ffmpeg, beside {0} or in PATH) [--language CODE|auto] [--clean]  (without fillers and repeated words) [--format text|srt|vtt|json] [--align TEXT.txt]  (when each word of a known text is said) [-o FILE|DIR] [--progress]
+             speech server: any --serve above, or {0} <Cohere Transcribe 2 checkpoint dir> --serve [PORT] (speech only), with [--asr-model Cohere Transcribe 2 checkpoint dir] [--image-out-dir DIR]...  (MCP at /mcp, /v1/audio/transcriptions)
              mcp stdio  : {0} --mcp-stdio [URL] [--api-key KEY]  (stdio <-> URL/mcp bridge for clients that only start commands; default http://127.0.0.1:8080)
              card build : {0} <bf16-checkpoint-dir> --card-build OUT  (the model's files for the discrete GPU: OUT/model.card, image.card or music.card)
                           chat models: [--card-steps STEP,..] [--card-no-gpu] [--card-drafter DFLASH2_DIR]  (steps by arch: {1}; a drafter for {2})
@@ -138,6 +148,12 @@ fn main() {
 	}
 	if args.iter().any(|a| a == "--txt2img") {
 		exit(imagecmd::main(&path, &args[2..]));
+	}
+	if args.iter().any(|a| a == "--ocr") {
+		exit(ocrcmd::main(&path, &args[2..]));
+	}
+	if args.iter().any(|a| a == "--transcribe") {
+		exit(asrcmd::main(&path, &args[2..]));
 	}
 	let music = ["--txt2music", "--retake", "--score"];
 	if args.iter().any(|a| music.contains(&a.as_str())) {
@@ -186,6 +202,9 @@ fn main() {
 		Config::new_long("presence-penalty", Arg::Required),
 		Config::new_long("image-model", Arg::Required),
 		Config::new_long("music-model", Arg::Required),
+		Config::new_long("ocr-model", Arg::Required),
+		Config::new_long("asr-model", Arg::Required),
+		Config::new_long("layout-model", Arg::Required),
 		Config::new_long("image-out-dir", Arg::Required),
 		Config::new_long("image-idle", Arg::Required),
 	];
@@ -218,10 +237,13 @@ fn main() {
 	let mut record_dir: Option<std::path::PathBuf> = None;
 	let mut image_model: Option<String> = None;
 	let mut music_model: Option<String> = None;
+	let mut ocr_model: Option<String> = None;
+	let mut asr_model: Option<String> = None;
+	let mut layout_model: Option<String> = None;
 	let mut image_out: Vec<std::path::PathBuf> = Vec::new();
 	let mut image_idle = 300u64;
 	let mut images: Vec<String> = Vec::new();
-	let mut image_max_tokens = vision::DEFAULT_MAX_TOKENS;
+	let mut image_max_tokens: Option<usize> = None;
 	let mut max_new = 16usize;
 	// Sampling: the profile's for the thinking mode unless given (the
 	// built-in profile is the model cards' sets; `server::profile`).
@@ -350,6 +372,9 @@ fn main() {
 				}
 				"image-model" => image_model = Some(val.expect("image-model")),
 				"music-model" => music_model = Some(val.expect("music-model")),
+				"ocr-model" => ocr_model = Some(val.expect("ocr-model")),
+				"asr-model" => asr_model = Some(val.expect("asr-model")),
+				"layout-model" => layout_model = Some(val.expect("layout-model")),
 				"image-out-dir" => {
 					let d = std::path::PathBuf::from(val.expect("image-out-dir"));
 					let d = std::fs::canonicalize(&d).unwrap_or_else(|e| {
@@ -363,10 +388,8 @@ fn main() {
 				"image-idle" => image_idle = val.expect("image-idle").parse().expect("image-idle"),
 				"image" => images.push(val.expect("image")),
 				"image-max-tokens" => {
-					image_max_tokens = val
-						.expect("image-max-tokens")
-						.parse()
-						.expect("image-max-tokens")
+					let n = val.expect("image-max-tokens").parse();
+					image_max_tokens = Some(n.expect("image-max-tokens"))
 				}
 				"host" => host = val.expect("host").to_string(),
 				"api-key" => {
@@ -521,6 +544,8 @@ fn main() {
 		record_dir,
 		images: None,
 		music: None,
+		ocr: None,
+		asr: None,
 		tune: None,
 	};
 	let think = Thinking {
@@ -561,7 +586,51 @@ fn main() {
 			out_dirs: image_out.clone(),
 		});
 	}
-	if let (Mode::Serve, true) = (&mode, image_only || music_only) {
+	let ocr_only = ocr::is_checkpoint(std::path::Path::new(&path));
+	if ocr_only && ocr_model.is_none() {
+		ocr_model = Some(path.clone());
+	}
+	if let (Mode::Serve, Some(dir)) = (&mode, &ocr_model) {
+		if !ocr::is_checkpoint(std::path::Path::new(dir)) {
+			eprintln!("error: --ocr-model {dir}: not the directory of a GLM-OCR checkpoint");
+			exit(2);
+		}
+		let layout = layout_model.as_ref().map(std::path::PathBuf::from);
+		if let Some(l) = layout.as_ref().filter(|l| !ocr::is_layout(l)) {
+			let l = l.display();
+			eprintln!(
+				"error: --layout-model {l}: not the directory of a PP-DocLayoutV3 checkpoint"
+			);
+			exit(2);
+		}
+		srv_cfg.ocr = Some(server::ocr::OcrCfg {
+			dir: dir.into(),
+			layout,
+			out_dirs: image_out.clone(),
+		});
+	}
+	let asr_only = asr::is_checkpoint(std::path::Path::new(&path));
+	if asr_only && asr_model.is_none() {
+		asr_model = Some(path.clone());
+	}
+	if let (Mode::Serve, Some(dir)) = (&mode, &asr_model) {
+		if !asr::is_checkpoint(std::path::Path::new(dir)) {
+			eprintln!(
+				"error: --asr-model {dir}: not the directory of a Cohere Transcribe 2 checkpoint"
+			);
+			exit(2);
+		}
+		srv_cfg.asr = Some(server::asr::AsrCfg {
+			dir: dir.into(),
+			out_dirs: image_out.clone(),
+			stays: asr_only
+				&& srv_cfg.images.is_none()
+				&& srv_cfg.music.is_none()
+				&& srv_cfg.ocr.is_none(),
+		});
+	}
+	let media_only = image_only || music_only || ocr_only || asr_only;
+	if let (Mode::Serve, true) = (&mode, media_only) {
 		server::serve_media(srv_cfg, &host, port);
 		exit(0);
 	}

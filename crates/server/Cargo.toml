@@ -19,6 +19,8 @@ vision = { path = "../vision" }
 prefixcache = { path = "../prefixcache" }
 imagegen = { path = "../imagegen" }
 musicgen = { path = "../musicgen" }
+ocr = { path = "../ocr" }
+asr = { path = "../asr" }
 
 [build-dependencies]
 miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }

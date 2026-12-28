@@ -14,10 +14,19 @@
 // written (a call's first n positions again, after it was taken back).
 // With -DRATES the rates come from the two small projections `a` and `b` as `rate.glsl` makes them, and
 // go to `bg` if there is one: a step less for a call of a few positions.
+// With -DWALK the rows are a tree's or those of a path in it, in the order of `walk` (`walk.glsl`), whatever `n` says.
 // Grid: x = 32 HV.
 layout(local_size_x = 32) in;
+#ifdef WALK
+#include "walk.glsl"
+// places for kept states: with 3 of them a call of 8 takes 5 % longer than with one
+layout(constant_id = 0) const uint PLACES = 3;
+#define ORDER Walk walk;
+#else
+#define ORDER
+#endif
 #ifdef RATES
-layout(push_constant) uniform Pc { V4 st; V4 x; V2 bg; V4 o; V4 keep; uint n; uint back; F1 a; F1 b; F1 bias; F1 coef; };
+layout(push_constant) uniform Pc { V4 st; V4 x; V2 bg; V4 o; V4 keep; uint n; uint back; F1 a; F1 b; F1 bias; F1 coef; ORDER };
 
 vec2 rates(uint t, uint h) {
     float x = a.v[t * HV + h] + bias.v[h];
@@ -29,7 +38,7 @@ vec2 rates(uint t, uint h) {
     return r;
 }
 #else
-layout(push_constant) uniform Pc { V4 st; V4 x; V2 bg; V4 o; V4 keep; uint n; uint back; };
+layout(push_constant) uniform Pc { V4 st; V4 x; V2 bg; V4 o; V4 keep; uint n; uint back; ORDER };
 #endif
 
 void main() {
@@ -48,10 +57,32 @@ void main() {
 #else
     vec2 b1 = bg.v[h];
 #endif
-    for (uint t = 0u; t < n; t++) {
+#ifdef WALK
+    // (the first row is always the call's)
+    uint count = walk.n, next = 0u;
+    // the states that several rows follow (in shared memory they would slow down the steps around this one)
+    vec4 aside[PLACES][4];
+    uvec4 steps = steps_of(walk);
+#else
+    uint count = n;
+#endif
+    for (uint i1 = 0u; i1 < count; i1++) {
         vec4 k = k1, q = q1, v = v1;
         vec2 b = b1;
-        uint t1 = min(t + 1u, n - 1u), at = t1 * QKV4;
+#ifdef WALK
+        uint own = i1 == 0u ? step_of(steps, 0u) : next, t = own & 15u, from = (own >> 4u) & 3u, to = own >> 6u;
+        next = step_of(steps, min(i1 + 1u, count - 1u));
+        uint t1 = next & 15u, at = t1 * QKV4;
+        if (from > 0u) {
+            [[unroll]] for (uint p = 0u; p < PLACES; p++) {
+                if (from == p + 1u) {
+                    [[unroll]] for (uint i = 0u; i < 4u; i++) { s[i] = aside[p][i]; }
+                }
+            }
+        }
+#else
+        uint t = i1, t1 = min(t + 1u, count - 1u), at = t1 * QKV4;
+#endif
         q1 = x.v[at + qa];
         k1 = x.v[at + ka];
         v1 = x.v[at + va];
@@ -72,6 +103,15 @@ void main() {
         }
         r = subgroupAdd(r);
         if (l == 0u && back == 0u) { o.v[(t * HV + h) * 32u + j] = r; }
+#ifdef WALK
+        if (to > 0u) {
+            [[unroll]] for (uint p = 0u; p < PLACES; p++) {
+                if (to == p + 1u) {
+                    [[unroll]] for (uint i = 0u; i < 4u; i++) { aside[p][i] = s[i]; }
+                }
+            }
+        }
+#endif
     }
     [[unroll]] for (uint i = 0u; i < 4u; i++) { st.v[(4u * c + i) * 32u + l] = s[i]; }
 }

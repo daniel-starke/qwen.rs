@@ -62,7 +62,7 @@ impl Music {
 /// What an MCP client is told.
 pub(crate) fn instructions() -> String {
 	format!(
-		"Local music generation with {} on this machine: generate_music makes a song with vocals or an instrumental from a description and lyrics, as a 48 kHz stereo file, with its score in ABC notation beside it. A minute of music takes about 8 seconds.",
+		"Local music generation with {} on this machine: generate_music makes a song with vocals or an instrumental from a description and lyrics, as a 48 kHz stereo file, with its score in ABC notation beside it. A minute of music takes about 7 seconds.",
 		job::NAME
 	)
 }

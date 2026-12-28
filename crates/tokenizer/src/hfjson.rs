@@ -1,6 +1,7 @@
 //! Just enough JSON to read a Hugging Face `tokenizer.json`: the BPE vocab,
-//! the merges and `added_tokens`. A full parser into a value tree; the file is
-//! ~20 MB and read once.
+//! the merges, `added_tokens`, the pre-tokenizer's pattern and the token a text
+//! begins with. A full parser into a value tree; the file is ~20 MB and read
+//! once.
 
 use std::collections::HashMap;
 
@@ -20,7 +21,7 @@ impl J {
 			_ => None,
 		}
 	}
-	fn str(&self) -> Option<&str> {
+	pub fn str(&self) -> Option<&str> {
 		match self {
 			J::Str(s) => Some(s),
 			_ => None,
@@ -214,11 +215,35 @@ pub struct Hf {
 	/// A pre-token that is in the vocabulary as a whole is that token,
 	/// whatever the merges make of it (`model.ignore_merges`).
 	pub ignore_merges: bool,
+	/// The pattern whose matches are the pre-tokens.
+	pub split: Option<String>,
+	/// The token that the post-processor puts in front of a text.
+	pub bos: Option<String>,
+}
+
+/// The pattern of a pre-tokenizer, or of the first in a sequence that has one.
+fn split(j: &J) -> Option<&str> {
+	if let Some(J::Arr(a)) = j.get("pretokenizers") {
+		return a.iter().find_map(split);
+	}
+	j.get("pattern")?.get("Regex")?.str()
+}
+
+/// The special token ahead of the text in a post-processor's template.
+fn bos(j: &J) -> Option<&str> {
+	match j.get("single")? {
+		J::Arr(a) => a.first()?.get("SpecialToken")?.get("id")?.str(),
+		_ => None,
+	}
 }
 
 pub fn load(path: &std::path::Path) -> Result<Hf, String> {
 	let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-	let j = parse(&text)?;
+	read(&parse(&text)?)
+}
+
+/// The parts of a parsed `tokenizer.json`.
+pub fn read(j: &J) -> Result<Hf, String> {
 	let model = j.get("model").ok_or("tokenizer.json: no model")?;
 	if model.get("type").and_then(J::str) != Some("BPE") {
 		return Err("tokenizer.json: only BPE models are supported".into());
@@ -278,5 +303,7 @@ pub fn load(path: &std::path::Path) -> Result<Hf, String> {
 		merges,
 		types,
 		ignore_merges: matches!(model.get("ignore_merges"), Some(J::Bool(true))),
+		split: j.get("pre_tokenizer").and_then(split).map(str::to_string),
+		bos: j.get("post_processor").and_then(bos).map(str::to_string),
 	})
 }

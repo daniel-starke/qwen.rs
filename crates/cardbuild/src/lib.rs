@@ -3,9 +3,11 @@
 //! and Qwen3.8-Flash-Next: [`qwen4`]; Qwen3.8-27B: `qwen35`. Besides the
 //! builds the crate holds the models' float references ([`refm`],
 //! [`flash::refm`]), their reference points ([`flash::refpts`]) and the map
-//! of the ternary 27B's GGUF (Loyal-6GB, [`loyal`]).
+//! of the ternary 27B's GGUF (Loyal-6GB, [`loyal`]). Muse-Glimmer-1.5-30B: [`muse`].
 
 pub mod cardfile;
+#[cfg(feature = "vulkan")]
+pub mod chains;
 pub mod filemap;
 pub mod flash;
 pub mod gptq;
@@ -14,6 +16,7 @@ pub mod gpu;
 pub mod half;
 pub mod la;
 pub mod loyal;
+pub mod muse;
 #[cfg(feature = "vulkan")]
 pub mod qwen35;
 pub mod qwen4;
@@ -27,6 +30,7 @@ use std::path::{Path, PathBuf};
 /// Qwen3.8-27B's name, as its build (`qwen35`) and the engine call it.
 pub const QWEN35_NAME: &str = "Qwen3.8-27B";
 pub const LOYAL_NAME: &str = "Loyal-6GB";
+pub const MUSE_NAME: &str = "Muse-Glimmer-1.5-30B";
 
 /// The calibration texts of every model's build: a stretch of source code and
 /// one of prose, agentic server code, public-domain poetry (English, German,
@@ -47,6 +51,20 @@ pub fn qwen4_calib() -> [&'static str; 7] {
 	]
 }
 
+/// Muse-Glimmer-1.5-30B's: the same texts, the chats in its own format.
+pub fn muse_calib() -> [&'static str; 7] {
+	let [base, code, poetry, mixed, ..] = qwen4_calib();
+	[
+		base,
+		code,
+		poetry,
+		mixed,
+		quant::packed_str!("muse_chat.txt"),
+		quant::packed_str!("muse_assist.txt"),
+		quant::packed_str!("muse_multi.txt"),
+	]
+}
+
 pub struct Options {
 	/// The BF16 checkpoint directory.
 	pub src: PathBuf,
@@ -56,8 +74,10 @@ pub struct Options {
 	/// Use the discrete GPU (a `vulkan` build; else the cores do everything,
 	/// the reference).
 	pub gpu: bool,
-	/// The checkpoint of the model's drafter (`qwen35`).
+	/// The checkpoint of the model's drafter (`qwen35`, `muse`).
 	pub drafter: Option<PathBuf>,
+	/// The card rests this long after each matrix of a layer and each layer (`qwen35`, `muse`).
+	pub pause: std::time::Duration,
 }
 
 impl Options {
@@ -68,6 +88,7 @@ impl Options {
 			steps: Vec::new(),
 			gpu: true,
 			drafter: None,
+			pause: std::time::Duration::ZERO,
 		}
 	}
 
@@ -90,7 +111,7 @@ pub struct Family {
 }
 
 /// The families [`build`] builds, in the order it asks them.
-pub const FAMILIES: [Family; 2] = [
+pub const FAMILIES: [Family; 3] = [
 	Family {
 		arch: "qwen4",
 		steps: &["emb", "ngram", "weights", "vis", "sets"],
@@ -106,6 +127,14 @@ pub const FAMILIES: [Family; 2] = [
 		matches: qwen35_matches,
 		sizes: |ck| refm::Dims::of(ck).map(|_| ()),
 		build: qwen35_build,
+	},
+	Family {
+		arch: "muse",
+		steps: &["emb", "weights", "vis", "sets"],
+		drafter: true,
+		matches: muse::is_model,
+		sizes: |ck| muse::Dims::of(ck).map(|_| ()),
+		build: muse_build,
 	},
 ];
 
@@ -123,6 +152,17 @@ fn qwen35_matches(ck: &st::Checkpoint) -> bool {
 fn qwen35_build(o: &Options, ck: &st::Checkpoint) -> Result<(), String> {
 	#[cfg(feature = "vulkan")]
 	return qwen35::build::build(o, ck);
+	#[cfg(not(feature = "vulkan"))]
+	return {
+		let _ = (o, ck);
+		Err("this build has no feature `vulkan`".into())
+	};
+}
+
+/// Muse-Glimmer-1.5-30B's, on the card only too.
+fn muse_build(o: &Options, ck: &st::Checkpoint) -> Result<(), String> {
+	#[cfg(feature = "vulkan")]
+	return muse::build::build(o, ck);
 	#[cfg(not(feature = "vulkan"))]
 	return {
 		let _ = (o, ck);
@@ -216,6 +256,13 @@ pub(crate) fn step_emb(o: &Options, ck: &st::Checkpoint) -> Result<(), String> {
 pub fn qwen35_calibration(ck: &st::Checkpoint) -> Result<Vec<Vec<u32>>, String> {
 	let tok = tokenizer::Tokenizer::from_hf_json(&ck.dir.join("tokenizer.json"))?;
 	Ok(qwen4::cal::pieces(&tok, &qwen4_calib()))
+}
+
+/// Muse-Glimmer-1.5-30B's: [`muse_calib`]'s in the same pieces, each text behind the token that a text
+/// begins with.
+pub fn muse_calibration(ck: &st::Checkpoint) -> Result<Vec<Vec<u32>>, String> {
+	let tok = tokenizer::Tokenizer::from_hf_json(&ck.dir.join("tokenizer.json"))?;
+	Ok(qwen4::cal::pieces(&tok, &muse_calib()))
 }
 
 /// Build what `o` asks for. Progress goes to stderr.

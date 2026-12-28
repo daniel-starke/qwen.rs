@@ -8,30 +8,6 @@
 //! placeholder would otherwise misalign every image in the prompt without
 //! any error.
 
-use tokenizer::Tokenizer;
-
-/// Control tokens the vision splice needs, resolved once against the vocab.
-pub struct VisionTokens {
-	pub start: u32,
-	pub end: u32,
-	pub pad: u32,
-}
-
-impl VisionTokens {
-	pub fn resolve(tok: &Tokenizer) -> Result<VisionTokens, String> {
-		let get = |s: &str| {
-			tok.token_id(s).ok_or_else(|| {
-				format!("tokenizer: this model has no {s} token, so it cannot take images")
-			})
-		};
-		Ok(VisionTokens {
-			start: get("<|vision_start|>")?,
-			end: get("<|vision_end|>")?,
-			pad: get("<|image_pad|>")?,
-		})
-	}
-}
-
 /// The `<|vision_start|>` + N x `<|image_pad|>` + `<|vision_end|>` run that
 /// stands in for one image in the rendered text.
 pub fn placeholder(tokens: usize) -> String {

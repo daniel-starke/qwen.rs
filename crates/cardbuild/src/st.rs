@@ -441,6 +441,24 @@ impl Checkpoint {
 		Ok(self.raw(name, Some((r0, r1)))?.0)
 	}
 
+	/// All bytes of tensor `name` behind those of `to`, whose room can serve for one tensor after the other.
+	pub fn append(&self, name: &str, to: &mut Vec<u8>) -> Result<(), String> {
+		let e = self.tensors.get(name);
+		let e = e.ok_or_else(|| format!("checkpoint: no tensor {name}"))?;
+		let path = &self.shards[e.shard];
+		let read = |to: &mut Vec<u8>| -> std::io::Result<u64> {
+			let mut f = std::fs::File::open(path)?;
+			f.seek(SeekFrom::Start(e.off))?;
+			to.reserve_exact(e.len as usize);
+			Ok(f.take(e.len).read_to_end(to)? as u64)
+		};
+		match read(to) {
+			Ok(n) if n == e.len => Ok(()),
+			Ok(n) => Err(format!("{}: {name} ends after {n} bytes", path.display())),
+			Err(x) => Err(format!("{}: {x}", path.display())),
+		}
+	}
+
 	/// All bytes of tensor `name` to `out`, read by several threads.
 	pub fn read_into(&self, name: &str, out: &mut [u8]) -> Result<(), String> {
 		const PART: usize = 16 << 20;

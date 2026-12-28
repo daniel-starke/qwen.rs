@@ -7,6 +7,10 @@
 //! first version sorted the whole vocabulary twice, 11 ms a token: at
 //! temperature > 0 that was ~40 % of a Flash-Next MTP step.)
 
+mod fed;
+
+pub use fed::{in_place, Fed};
+
 /// The sampling switches. `temperature` 0 is greedy; `top_k` 0, `top_p` 1 and
 /// `min_p` 0 disable their cut; the penalties apply to the tokens the caller
 /// passes as `prev` (the generated ones: see [`sample`]).
@@ -360,6 +364,9 @@ pub struct Coupling {
 	pub params: SampleParams,
 }
 
+/// How much [`Coupling::lean`] trusts the noise.
+const LEAN: f32 = 1.5;
+
 impl Coupling {
 	/// The Gumbel variable of token `id` at absolute position `pos`.
 	pub fn gumbel(&self, pos: u64, id: u32) -> f32 {
@@ -381,6 +388,21 @@ impl Coupling {
 		match kept(&q, &self.params) {
 			Kept::Argmax(i) => id(i),
 			Kept::Set(s, w) => id(s[gumbel_max(&s, &w, |i| self.gumbel(pos, id(i)))].1),
+		}
+	}
+
+	/// Makes of the logits of the candidates `c` at `pos` others whose softmax is about how likely the sampler
+	/// draws each, given the noise: the largest of `ln w + g` most of all, as sharply as [`LEAN`] says, since the
+	/// drafter's distribution is not quite the model's. Those that the truncations leave out come last.
+	pub fn lean(&self, c: &mut [(f32, u32)], pos: u64) {
+		let q: Vec<f32> = c.iter().map(|c| c.0).collect();
+		let Kept::Set(s, w) = kept(&q, &self.params) else {
+			return;
+		};
+		c.iter_mut().for_each(|c| c.0 -= 1e3);
+		for ((_, i), w) in s.iter().zip(&w) {
+			let c = &mut c[*i as usize];
+			c.0 = LEAN * (w.ln() + self.gumbel(pos, c.1));
 		}
 	}
 

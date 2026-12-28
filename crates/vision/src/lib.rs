@@ -29,23 +29,28 @@
 pub mod linalg;
 pub mod preprocess;
 pub mod prompt;
+pub mod rules;
 #[cfg(test)]
 mod tests;
 pub mod tower;
 
 pub use preprocess::{patch_positions, patchify, smart_resize, Grid};
-pub use prompt::{placeholder, VisionTokens};
+pub use prompt::placeholder;
+pub use rules::Rules;
 
 /// Default cap on how many merged tokens one image may occupy. 1024 tokens is
 /// a 1024x1024-ish image; the tower is O(n^2) in patches, so this is the knob
 /// that decides whether an image costs a second or a minute.
+/// A tower's own limit takes its place, if its file names one.
 pub const DEFAULT_MAX_TOKENS: usize = 1024;
 /// Floor, so a thumbnail is still upscaled to something the tower can use.
 pub const DEFAULT_MIN_TOKENS: usize = 4;
 
 /// Hyperparameters read from the mmproj's `clip.*` metadata.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct VisionConfig {
+	/// how its images are prepared
+	pub rules: Rules,
 	pub image_size: usize,
 	pub patch_size: usize,
 	pub n_embd: usize,

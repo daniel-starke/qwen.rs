@@ -330,9 +330,18 @@ mod run {
 						_ if has("tn_gemm") && at(5) == 1152 => {
 							(at(3), at(0) * at(2) / 2, at(1), 1024)
 						}
-						_ if has("tn_gemv") && at(4) == 1152 => (1, 16 * at(2), at(1), 8),
+						// (the sixth constant: positions, 8 or 16)
+						_ if has("tn_gemv") && at(4) == 1152 => (
+							1,
+							16 * at(2),
+							at(1),
+							f.spec.get(5).map_or(8, |&n| n as usize),
+						),
 						_ if has("mulh") => (4, 256, at(0), up),
-						_ if has("pl_gemm") => (at(1), 64 * at(3), at(0), up),
+						// (positions / 8, blocks of 16 rows)
+						_ if has("pl_gemmf") => (1, 16 * at(3), at(0), 8 * at(1)),
+						_ if has("pl_gemv") => (1, at(4) * at(0) / 32, at(1), at(2)),
+						_ if has("pl_gemm") => (at(1), 64 * at(2), at(0), up),
 						_ if has("gemm_") && at(4) <= 4 => (at(3), at(0) * at(2) / 2, at(1), up),
 						_ => (0, 1, 0, 0),
 					};
@@ -363,11 +372,17 @@ mod run {
 						let a = [x32.addr, wh.addr, y.addr];
 						let g = [16, rows / 256, n.div_ceil(16 * 64)];
 						(card::push(&a, &[rows as u32, n as u32]), g)
+					} else if has("pl_gemmf") || has("pl_gemv") {
+						let a = [w.addr, rs.addr, x.addr, ts.addr, y.addr];
+						(card::push(&a, &r), [rows / wg, 1, 1])
 					} else if has("pl_") {
 						let a = [w.addr, rs.addr, x.addr, ts.addr, y.addr];
+						// (the fourth constant: workgroups of rows that go over all positions at a time)
+						let g = rows / (64 * at(2));
+						let run = f.spec.get(3).map_or(g, |v| (*v as usize).min(g));
 						(
 							card::push(&a, &r),
-							[rows / (64 * at(3)), n.div_ceil(16 * at(1)), 1],
+							[run, n.div_ceil(16 * at(1)), g.div_ceil(run)],
 						)
 					} else {
 						let w = if has("gemm_ws") { wh } else { w };

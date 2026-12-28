@@ -132,6 +132,7 @@ pub fn open(path: &Path, gpu: Option<&str>) -> Result<Files, String> {
 		layers.push(Layer {
 			file: Dense::made(&card, path, t)?,
 			small: None,
+			fine: None,
 		});
 	}
 	let head = vec![
@@ -146,7 +147,7 @@ pub fn open(path: &Path, gpu: Option<&str>) -> Result<Files, String> {
 	Ok(Files {
 		head: Dense::made(&card, path, head)?,
 		card,
-		d,
+		d: d.into(),
 		visits: (0..layers.len()).collect(),
 		looped: None,
 		layers,

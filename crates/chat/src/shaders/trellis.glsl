@@ -21,6 +21,14 @@ uint pair(uint v) {
 uint four(uint p, uint q) {
     return ((((p << 5u) & 0x60606060u) ^ ((q >> 1u) & 0x7F7F7F7Fu)) + (((p << 3u) & 0x78787878u) ^ ((q << 2u) & 0x7C7C7C7Cu))) ^ 0x80808080u;
 }
+// The levels of the codes `a`, which `b` follow: those of the even columns, of the odd ones.
+void levels(uvec4 a, uvec4 b, out uvec4 lo, out uvec4 hi) {
+    uvec4 m = ((a >> 4u) & 0x0F0F0F0Fu) | ((b << 4u) & 0xF0F0F0F0u);
+    [[unroll]] for (uint q = 0u; q < 4u; q++) {
+        lo[q] = four(a[q], m[q]);
+        hi[q] = four(m[q], b[q]);
+    }
+}
 // The product of 32 weights, the codes `v` followed by `n`, with the even and the odd int8 elements.
 int product(uvec4 v, uvec4 n, uvec4 xe, uvec4 xo) {
     int s = 0;

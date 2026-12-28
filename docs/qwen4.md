@@ -70,9 +70,11 @@ runs today.
 | Prompt | Prefill | Decode without drafts | Decode with drafts | Tokens a call |
 |---|---|---|---|---|
 | 66 tokens | (too short to time) | 157 to 159 tokens/s, 0.92 to 0.93 tokens/J | **252 to 263**, 1.27 to 1.37 | 2.3 |
-| 19101 tokens | 8070 to 8080 tokens/s, 27 tokens/J | 161, 0.88 | **250**, 1.24 to 1.27 | 2.3 |
-| 80840 tokens | 7990, 25 | 152 to 153, 0.80 to 0.84 | **252 to 254**, 1.25 to 1.28 | 2.6 |
-| 283754 tokens (prefill: 375258) | 7350, 23 | 140 to 142, 0.78 to 0.79 | **207**, 1.07 to 1.08 | 2.2 |
+| 19101 tokens | 11200 tokens/s, 33 to 36 tokens/J | 153, 0.85 to 0.89 | **254**, 1.31 | 2.4 |
+| 80840 tokens | 11400, 36 | 149, 0.84 to 0.86 | **250**, 1.24 to 1.33 | 2.4 |
+| 283754 tokens | 10760, 31 to 33 | 142, 0.81 | **229**, 1.16 | 2.4 |
+
+(The last two rows' prefill was measured on prompts of 75543 and 269414 tokens.)
 
 **The profile** (`profiles/qwen4-35b-a3b.profile`, `qcli model.card --tune-profile OUT`, 4 minutes) sets the drafts by
 thinking mode and depth from a coding agent's conversation of short replies: without thinking 5 MTP drafts at most
@@ -92,7 +94,7 @@ they are.
 | **weights** | | **17.7** |
 | delta-net states | f32 | 0.06 |
 | pooled indexer keys at 1048576 tokens, MTP included | int8 | 0.35 |
-| keys and values at 1048576 tokens, MTP included | f16 | 22 |
+| keys and values at 1048576 tokens, MTP included | int8, an f32 scale per row and head | 11.2 |
 | token embedding | f16 | 0.9 |
 
 Three consequences:
@@ -103,7 +105,7 @@ Three consequences:
    About 4 GiB of them stay in RAM.
 2. **Keys and values live in RAM** at long contexts. The indexer makes that
    workable: only its pooled keys are scanned in full, and they fit in VRAM.
-   A decoded token then needs 2048 selected positions per layer, 40 MiB over
+   A decoded token then needs 2048 selected positions per layer, 20 MiB over
    10 layers, instead of all keys and values.
 3. **A decoded token reads few bytes**: 0.5 GB of routed experts, 1.8 GB of
    dense weights and 0.5 GB of output head.
@@ -152,8 +154,8 @@ faster on the card ("Images").
 
 **VRAM is planned by the order of allocation.** The dense parts come first, 2.4 GiB with the
 MTP layer and the output head. What else the engine keeps in VRAM follows. The experts'
-slots take the rest, less 512 MiB (`QWEN_VRAM_RESERVE_MB`): 11.2 of 15.4 GiB for a context of 3220
-tokens, 10.1 GiB for one of 262144, 8.25 GiB for the full 1048576.
+slots take the rest, less 512 MiB (`QWEN_VRAM_RESERVE_MB`): 11.1 of 15.4 GiB for a context of 3220
+tokens, 10.4 GiB for one of 262144, 9.3 GiB for the full 1048576.
 `QWEN_VRAM_CAP_MB` lowers the limit of 15.5 GiB. With too little VRAM for any slot all experts
 are read from RAM, and the model still loads.
 
@@ -237,10 +239,10 @@ Time of the 40 layers without routed experts and output head, at the end of 2048
 
 | Positions a call | 1 | 8 | 64 | 256 | 1024 |
 |---|---|---|---|---|---|
-| all layers | 5.4 ms | 10.5 ms | 22 ms | 42 ms | 115 ms |
-| a position | 5.4 ms | 1.3 ms | 0.35 ms | 0.16 ms | 0.11 ms |
+| all layers | 6.8 ms | 10.2 ms | 17 ms | 22 ms | 52 ms |
+| a position | 6.8 ms | 1.3 ms | 0.26 ms | 0.09 ms | 0.05 ms |
 
-In a call of 1024 the attention itself takes 28 % and the recurrence 15 %. One position is
+(Each step is timed by itself, which costs calls of a few positions about 1 ms.) In a call of 1024 the attention itself takes 6 % and the recurrence 4 %. One position is
 some 20 steps a layer that wait for each other, most of 4 to 10 us.
 
 ```
@@ -278,9 +280,9 @@ build computed on the host:
 
 | Mean KL, top-1 | Card, one position a call | Host |
 |---|---|---|
-| **code (`long`)** | **0.0196, 95.6 %** | **0.0222, 95.9 %** |
-| chat | 0.0179, 95.5 % | 0.0166, 95.6 % |
-| multilingual | 0.0595, 90.3 % | 0.0565, 90.3 % |
+| **code (`long`)** | **0.0208, 96.1 %** | **0.0222, 95.9 %** |
+| chat | 0.0182, 95.9 % | 0.0166, 95.6 % |
+| multilingual | 0.0594, 90.0 % | 0.0565, 90.3 % |
 
 **The decode path passes the accuracy gate**, which is on code.
 
@@ -314,13 +316,18 @@ for all its positions.
   rows (an expert's rows padded to 32 from 512 positions on), the grids of the dispatches. A tile's
   workgroup stages its activations in shared memory for its four subgroups, as do the dense
   products (int8 ones in tiles of 128 positions, the hyper-connections' f16 ones of 64, fewer where a piece is short). So the host sends all layers ahead and waits only for the end.
-- **Missing experts pass through slots** borrowed from the experts unused for longest. From 320
+- **Missing experts pass through slots** borrowed from the experts unused for longest. From 1024
   tokens on, the transfer queue uploads all that a layer lacks while the layer before computes, into
-  two sets of slots in turns. With fewer tokens a kernel copies those the layer's router
-  chose, into one set. From 128 tokens on the transfer queue still uploads the 48 of a layer's missing
-  experts that the calibration used most, into two sets, and the kernel copies what the router chose of
-  the others (`QWEN_PREFILL_EARLY=N`: N instead of 48, 0 = the kernel copies all). With most of the experts in RAM
-  these are half of a layer's, up to 1024 tokens.
+  two sets of slots in turns. With fewer than 64 a kernel copies those the layer's router
+  chose, into one set. Between the two the transfer queue uploads some of a layer's missing
+  experts, into two sets, and the kernel copies what the router chose of the others: `18 + 2.2 sqrt(tokens)` of them,
+  35 a layer at 64 tokens, 42 at 128, 67 at 512, as many as the bus takes while the card computes
+  (`QWEN_PREFILL_EARLY=N`: N instead, 0 = the kernel copies all). With most of the experts in RAM
+  these are half of a layer's, from 128 tokens on.
+- **Which ones: those that the text before used most**, each use fading by half in 2300 positions
+  (`Recent::likely`; at first the calibration's order). Of the experts that a prompt of 128 tokens takes from RAM, the first 42 a layer in this order
+  hold 84 %, in the calibration's 74, and the first 16 48 % instead of 32. The score that decides who stays in VRAM fades by half in 23 positions and says less about
+  those that have left it.
 - **With fewer slots than a layer needs** it takes several rounds: the experts of a round are uploaded while the round before
   computes, and each round has a table of its own with the others' addresses left out. Below 64 slots the rounds read 64 experts each
   from RAM in place. Without rounds a layer is one job of 0.1 s and more, in which the desktop stands still.
@@ -328,35 +335,35 @@ for all its positions.
   experts in VRAM, takes ~90 ms whatever the length, while the card computes 16 to 256 tokens in 41 to 78
   ms. The kernel's copies leave no waits (the wall time is the card's), but they run at ~26 GB/s, the rate at
   which the card reads host memory, against the transfer queue's 46-51: 22 % of the card's time at 16
-  tokens, 38 % at 256. Loading all of a copy's words before storing them did not change that rate. The
-  missing experts are the rarely used ones, so the calibration's ranking predicts poorly which of them a
-  short prompt takes: uploading some ahead pays from about 128 tokens on.
+  tokens, 38 % at 256. Loading all of a copy's words before storing them did not change that rate. So every expert
+  that is uploaded ahead and then chosen saves time, until the uploads take longer than the card.
 - **Decode goes on with what is in VRAM then**, in the order of the prompt's last use. Giving it the experts that
   decoding the prompt would have left costs 35 to 50 ms before the second token and
   is no faster after 256, with 11.4 or 5 GiB of experts in VRAM.
 - **N-gram rows** are read from the mapped table while layer 0 computes, those of the next piece while
   this one does. The 32768 rows of 2048 tokens take 30 ms from the NVMe and 1 ms from the file cache.
 
-Prompts cut from the deep text, each from another place, with the n-gram rows in the file cache:
+Prompts from all over the deep text, the same ones for every way, with the n-gram rows in the file cache:
 
-| Tokens | Uploaded ahead | Fetched by the card | 48 a layer ahead, the rest fetched | 8 positions a call |
+| Tokens | Uploaded ahead | Fetched by the card | Some ahead, the rest fetched | 8 positions a call |
 |---|---|---|---|---|
-| 16 | 94 ms | 34 ms | | **32 ms** |
-| 64 | 97 ms | **56 ms** | | 91 ms |
-| 128 | 91 ms | 69 ms | **69 ms** | 244 ms |
-| 192 | 93 ms | 87 ms | **82 ms** | 371 ms |
-| 256 | 93 ms | 96 ms | **84 ms** | 472 ms |
-| 384 | **98 ms** | 132 ms | | 713 ms |
-| 512 | **105 ms** | 159 ms | | 661 ms |
-| 1024 | **152 ms** | 239 ms | | 2000 ms |
-| 2048 | **239 ms**, 8560 tokens/s | 374 ms | | 2618 ms |
+| 16 | 95 ms | 29 ms | | **22 ms** |
+| 64 | 95 ms | 51 ms | **53 ms** | 86 ms |
+| 128 | 96 ms | 74 ms | **62 ms** | 177 ms |
+| 192 | 97 ms | 96 ms | **70 ms** | 263 ms |
+| 256 | 97 ms | 113 ms | **76 ms** | 386 ms |
+| 384 | 98 ms | 137 ms | **85 ms** | 557 ms |
+| 512 | 99 ms | 157 ms | **90 ms** | 704 ms |
+| 1024 | **113 ms** | 217 ms | | 1340 ms |
+| 2048 | **186 ms**, 11000 tokens/s | 314 ms | | 2820 ms |
 
-(bold: what the engine does.)
+(bold: what the engine does.) Where the subject changes from prompt to prompt (code, chat, other languages by
+turns), 64 tokens take 64 ms, 128 74, 256 85 and 384 92.
 
 With `qcli`, a chat prompt of 1984 tokens takes 0.34 s with its n-gram rows on disk: 5900 tokens/s and 23
 to 27 tokens/J. The card is busy for 99 % of the time once the rows are there.
 
-Larger pieces serve long prompts: 1024, 2048 and 4096 positions a piece reach 5000, 6050 and 6450 tokens/s
+Larger pieces serve long prompts: 1024, 2048 and 4096 positions a piece reach 7000, 9700 and 11400 tokens/s
 at 65536 positions.
 
 Accuracy of the engine on the whole texts in pieces of 4096, against the same build computed on the
@@ -364,15 +371,15 @@ host (in pieces of 1024, its largest):
 
 | Mean KL, top-1 | Card | Host |
 |---|---|---|
-| **code (`long`)** | **0.0236, 95.8 %** | **0.0238, 96.1 %** |
-| chat | 0.0186, 95.4 % | 0.0175, 95.7 % |
-| multilingual | 0.0593, 89.9 % | 0.0587, 90.2 % |
+| **code (`long`)** | **0.0241, 95.9 %** | **0.0238, 96.1 %** |
+| chat | 0.0177, 95.5 % | 0.0175, 95.7 % |
+| multilingual | 0.0608, 90.0 % | 0.0587, 90.2 % |
 
 **The prefill path passes the accuracy gate**, which is on code.
 
 **Prefill and decode continue each other's state.** Pieces of 2048 give the same result to the last digit as
-pieces of 4096. On the first 2048 positions of the code text, where one piece gives 0.0308, 1024 positions as a piece and 1024 one by one give 0.0298 on code, between the two alone, pieces and calls
-of 1200, 1, 300, 8, 64 and 3 in turns 0.0313. The accuracy with limits of 9000, 5000 and 2800 MB is the same to the last
+pieces of 4096. On the first 2048 positions of the code text, where one piece gives 0.0296 and one by one 0.0244, 1024 positions as a piece and 1024 one by one give 0.0289, pieces and calls
+of 1200, 1, 300, 8, 64 and 3 in turns 0.0290. The accuracy with limits of 9000, 5000 and 2800 MB is the same to the last
 digit, the generated text the same byte for byte, also beside an application that takes 8 GB. The prompt of 1984 tokens then takes:
 
 | Limit for the process | Time |
@@ -392,61 +399,67 @@ q4layers OUT/model.card REF deep 32768 64,512,2048 prefill    # the table of tim
 blocks, then the 512 best of each query, in ascending order. Of equal scores the first blocks win,
 so the same input always gives the same bits. Its keys, 132 bytes a block, stay in VRAM.
 
-**Keys and values** take 22.5 KB a position with the MTP layer's, 22 GiB at 1048576. A context of up to 32768 tokens
-(`QWEN_KV_VRAM`) keeps them in VRAM. A longer one has them in RAM, and the card writes each new
-position there itself. Prefill and decode then read them in different ways, because they need different amounts:
+**Keys and values** are int8 with a scale per row and head (`kv.glsl`), 11.4 KB a position with the MTP layer's, 11.2 GiB at 1048576. A
+context of up to 32768 tokens (`QWEN_KV_VRAM`) keeps them in VRAM. A longer one has them in RAM: the card writes each new
+position to VRAM and copies the blocks it touched to RAM itself. Prefill and decode then read them in different ways, because they need different amounts:
 
 - **Prefill uploads the whole layer.** 1024 queries of the deep text choose 4100 to 4800 of the ~5200 blocks
   before the last 1024, so selecting would save little. The copy queue brings an attention
   layer's keys and values while the three delta-net layers before it compute, a third of them with each
   layer's experts: in one piece they would hold up the next layer's experts in the same queue. All
-  layers share the room, 2 GiB at 1048576 positions.
+  layers share the room, 1 GiB at 1048576 positions.
 - **Prefill's attention takes two neighbouring queries a workgroup** (`att_uni.glsl`, `att_t.glsl`): a first
   step merges their block lists into one, ascending, with a bit for each query that reads a block, and the
-  attention goes through it in parts of 256 keys with a running maximum, so that each key and value is loaded
+  attention goes through it in parts of 64 keys with a running maximum, so that each key and value is loaded
   once for both. Two queries read 580 to 700 blocks together where each reads 513, four 670 to 970 (from 8192
-  to 32768 positions): with four the extra blocks cost more than the shared loads save past ~16k positions. A
-  query at a time loaded every key for itself and was bound by those loads, not by VRAM; two take 57 % off
-  the attention's time at 4096 positions and 47 % at 32768, 11 to 16 % of a piece. `QWEN_ATT_TILE`
-  (1, 2 or 4) sets how many.
+  to 32768 positions): with four the extra blocks cost more than the shared loads save past ~16k positions.
+- **All its products are int8**: queries with a scale per row (`heads.glsl` with `-DQ8`), so the scores are exact integers, and
+  the weights of a part, times the values' scales, as 16 bits of the query's largest one there, in two matrices of bytes. It is
+  within 2e-5 of the same sums on the host; with 8 bits a weight it was 5e-3 off, since the many small weights beside a large one were lost.
+  The orders of dimensions, keys and value columns in the matrices are those in which a lane's elements are neighbours in memory.
+  It takes 6 % of a piece.
 - **Decode reads the last 1024 blocks from a ring in VRAM and older ones from a cache** of 4096 blocks a layer.
-  A block that is in neither is read from RAM in place, 0.25 us. Beside the steps after the
+  A block that is in neither is read from RAM in place. Beside the steps after the
   attention, the card gives those blocks slots itself, by a clock: its hand passes the slots
   used since it was there last and takes the others. The host has no part in it. Simulated on the deep text, a query misses 1 to 4
   blocks; with 2048 slots 9 to 19, with 1024 19 to 40.
 
 The deep text repeated up to 1048576 tokens, in pieces of 4096, with 64 tokens one by one at
-each length. The context is laid out for all of it from the start, which leaves 8.25 GiB for experts:
+each length. The context is laid out for all of it from the start, which leaves 9.3 GiB for experts:
 
 | Positions | Prefill, last piece | One token on the card |
 |---|---|---|
-| 4096 | 7940 tokens/s | 6.4 ms |
-| 32768 | 7970 tokens/s | 6.4 ms |
-| 131072 | 7620 tokens/s | 6.5 ms |
-| 262144 | 7240 tokens/s | 6.8 ms |
-| 524288 | 6460 tokens/s | 6.9 ms |
-| 1048576 | 4440 tokens/s | 7.6 ms |
+| 4096 | 9730 tokens/s | 6.1 ms |
+| 32768 | 11110 tokens/s | 6.1 ms |
+| 131072 | 10940 tokens/s | 6.3 ms |
+| 262144 | 10310 tokens/s | 6.5 ms |
+| 524288 | 9180 tokens/s | 6.7 ms |
+| 1048576 | 6800 tokens/s | 7.3 ms |
 
-All of it takes 176 s. In a context of 262144 positions, which leaves more room for experts, prefill is 4 to 5 %
+All of it takes 121 s. In a context of 262144 positions, which leaves more room for experts, prefill is up to 2 %
 faster at the same depth (on the deep text). The first token after a prefill, when the cache is empty, takes 1.2 to 3.2 ms longer.
 
-**The bus limits prefill towards the full context.** From about 600000 positions on (computed), the keys and values of a layer and
-the missing experts of four layers take longer to upload than those layers compute. At 1048576 positions the card computes for
-0.81 of the 0.98 s a piece takes.
+**The bus limits prefill only near the full context.** The keys and values of a layer and the missing experts of four layers
+are uploaded while those layers compute: up to 524288 positions the card computes for 99 % of the time a piece takes, at 1048576 for 0.52 of 0.59 s.
 
-**Memory in that run**, as Windows counts it: at most 14.5 GiB of VRAM, where 15.5 are allowed, and 37.5 GiB of
-shared memory, which are the experts, keys and values in RAM. The process has 51 GiB of RAM in use. When Windows lowers its
+**Memory in that run**, as Windows counts it: at most 14.4 GiB of VRAM, where 15.5 are allowed, and 26.6 GiB of
+shared memory, which are the experts, keys and values in RAM. The process has 29 GiB of RAM in use. When Windows lowers its
 grant during the run, the engine gives slots back.
 
-With `qcli`, a prompt of 19101 tokens takes 2.36 s (8070 to 8080 tokens/s, 27 tokens/J), and 600 greedy tokens follow at
-157 tokens/s, 229 with drafts. After a prompt of 1033747 tokens the 155 tokens of the answer come at 84 tokens/s. It had to quote two
+With `qcli`, a prompt of 19101 tokens takes 1.71 s (11200 tokens/s, 33 to 36 tokens/J), and 600 greedy tokens follow at
+153 tokens/s, 254 with drafts. After a prompt of 1033747 tokens the 155 tokens of the answer come at 84 tokens/s. It had to quote two
 sentences hidden at 7 % and 62 % of the prompt and to name the file that defines a certain structure. All three were right.
 
 **Where keys, values and experts are changes no bit of the result.** The logits at 262144 positions are the same with all of them in
 VRAM, which leaves room for 5.6 GiB of experts and makes a token 2.3 ms slower. So are they with limits of
-9000, 5000 and 2800 MB for the process, checked up to 12288 positions, and at 1048576 with 9000 MB (2.2 GiB of experts), where
-all of it takes 240 s and a token about 14 ms. The text `qcli` writes after 18367 tokens is the same byte for byte with the last two.
-The parts other than experts take 3.7 GiB then, and 6.1 GiB in the full context, so a limit below that is not kept.
+9000, 5000 and 2800 MB for the process, checked up to 12288 positions, and at 1048576 with 9000 MB (3.2 GiB of experts), where
+a token takes about 10 ms. The text `qcli` writes after 18367 tokens is the same byte for byte with the last two.
+The parts other than experts take 3.5 GiB then, and 5.1 GiB in the full context, so a limit below that is not kept.
+
+**int8 costs no accuracy that can be told from noise**, at depth neither. Position by position the KL to BF16 differs from that with keys and values in f16
+by 0.0004 +- 0.0006 on code, -0.0004 +- 0.0003 on chat and -0.0001 +- 0.0006 on multilingual text in prefill, and by 0.0004, -0.0002 and 0.0003 one
+position a call. After 245760 tokens of source code the next 16383 have a mean loss of 0.5859 with int8 and 0.5857 with f16, after the nearest 16384 alone 0.7196
+and 0.7200. The figures by depth that follow were measured with f16.
 
 **Accuracy at depth.** The whole deep text in pieces of 4096 has a KL of 0.0328 and 93.9 % top-1. That is the build,
 not the engine: on its first 8192 positions, documentation and harder than the rest, the card has 0.0402 and 91.6 %, the host
@@ -468,7 +481,7 @@ checks go up to the full context:
 
 - **The attention itself.** The host recomputes what the last attention layer did for single queries, in f64, from the same
   keys and values. At each length of the table above the int8 codes differ by at most one step, at most 14 of the 4096 blocks that 8 queries choose are
-  others, all within one f16 rounding step of the limit, and the result differs by at most 4e-5 in pieces and 2e-7 for
+  others, all within one f16 rounding step of the limit, and the result differs by at most 1.3e-4 in pieces (the f16 rounding of the largest weights) and 2e-7 for
   one position.
 - **What the context is worth.** The last 16383 tokens of the text, predicted after all that comes before them or after the nearest 16384
   tokens only:
@@ -556,16 +569,16 @@ The context is 262144 tokens unless `--ctx` says otherwise, up to 1048576. One r
 thinking and the prefix cache are those of every engine ([server.md](server.md)).
 
 **A state** (`Engine::snapshot`, `layers/keys/saved.rs`) has two parts: 67 MB that cannot be cut (recurrences, rows before for the
-convolutions, the last position's streams), and 23 MB per 1024 positions of keys, values and index codes, the MTP
+convolutions, the last position's streams), and 12 MB per 1024 positions of keys, values and index codes, the MTP
 layer's included. The second part is in chunks of 1024 positions that
 never change once they are full. All states of a conversation share them, and a chunk that is still where the card reads it is
 copied in neither direction. The bus is all a restore costs:
 
 | | Save | Restore, same conversation | Restore after another one |
 |---|---|---|---|
-| 10459 tokens | 19 ms | 5 ms | 26 ms |
-| 31227 tokens | 40 ms | 6 ms | 63 ms |
-| 260603 tokens | 14 ms (330 for 130301 new ones) | 8 ms | 242 ms |
+| 10459 tokens, 190 MB | 18 ms | 6 ms | 24 ms |
+| 31227 tokens, 435 MB | 41 ms | 5 ms | 38 to 55 ms |
+| 260603 tokens, 3.1 GB | 7 ms (338 for 130301 new ones) | 8 ms | 199 ms |
 
 **Restoring is exact**: what follows has the same logits bit by bit, with keys and values in VRAM or in RAM, with a limit of
 5000 MB for the process, and from disk in a server with another `--ctx`.
@@ -852,10 +865,16 @@ So decode does not swap: the host cannot know of a miss without stopping the car
 each layer, which costs more than the misses. With the ~95 % of "Expert use" in
 VRAM, ~16 experts a token miss, 0.45 ms in place.
 
-**Delta-net recurrence** (32 heads, f32 states): 20 us a token over the 30
-layers in prefill, 6 us a layer for one or two tokens, 10 us for eight. A subgroup
+**Delta-net recurrence** (32 heads, f32 states), step by step: 20 us a token over the 30
+layers for 1024 positions, 6 us a layer for one or two tokens, 10 us for eight. A subgroup
 keeps 4 columns of a state in registers for the whole piece. Loading the next
 position's inputs while the current one computes saves 26 %.
+
+Prefill takes blocks of 16 positions as matrices instead (`recur_inv.glsl`, `recur_big.glsl`), 2 us a token. Within a block the
+updates are a triangular system that depends on keys, queries and rates alone, so a first step inverts those of all blocks
+at once; a second goes through the blocks with 26 products of 16 x 16 tiles each. States and sums are f32, factors f16. A layer's error
+against BF16 is that of the steps. The bits are others, so calls of up to 8 positions, which must have the same bits in any size, keep the steps.
+The convolution before it takes 16 positions a lane (`conv_big.glsl`), so that it loads a row once and not for each of the four that read it: a quarter of the time.
 
 **Attention** over the 512 selected blocks and the incomplete one:
 
@@ -868,7 +887,7 @@ position's inputs while the current one computes saves 26 %.
 | one query, all blocks in RAM | 160-170 us a layer |
 
 Prefill uses a cooperative matrix kernel for two queries a workgroup ("Long
-contexts"). For one query that leaves the card idle, and three steps of many
+contexts"), 5 us a token. For one query that leaves the card idle, and three steps of many
 small workgroups take less than half the time.
 
 **Block indexer**, int8 scores and the exact 512 best:
@@ -885,7 +904,7 @@ had chosen, on average (four layers looked at). From position 16384 on, only a q
 to a third of the selected blocks lie in the last 1024 positions, and about half
 in the last 4096. So keys and values in RAM need a
 cache of recently selected blocks in VRAM, not only a window of recent
-positions. A block is 8 KB.
+positions. A block is 4.2 KB.
 
 **Sums**, computed from these rows and the rates above: a prefill token in
 pieces of 4096 takes ~75 us for experts, recurrence and attention at 32768
@@ -1124,6 +1143,15 @@ the blocks: with the tanh form the output is 1.2 % off.
   statistics of all tokens, down has its expert's own. Files with int4 experts still load.
 - **Dense matrices and output head**: int8, one scale per row, GPTQ (the head and the
   hyper-connections' first matrices are rounded to nearest). The router stays as it is.
+- **The hyper-connections' first matrices are balanced** (`weights::matrices`): every column is divided by its largest weight, relative to the mean of these. The norm before the matrix
+  takes that up in its weights, the injection weights and the mix (`NAME.gain` in the file), which read the normed streams too, take it back, so in float nothing changes. In int8 a few columns with large weights would
+  set the scales of all rows. It halves the error of the matrix's output on Qwen3.8-Flash-Next ([flash-next.md](flash-next.md) "Precisions"). `--card-build` does it for both models. Files without gains still load. Those with
+  gains name their format `...-balanced`, so that a program that does not know them refuses them.
+- **The attention's keys are prepared for int8** on the calibration texts. What a channel is on average is taken off before the rounding (`attn.k_mean`): the same offset for all keys does not change a softmax. Not for the 64 rotated
+  channels, whose average turns with the position. Then each channel is divided by its root mean square to the power 0.625, which the norms' weights of keys and queries carry. The error of the scores falls by 14 % in the
+  layers of Qwen3.8-Flash-Next and to a 26th in its MTP layer, where two nearly constant channels are 60 and 90 times as large as the others.
+- **Neither changes the accuracy of Qwen4-35B-A3B**: on code, averaged over four ways to flip the last bits of the embeddings, 0.0236 with them and 0.0240 without in prefill, 0.0235 both in calls of 8; its MTP layer has 0.0013 instead of 0.0016. Other figures of this document
+  are of a build without them.
 - **Basis**: every matrix is stored for the Hadamard transform of its whole input, but
   the hyper-connections' first ones. An input whose width is no power of two is transformed
   in blocks of the largest one that divides it.
@@ -1171,13 +1199,13 @@ n-gram part runs on one core.
 
 **Accuracy of the build**, run from its own files on the host and in the engine on the card (mean KL divergence and
 top-1 agreement with BF16; prefill in pieces of 4096, decode in calls of up to 8 positions, which give the same bits as one; the
-host decodes with float inputs for the dense matrices, the card with int8 ones):
+host decodes with float inputs for the dense matrices, the card with int8 ones, and has float keys and values, the card int8 ones):
 
 | Text | Prefill, host | Prefill, card | Decode, host | Decode, card |
 |---|---|---|---|---|
-| **code (`long`)** | **0.0238, 96.1 %** | **0.0237, 95.8 %** | **0.0222, 95.9 %** | **0.0196, 95.6 %** |
-| chat | 0.0175, 95.7 % | 0.0186, 95.4 % | 0.0166, 95.6 % | 0.0179, 95.5 % |
-| multilingual | 0.0587, 90.2 % | 0.0593, 89.9 % | 0.0565, 90.3 % | 0.0595, 90.3 % |
+| **code (`long`)** | **0.0238, 96.1 %** | **0.0236, 95.6 %** | **0.0222, 95.9 %** | **0.0208, 96.1 %** |
+| chat | 0.0175, 95.7 % | 0.0181, 95.5 % | 0.0166, 95.6 % | 0.0182, 95.9 % |
+| multilingual | 0.0587, 90.2 % | 0.0590, 90.4 % | 0.0565, 90.3 % | 0.0594, 90.0 % |
 
 Code passes the gate in both phases, and so would chat; multilingual text misses it, with a third less KL than int4.
 All 41 layers are within their limits. The MTP layer on the reference's streams has 0.0025 on code, so nearly all of
@@ -1553,4 +1581,4 @@ penalty of 1.5.
 ## Open points
 
 - How much a full context adds to the prefix cache: a state at 1048576 tokens
-  holds ~22 GiB of keys and values.
+  holds ~11 GiB of keys and values.

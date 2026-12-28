@@ -20,6 +20,8 @@ const COSTS: Costs = Costs {
 	each: 1.7,
 	draft: 1.0,
 	drafts: 0.0,
+	most: FEW,
+	beyond: [0.0, 1.0],
 };
 
 /// The entry of [`Layers::set_pos`] for the MTP layer.
@@ -291,6 +293,19 @@ pub(crate) struct Costs {
 	pub draft: f64,
 	/// of all drafts for a call together, however many are kept
 	pub drafts: f64,
+	/// positions of a call at most
+	pub most: usize,
+	/// what a call of more than [`FEW`] positions, whose matrix kernels are others, takes longer while nothing
+	/// was measured, and the part of `each` that each of those takes
+	pub beyond: [f64; 2],
+}
+
+impl Costs {
+	/// As how many positions a call of `n` counts on the line through the times of those of up to [`FEW`].
+	fn on_line(&self, n: usize) -> f64 {
+		let rest = n.saturating_sub(FEW);
+		(n - rest) as f64 + self.beyond[1] * rest as f64
+	}
 }
 
 /// What calls cost by their positions, a line through the times of the last ones.
@@ -298,8 +313,11 @@ pub(crate) struct Costs {
 /// much as a call of its own when most are read from RAM.
 pub(crate) struct Meter {
 	of: Costs,
-	/// sums over the calls: 1, positions, their square, ms, ms times positions
+	/// sums over the calls of up to [`FEW`] positions: 1, positions, their square, ms, ms times positions
 	sums: [f64; 5],
+	/// over the longer ones: 1, ms beyond the line through the others, which grow with the keys that every
+	/// position reads
+	long: [f64; 2],
 }
 
 impl Meter {
@@ -307,14 +325,24 @@ impl Meter {
 	const KEEP: f64 = 0.98;
 
 	pub fn new(of: Costs) -> Meter {
-		Meter { of, sums: [0.0; 5] }
+		Meter {
+			of,
+			sums: [0.0; 5],
+			long: [0.0; 2],
+		}
 	}
 
 	pub fn add(&mut self, n: usize, ms: f64) {
 		let (a, b) = self.line();
-		let n = n as f64;
+		let (long, n) = (n > FEW, self.of.on_line(n));
 		// (a stall says nothing about the next call)
 		let ms = ms.min(3.0 * (a + b * n));
+		self.long.iter_mut().for_each(|s| *s *= Self::KEEP);
+		if long {
+			self.long[0] += 1.0;
+			self.long[1] += ms - (a + b * n);
+			return;
+		}
 		let new = [1.0, n, n * n, ms, ms * n];
 		for (s, v) in self.sums.iter_mut().zip(new) {
 			*s = *s * Self::KEEP + v;
@@ -340,12 +368,22 @@ impl Meter {
 		(((y - b * x) / c).max(0.0), b)
 	}
 
-	/// The time of a call of 1 to [`FEW`] positions with the drafts for it. A chain
+	/// What a call of more than [`FEW`] positions takes beyond the line: at first what is expected.
+	fn beyond(&self) -> f64 {
+		let ([n, ms], more) = (self.long, self.of.beyond[0]);
+		((ms + 2.0 * more) / (n + 2.0)).max(0.0)
+	}
+
+	/// The time of a call of 1 to [`Costs::most`] positions with the drafts for it. A chain
 	/// of drafts ends where its next one would lower the tokens a ms.
 	pub fn costs(&self) -> Vec<f32> {
 		let (a, b) = self.line();
-		let cost = |n: usize| (a + self.of.drafts + (b + self.of.draft) * n as f64) as f32;
-		(1..=FEW).map(cost).collect()
+		let (o, beyond) = (&self.of, self.beyond());
+		let cost = |n: usize| {
+			let more = if n > FEW { beyond } else { 0.0 };
+			(a + more + b * o.on_line(n) + o.drafts + o.draft * n as f64) as f32
+		};
+		(1..=self.of.most).map(cost).collect()
 	}
 }
 
@@ -391,6 +429,34 @@ pub fn mtp_may_grow(ps: &[f32], c: &[f32], room: usize, qmax: f32) -> bool {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn longer_calls_have_costs_of_their_own() {
+		let of = Costs {
+			call: 17.5,
+			each: 0.6,
+			draft: 0.0,
+			drafts: 2.5,
+			most: 2 * FEW,
+			beyond: [2.0, 0.2],
+		};
+		let mut m = Meter::new(of);
+		// as expected; then a third slower, and longer calls more than that
+		for (slower, more) in [(1.0, 2.0), (1.33, 6.0)] {
+			let ms = |n: usize| {
+				let more = if n > FEW { more } else { 0.0 };
+				slower * (of.call + of.each * of.on_line(n)) + more
+			};
+			let sizes = (0..400).map(|i| i * 5 % 16 + 1);
+			sizes.for_each(|n| m.add(n, ms(n)));
+			let c = m.costs();
+			assert_eq!(c.len(), 16);
+			for (i, c) in c.iter().enumerate() {
+				let want = ms(i + 1) + of.drafts;
+				assert!((*c as f64 - want).abs() < 0.3, "{}: {c} {want}", i + 1);
+			}
+		}
+	}
 
 	#[test]
 	fn costs_follow_the_calls() {

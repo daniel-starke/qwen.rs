@@ -49,6 +49,8 @@ pub struct Dense {
 	/// where it starts in the file, and its bytes
 	at: u64,
 	len: usize,
+	/// the first bytes in RAM, once they were lent
+	kept: Option<Buf>,
 }
 
 impl Dense {
@@ -85,6 +87,7 @@ impl Dense {
 			code: layer::code(f)?,
 			at,
 			len,
+			kept: None,
 		};
 		for n in names {
 			let t = Tensor {
@@ -125,6 +128,7 @@ impl Dense {
 			code: Code::Int4,
 			at: 0,
 			len,
+			kept: None,
 		})
 	}
 
@@ -176,6 +180,36 @@ impl Dense {
 		self.card.download(self.buf, self.len)
 	}
 
+	/// Its bytes in VRAM.
+	pub(crate) fn size(&self) -> u64 {
+		self.buf.size
+	}
+
+	/// Lets `f` have its first `bytes` in VRAM to work in, and puts back what was there. No job that reads
+	/// them may be running.
+	pub(crate) fn lend<T>(
+		&mut self,
+		bytes: u64,
+		f: impl FnOnce(Buf) -> Result<T, String>,
+	) -> Result<T, String> {
+		let all = |n: u64| vec![(0, 0, n)];
+		let kept = match self.kept.filter(|b| b.size >= bytes) {
+			Some(b) => b,
+			None => {
+				self.kept.take().into_iter().for_each(|b| self.card.free(b));
+				let b = self.card.buf(bytes, Mem::HostCached)?;
+				if let Err(e) = self.card.run_copy(&[(self.buf, b, all(bytes))]) {
+					self.card.free(b);
+					return Err(e);
+				}
+				*self.kept.insert(b)
+			}
+		};
+		let r = f(self.buf);
+		let back = self.card.run_copy(&[(kept, self.buf, all(bytes))]);
+		r.and_then(|v| back.map(|_| v))
+	}
+
 	pub(crate) fn read(&self) -> Result<Pages, String> {
 		read_direct(&self.path, self.at, self.len)
 	}
@@ -193,6 +227,7 @@ impl Dense {
 
 impl Drop for Dense {
 	fn drop(&mut self) {
+		self.kept.take().into_iter().for_each(|b| self.card.free(b));
 		self.card.free(self.buf);
 	}
 }
@@ -259,7 +294,7 @@ impl Files {
 		let dims = Dims::from_config(&parse_json(&b)?)?;
 		let file = |p: &Path, format: &str| -> Result<(Dense, Checkpoint), String> {
 			let (f, hadamard) = layer::open(p)?;
-			if f.meta("format") != Some(format) || !hadamard {
+			if !layer::is(&f, format) || !hadamard {
 				return Err(format!("{}: not a {format} file", p.display()));
 			}
 			Ok((Dense::new(&card, p, &f)?, f))

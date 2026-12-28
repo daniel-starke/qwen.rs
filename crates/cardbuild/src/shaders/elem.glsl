@@ -72,5 +72,35 @@ void main() {
     case 21u: c.v[at] = a.v[at] + b.v[i * (k + 1u)]; break;
     // silu(b) a
     case 22u: c.v[at] = a.v[at] * silu(b.v[at]); break;
+    // p tanh(a q), both floats
+    case 23u: c.v[at] = uintBitsToFloat(p) * tanh(a.v[at] * uintBitsToFloat(q)); break;
+    // the lower triangle of a [k][k], rows and columns in the reverse of the order b; the diagonal times p,
+    // plus q, both floats, the others times p
+    case 24u: {
+        if (i > t) { c.v[at] = 0.0; break; }
+        uint r = U1(uvec2(b)).v[k - 1u - t], o = U1(uvec2(b)).v[k - 1u - i];
+        float v = a.v[max(r, o) * k + min(r, o)] * uintBitsToFloat(p);
+        c.v[at] = i == t ? v + uintBitsToFloat(q) : v;
+        break;
+    }
+    // columns `q` to `q + k` of a factor L of `p` rows, from row `q` on, the first k rows from b, the others
+    // from a: as rows of c, both ways reversed, over the diagonal, whose squares go to d
+    case 25u: {
+        float w = b.v[i * (k + 1u)];
+        uint o = p - 1u - q - i;
+        if (t == i) { d.v[o] = w * w; }
+        if (t > i) { c.v[o * p + p - 1u - q - t] = (t < k ? b.v[at] : a.v[at - k * k]) / w; }
+        break;
+    }
+    // codes of 4 bits, 8 an element, from a byte each, the first lowest
+    case 26u: {
+        uvec2 v = uvec2(U1(uvec2(a)).v[2u * at], U1(uvec2(a)).v[2u * at + 1u]) & 0x0F0F0F0Fu;
+        v = (v | v >> 4u) & 0x00FF00FFu;
+        v = (v | v >> 8u) & 0x0000FFFFu;
+        U1(uvec2(c)).v[at] = v.x | v.y << 16u;
+        break;
+    }
+    // in f16, two an element
+    case 27u: U1(uvec2(c)).v[at] = packHalf2x16(vec2(a.v[2u * at], a.v[2u * at + 1u])); break;
     }
 }

@@ -1,5 +1,7 @@
-//! Spectra over time for listening to a finished song ([`crate::played`]): the transform, medians that part
-//! tones from noise, and peaks.
+//! Spectra over time for listening to a finished song ([`crate::played`]): medians that part tones from noise,
+//! and peaks.
+
+use quant::fft::Transform;
 
 /// A table of values by time and frequency.
 pub struct Map {
@@ -81,49 +83,6 @@ fn medians(x: &[f32], half: usize, out: &mut [f32]) {
 			near.remove(old);
 		}
 		*o = near[near.len() / 2];
-	}
-}
-
-/// The transform of `N` values, a power of two.
-struct Transform {
-	n: usize,
-	turns: Vec<[f32; 2]>,
-}
-
-impl Transform {
-	fn new(n: usize) -> Transform {
-		let turn = |i: usize| {
-			let (s, c) = (-std::f64::consts::TAU * i as f64 / n as f64).sin_cos();
-			[c as f32, s as f32]
-		};
-		Transform {
-			n,
-			turns: (0..n / 2).map(turn).collect(),
-		}
-	}
-
-	fn run(&self, x: &mut [[f32; 2]]) {
-		let n = self.n;
-		let bits = n.trailing_zeros();
-		for i in 0..n {
-			let j = i.reverse_bits() >> (usize::BITS - bits);
-			if i < j {
-				x.swap(i, j);
-			}
-		}
-		let mut half = 1;
-		while half < n {
-			let step = n / 2 / half;
-			for part in x.chunks_exact_mut(2 * half) {
-				let (a, b) = part.split_at_mut(half);
-				for ((a, b), t) in a.iter_mut().zip(b).zip(self.turns.iter().step_by(step)) {
-					let v = [b[0] * t[0] - b[1] * t[1], b[0] * t[1] + b[1] * t[0]];
-					*b = [a[0] - v[0], a[1] - v[1]];
-					*a = [a[0] + v[0], a[1] + v[1]];
-				}
-			}
-			half *= 2;
-		}
 	}
 }
 

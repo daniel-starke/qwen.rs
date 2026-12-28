@@ -10,6 +10,7 @@ use cardbuild::refm::Dims;
 use cardbuild::st::Checkpoint;
 use chat::config::Config;
 use chat::session::{Pick, Session};
+use sampler::Fed;
 use tokenizer::Tokenizer;
 
 use crate::config;
@@ -81,13 +82,13 @@ impl Writer for Lm {
 		self.fed.push(id);
 		self.fed.extend_from_slice(drafts);
 		self.call = 1 + drafts.len();
-		self.s.verify(&self.fed[at..])
+		self.s.verify(&Fed::text(self.fed[at..].to_vec()))
 	}
 
 	fn keep(&mut self, n: usize) -> Result<(), String> {
 		self.fed.truncate(self.fed.len() - (self.call - n));
 		self.call = n;
-		self.s.commit(n)
+		self.s.commit(&(0..n).collect::<Vec<_>>())
 	}
 
 	fn ahead(&self) -> usize {

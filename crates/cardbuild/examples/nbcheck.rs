@@ -347,9 +347,34 @@ fn float_images(
 	Ok(out)
 }
 
+/// The texts `NAME=IDS.txt[,SCORED.txt]` of a command line.
+#[cfg(feature = "vulkan")]
+fn texts(a: &[String]) -> Result<Vec<cardbuild::qwen35::Text>, String> {
+	a.iter()
+		.map(|t| {
+			let (n, f) = t.split_once('=').ok_or("NAME=IDS.txt[,SCORED.txt]")?;
+			let (i, s) = f.split_once(',').map_or((f, None), |p| (p.0, Some(p.1)));
+			cardbuild::qwen35::Text::read(n, i.as_ref(), s.map(|s| s.as_ref()))
+		})
+		.collect()
+}
+
+/// NB_PAUSE's seconds.
+#[cfg(feature = "vulkan")]
+fn pause() -> std::time::Duration {
+	let s = std::env::var("NB_PAUSE").ok().and_then(|s| s.parse().ok());
+	std::time::Duration::from_secs_f64(s.unwrap_or(0.0))
+}
+
 fn main() -> Result<(), String> {
 	quant::ltime::start();
 	let a: Vec<String> = std::env::args().skip(1).collect();
+	// NB_GUARD=HEX: zones of this value behind every piece of VRAM, looked at after each run
+	#[cfg(feature = "vulkan")]
+	if let Ok(v) = std::env::var("NB_GUARD") {
+		let v = u32::from_str_radix(&v, 16).map_err(|e| format!("NB_GUARD: {e}"))?;
+		cardbuild::gpu::GUARD.get_or_init(|| v);
+	}
 	match a[0].as_str() {
 		// flash-ref BF16_DIR IDS TRUTH.f32 [NGRAM.bf16]: the float forward of
 		// Qwen3.8-Flash-Next or Qwen4-35B-A3B vs truth logits (`flash_ref.py`,
@@ -523,35 +548,114 @@ fn main() -> Result<(), String> {
 		// 27-ref BF16_DIR REF NAME=IDS.txt[,SCORED.txt]...: the 27B's reference points (`qwen35`)
 		#[cfg(feature = "vulkan")]
 		"27-ref" => {
-			use cardbuild::qwen35 as q;
 			let ck = st::Checkpoint::open(std::path::Path::new(&a[1]))?;
-			let texts = a[3..]
-				.iter()
-				.map(|t| {
-					let (n, f) = t.split_once('=').ok_or("NAME=IDS.txt[,SCORED.txt]")?;
-					let (i, s) = f.split_once(',').map_or((f, None), |p| (p.0, Some(p.1)));
-					q::Text::read(n, i.as_ref(), s.map(|s| s.as_ref()))
-				})
-				.collect::<Result<Vec<_>, String>>()?;
-			q::write_ref(&ck, a[2].as_ref(), &texts, &mut |m| eprintln!("{m}"))?;
+			let texts = texts(&a[3..])?;
+			cardbuild::qwen35::write_ref(&ck, a[2].as_ref(), &texts, &mut |m| eprintln!("{m}"))?;
 		}
 		// loyal-ref GGUF REF NAME=IDS.txt[,SCORED.txt]...: Loyal-6GB's reference points
 		#[cfg(feature = "vulkan")]
 		"loyal-ref" => {
-			use cardbuild::qwen35 as q;
 			let lo = cardbuild::loyal::reference::Loyal::open(a[1].as_ref())?;
-			let texts = a[3..]
-				.iter()
-				.map(|t| {
-					let (n, f) = t.split_once('=').ok_or("NAME=IDS.txt[,SCORED.txt]")?;
-					let (i, s) = f.split_once(',').map_or((f, None), |p| (p.0, Some(p.1)));
-					q::Text::read(n, i.as_ref(), s.map(|s| s.as_ref()))
-				})
-				.collect::<Result<Vec<_>, String>>()?;
+			let texts = texts(&a[3..])?;
 			let t0 = std::time::Instant::now();
 			cardbuild::loyal::reference::write_ref(&lo, a[2].as_ref(), &texts, &mut |m| {
 				eprintln!("{:6.0} s  {m}", t0.elapsed().as_secs_f64())
 			})?;
+		}
+		// muse-ref BF16_DIR REF NAME=IDS.txt[,SCORED.txt]...: Muse-Glimmer-1.5-30B's reference points
+		// (`muse::float`)
+		#[cfg(feature = "vulkan")]
+		"muse-ref" => {
+			let ck = st::Checkpoint::open(std::path::Path::new(&a[1]))?;
+			let texts = texts(&a[3..])?;
+			let t0 = std::time::Instant::now();
+			cardbuild::muse::float::write_ref(&ck, a[2].as_ref(), &texts, &mut |m| {
+				eprintln!("{:6.0} s  {m}", t0.elapsed().as_secs_f64())
+			})?;
+		}
+		// muse-tf REF TEXT DIR: them against `muse_ref.py`'s DIR
+		#[cfg(feature = "vulkan")]
+		"muse-tf" => {
+			let say = &mut |m: &str| println!("{m}");
+			cardbuild::muse::float::compare(a[1].as_ref(), &a[2], a[3].as_ref(), say)?;
+		}
+		// muse-bank BF16_DIR BANK [LAYERS]: every matrix of the model in every format, of the first LAYERS
+		// only if given (NB_PAUSE=S: the card rests S seconds after each matrix; for muse-trial, after
+		// each SPEC of a layer)
+		#[cfg(feature = "vulkan")]
+		"muse-bank" => {
+			let ck = st::Checkpoint::open(std::path::Path::new(&a[1]))?;
+			let c = cardbuild::muse_calibration(&ck)?;
+			let n = a.get(3).map_or(usize::MAX, |n| n.parse().unwrap());
+			let t0 = std::time::Instant::now();
+			cardbuild::muse::formats::bank(&ck, a[2].as_ref(), &c, n, pause(), &mut |m| {
+				println!("{:6.0} s  {m}", t0.elapsed().as_secs_f64())
+			})?;
+		}
+		// muse-check OUT REF TEXT[,TEXT...]: a build against the reference points, from its files alone
+		// muse-drafts OUT REF KEEP TEXT[,TEXT...] FILE_OR_DIR...: the drafts of drafters that the texts
+		// take; KEEP: where the hidden states stay that they read
+		// (NB_PAUSE=S: the card rests S seconds after each layer)
+		#[cfg(feature = "vulkan")]
+		"muse-check" => {
+			let texts: Vec<&str> = a[3].split(',').collect();
+			let say = &mut |m: &str| println!("{m}");
+			cardbuild::muse::check::check(a[1].as_ref(), a[2].as_ref(), &texts, pause(), say)?;
+		}
+		#[cfg(feature = "vulkan")]
+		"muse-drafts" => {
+			let texts: Vec<&str> = a[4].split(',').collect();
+			let d: Vec<std::path::PathBuf> = a[5..].iter().map(|v| v.into()).collect();
+			let of = (a[1].as_ref(), a[2].as_ref(), a[3].as_ref());
+			let say = &mut |m: &str| println!("{m}");
+			cardbuild::muse::check::drafts(of, &texts, &d, pause(), say)?;
+		}
+		// muse-nv BF16_DIR NVFP4_DIR: every NVFP4 matrix against the BF16 one
+		#[cfg(feature = "vulkan")]
+		"muse-nv" => {
+			use cardbuild::muse;
+			let ck = st::Checkpoint::open(std::path::Path::new(&a[1]))?;
+			let nv = muse::nvfp4::open(a[2].as_ref(), &muse::Dims::of(&ck)?)?;
+			muse::formats::against(&ck, &nv, &mut |m| println!("{m}"))?;
+		}
+		// muse-trial BF16_DIR BANK|- NVFP4_DIR|- REF TEXT[,TEXT...] SPEC...: the whole model with the
+		// formats of each SPEC (`muse::formats::parse`); NB_POS=FILE: a line for each scored position
+		// with its KL divergence for each SPEC
+		// muse-mats BF16_DIR BANK|- NVFP4_DIR|- REF TEXT L...: the error of layers L with one matrix at
+		// a time in each format
+		#[cfg(feature = "vulkan")]
+		"muse-trial" | "muse-mats" => {
+			use cardbuild::muse::{self, formats as f};
+			let ck = st::Checkpoint::open(std::path::Path::new(&a[1]))?;
+			let given = |i: usize| (a[i] != "-").then(|| std::path::Path::new(&a[i]));
+			let nv = given(3)
+				.map(|p| muse::nvfp4::open(p, &muse::Dims::of(&ck)?))
+				.transpose()?;
+			let from = f::From {
+				ck: &ck,
+				bank: given(2),
+				nv: nv.as_ref(),
+			};
+			let say = &mut |m: &str| println!("{m}");
+			let dir = a[4].as_ref();
+			if a[0] == "muse-mats" {
+				let ls: Vec<usize> = a[6..].iter().map(|v| v.parse().unwrap()).collect();
+				f::one_by_one(&from, dir, &a[5], &ls, say)?;
+			} else {
+				let specs = a[6..].iter().map(|s| f::parse(s));
+				let specs = specs.collect::<Result<Vec<_>, _>>()?;
+				let texts: Vec<&str> = a[5].split(',').collect();
+				let k = f::trial(&from, dir, &texts, &specs, pause(), say)?;
+				if let Ok(p) = std::env::var("NB_POS") {
+					let row = |i: usize| {
+						k.iter()
+							.map(|k| format!("{:.6}", k[i].0))
+							.collect::<Vec<_>>()
+					};
+					let rows: Vec<String> = (0..k[0].len()).map(|i| row(i).join(" ")).collect();
+					std::fs::write(&p, rows.join("\n")).map_err(|e| format!("{p}: {e}"))?;
+				}
+			}
 		}
 		// ref-nll REF TEXT: the mean loss of a set of reference points' next tokens, and how often its
 		// top choice is the text's
@@ -566,15 +670,21 @@ fn main() -> Result<(), String> {
 				.chunks_exact(4)
 				.map(|b| f32::from_le_bytes(b.try_into().unwrap()))
 				.collect();
-			let w = refm::Dims::from_config(&st::parse_json(
-				&std::fs::read(dir.join("config.json")).map_err(|e| e.to_string())?,
-			)?)?
-			.w;
+			let c = std::fs::read(dir.join("config.json")).map_err(|e| e.to_string())?;
+			let c = st::parse_json(&c)?;
+			// (Muse-Glimmer's logits are capped)
+			use cardbuild::muse;
+			let cap = muse::Dims::from_config(&c).is_ok();
+			let w = h.len() / t.ids.len();
 			let v = head.len() / w;
 			let (mut nll, mut hit, mut n) = (0f64, 0usize, 0usize);
 			for p0 in (0..t.ids.len() - 1).step_by(256) {
 				let m = 256.min(t.ids.len() - 1 - p0);
-				let l = la::linear(&h[p0 * w..][..m * w], m, w, &head, v);
+				let mut l = la::linear(&h[p0 * w..][..m * w], m, w, &head, v);
+				if cap {
+					let by = muse::OUT as f32 / muse::CAP;
+					refm::par_map(&mut l, |x| muse::CAP * (x * by).tanh());
+				}
 				for i in 0..m {
 					let r = &l[i * v..][..v];
 					let mx = r.iter().cloned().fold(f32::NEG_INFINITY, f32::max) as f64;
@@ -628,6 +738,19 @@ fn main() -> Result<(), String> {
 				println!("{:6.0} s  {m}", t0.elapsed().as_secs_f64())
 			})?;
 		}
+		// build BF16_DIR OUT [STEP,...] [drafter=DIR]: what `qcli BF16_DIR --card-build OUT` does
+		// (NB_PAUSE=S: the card rests S seconds after each matrix of a layer, for the 27B and Muse-Glimmer)
+		#[cfg(feature = "vulkan")]
+		"build" => {
+			let mut o = cardbuild::Options::new(&a[1], &a[2]);
+			o.pause = pause();
+			let d = a.iter().find_map(|s| s.strip_prefix("drafter="));
+			o.drafter = d.map(|d| d.into());
+			if let Some(s) = a[3..].iter().find(|s| !s.contains('=')) {
+				o.steps = s.split(',').map(str::to_string).collect();
+			}
+			cardbuild::build(&o)?;
+		}
 		// 27-build BF16_DIR OUT [DRAFTER_DIR]: what is quantized of the 27B's build for the card
 		#[cfg(feature = "vulkan")]
 		"27-build" => {
@@ -635,7 +758,7 @@ fn main() -> Result<(), String> {
 			let ck = st::Checkpoint::open(std::path::Path::new(&a[1]))?;
 			let t0 = std::time::Instant::now();
 			let d = a.get(3).map(std::path::Path::new);
-			b::all(&ck, a[2].as_ref(), d, &b::DECIDED, &mut |m| {
+			b::all(&ck, a[2].as_ref(), d, &b::DECIDED, pause(), &mut |m| {
 				println!("{:6.0} s  {m}", t0.elapsed().as_secs_f64())
 			})?;
 		}
@@ -868,8 +991,10 @@ fn main() -> Result<(), String> {
 				}
 			}
 		}
-		// q4-mats BF16_DIR OUT NAMES: the dense matrices alone of all layers, made on the card into
-		// OUT/layer-NN.safetensors, those of NAMES (comma separated, "": none) with 4 bits, the others 8
+		// q4-mats BF16_DIR OUT int8|NAMES [OLD]: the dense matrices alone of all layers, made on the card into
+		// OUT/layer-NN.safetensors, in int8 or in the trellis code, those of NAMES (comma separated, "": none)
+		// with 4 bits, the others 8. With OLD the routed experts of that build are put before them, as they
+		// depend on none of these matrices: the layers of a whole build in a third less time
 		"q4-mats" => {
 			use cardbuild::flash::refm as fr;
 			use cardbuild::qwen4::{self, cal::Cal, oncard, weights as qw};
@@ -893,8 +1018,27 @@ fn main() -> Result<(), String> {
 				let raw = oncard::Raw::read(&ck, &d, &m.moe.pre)?;
 				let i = c.step_on(&mut g, &raw, &m)?;
 				let visit = &mut |f: &mut qwen4::layer::Visit| qwen4::layer::dense(&mut m, f);
-				let ts = qw::matrices(visit, &i, c.ngram(), &s, &mut g)?.0;
-				let code = qwen4::layer::Code::Trellis;
+				let dense = qw::matrices(visit, &i, c.ngram(), &s, &mut g)?.0;
+				let (mut ts, mut code) = (Vec::new(), qwen4::layer::Code::Trellis);
+				if let Some(old) = a.get(4) {
+					let p = qwen4::layer_path(std::path::Path::new(old), l);
+					let (f, _) = qwen4::layer::open(&p)?;
+					code = qwen4::layer::code(&f)?;
+					for (n, dtype) in [
+						("experts", "U8"),
+						("experts.scale", "F32"),
+						("experts.count", "F32"),
+					] {
+						let shape = f.shape(n)?.to_vec();
+						ts.push(qwen4::file::Tensor {
+							name: n.into(),
+							dtype,
+							data: f.bytes(n, 0, shape[0])?,
+							shape,
+						});
+					}
+				}
+				ts.extend(dense);
 				qwen4::layer::write(
 					&qwen4::layer_path(out, l),
 					"qwen4-layer",
@@ -1548,7 +1692,9 @@ fn main() -> Result<(), String> {
 				err(&rt)
 			);
 		}
-		_ => return Err("nbcheck ref | gptq | flash-ref | 27-* | q4-* ...".into()),
+		_ => {
+			return Err("nbcheck ref | gptq | flash-ref | build | 27-* | muse-* | q4-* ...".into())
+		}
 	}
 	Ok(())
 }

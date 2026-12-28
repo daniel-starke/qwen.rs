@@ -1,0 +1,87 @@
+# Written by build.sh: the sources of each kernel, then the SHA-256 of every file.
+att.spv: ../../../imagegen/src/shaders/dit_att.glsl ../../../imagegen/src/shaders/../../../chat/src/shaders/common.glsl
+att0.spv: att0.glsl keys.glsl ../../../chat/src/shaders/common.glsl
+att1.spv: att1.glsl tile.glsl ../../../chat/src/shaders/common.glsl
+att_v.spv: ../../../imagegen/src/shaders/dit_att.glsl ../../../imagegen/src/shaders/../../../chat/src/shaders/common.glsl
+embed.spv: embed.glsl ../../../chat/src/shaders/common.glsl
+few.spv: few.glsl ../../../chat/src/shaders/common.glsl
+guess.spv: guess.glsl tile.glsl ../../../chat/src/shaders/common.glsl
+heads.spv: heads.glsl tile.glsl keys.glsl ../../../chat/src/shaders/common.glsl
+heads_v.spv: heads_v.glsl ../../../chat/src/shaders/common.glsl
+join.spv: join.glsl tile.glsl ../../../chat/src/shaders/common.glsl
+lay_att.spv: lay_att.glsl ../../../chat/src/shaders/common.glsl
+lay_box.spv: lay_box.glsl ../../../chat/src/shaders/common.glsl
+lay_col.spv: lay_col.glsl fn.glsl ../../../chat/src/shaders/common.glsl
+lay_dense.spv: lay_dense.glsl fn.glsl ../../../chat/src/shaders/common.glsl
+lay_dw.spv: lay_dw.glsl fn.glsl ../../../chat/src/shaders/common.glsl
+lay_half.spv: lay_half.glsl ../../../chat/src/shaders/common.glsl
+lay_ln.spv: lay_ln.glsl ../../../chat/src/shaders/common.glsl
+lay_look.spv: lay_look.glsl ../../../chat/src/shaders/common.glsl
+lay_mask.spv: lay_mask.glsl ../../../chat/src/shaders/common.glsl
+lay_order.spv: lay_order.glsl ../../../chat/src/shaders/common.glsl
+lay_sum.spv: lay_sum.glsl fn.glsl ../../../chat/src/shaders/common.glsl
+lay_take.spv: lay_take.glsl ../../../chat/src/shaders/common.glsl
+lay_take_h.spv: lay_take.glsl ../../../chat/src/shaders/common.glsl
+lngelu.spv: lngelu.glsl ../../../chat/src/shaders/gelu.glsl ../../../chat/src/shaders/common.glsl
+mul.spv: mul.glsl ../../../chat/src/shaders/common.glsl
+norm.spv: norm.glsl tile.glsl ../../../chat/src/shaders/common.glsl
+pick.spv: pick.glsl ../../../chat/src/shaders/common.glsl
+77c5b41dc1461d4c68d377a09485fb405d989614fd701c17376aa00aeaeae9e3  ../../../chat/src/shaders/common.glsl
+e4756d7c7a4df7327329d44cab6af639dadfc0fdff52b92d612c1c29095ae7b7  ../../../chat/src/shaders/gelu.glsl
+77c5b41dc1461d4c68d377a09485fb405d989614fd701c17376aa00aeaeae9e3  ../../../imagegen/src/shaders/../../../chat/src/shaders/common.glsl
+264b4ca1c5cf3d55b61fd386a2fe40eb62565bd3dbd14ce0b217b7b0ca0a8408  ../../../imagegen/src/shaders/dit_att.glsl
+04344fe186defbdd00298a9edfbcd880b6b9a04d727c6dc1459e8703be4f5b93  att.spv
+8bb17d6f7f85a1d7f02fef0e58ad950957e3bd0b920351a268603413b83a05db  att0.glsl
+11937af0bb551f94c558848a3ceec0679362d76f72f05e3da15611f7c18ce452  att0.spv
+f4d3dcfae6a9eb5d3fd2715af0d59d37a2ac77679bc5500b475f83a4e42814c6  att1.glsl
+0c59e6d477b6fdfecda32a7527ad496bae882559ed09e304abe57e1afc057aa0  att1.spv
+44ac615c0b3c80723b91ef7517dd7a9264045c6de61a4a8590c4afb10e315a56  att_v.spv
+106509d69465740da11303ee8b50632ea31c39e87df804b95f3c6e8c99da3577  build.sh
+c0afc7a5d3c0460767091210c911ce99fb43f324bfdb069853b54200430263d4  embed.glsl
+eb6e47326199d1bbe12f0d472a27df90ac143738ae6f0f99dc7c2e3677026354  embed.spv
+bec814976e6ae4b640f11362a09ae3b9f5b7a727b97c37dd71d74ff3479cb818  few.glsl
+8284b74ef48edb799650cd4ba6fbd2f8777d7488aac85163cfd848b029b98776  few.spv
+17a72b5e4fb46f61ab713a2b46c5d615f08ea72b6be7a470a761a908d2fba730  fn.glsl
+dffba66336bbed0529d4793f1c208683301fd409202525803651f66b6e702985  guess.glsl
+49b84c7a070a4b233ace0206c3c608771fea739fb58b1f9cb5ec034259793c4e  guess.spv
+89c5811e07cfa298d4de8b9e5e604894b8a6cd8a0d021dac20ea6236426f2b04  heads.glsl
+2d729b9a234622ef86111a6148cfbf798e3cffcc711def8fe9c693853e2027c0  heads.spv
+94f06df8021dea747a0cf73495c2828de37835cf75bcd5a8cb0bdd467df7b1d6  heads_v.glsl
+0d1670312145965614cfac3c7000f477633574074ed8eafc8d77f967e404c61e  heads_v.spv
+6223986c370a7e26f25ad8649fd4a8d31b8d3ff9b1922225bd6bf7df98ca4c7c  join.glsl
+c7f9f849de442f064d3ac6d4644a6900d7817f1505bd366483b1243c5d1ee4f8  join.spv
+f70709ba7eded26fcaa33e7e5d2eab676696f9310848b36a13a19bfe8549beef  keys.glsl
+9e52948cbe95b0565c17406d1767cd45b0fd538212bf08d2c57110be5e0edabb  lay_att.glsl
+5fdf7443523588e0b66ef7aa7191157061b5fa6c973dda1731a09c529e201fbb  lay_att.spv
+80b41408f21e765d436ae4800af20132d22de6259fae1b539325925430957eb8  lay_box.glsl
+b06008b71a22e363241633200486a29bb7d74570ceb0eca8efd48e237c9fd799  lay_box.spv
+3967f7f1589931f55c07a62d9b2984f6fff36ff23c69ae524d862b68932c0cd3  lay_col.glsl
+94249de84b30ed354fe76138a9157503640918cdb05663e40be769fbe697df31  lay_col.spv
+338e61bc7d02e67813eac9245efab2621b7c33719cb777bf88abf436ad0817fd  lay_dense.glsl
+3d8bfdd69235e75741078b3b60b9f58bda01f9442be87f7e5b08589bc1dfda8e  lay_dense.spv
+1bedb999669737dd7080d9eba4346d76c2fdbd907089b3dcb2acd656081b1ce0  lay_dw.glsl
+33ed8a96591d4a382c32bc70baa596be44bc0ebf80f6007a8768cdfae6a53927  lay_dw.spv
+2117beb5857c8753cdd72ea6831bdf475398d271b23811ef73404be4262b4fb1  lay_half.glsl
+2ea14ee63c824f1a7d2cc016c41d7716c0b6bad58e43700a1c5c3819e816b6bd  lay_half.spv
+732c46349b804fcdc63204b2f16f38273d013ca48aca97d120cedee873149f99  lay_ln.glsl
+dfb25bcb6cee935c25a5d0caf6f94c94016eb561c827e926e69e9d5db40b8afe  lay_ln.spv
+3c4b7ad2e1a6dfc8c73fb0a71febd3e0b636d29141fb7fc4b61ace5765f3fdb8  lay_look.glsl
+07e935e16a56d6420303b7aebabfdea99d72b0e83e75956a1361d5b9fd43963f  lay_look.spv
+dcfeae2574c98b1a73572595a08d54b4927032bd1ea637c49f1c7d0b02149b9a  lay_mask.glsl
+90b63b8fb8e1780c314ddb917f3bb50d95d10f08971c52365860b2cecd446640  lay_mask.spv
+350698838d741fe24d3da16bca3cf12fe9d181ed519efb2c860da0e076c8c820  lay_order.glsl
+39284e5f324a4c74af3d95337110cef9fb434d4e94cef6d8e535697580d3e5b7  lay_order.spv
+022af07bd7f28a88d9352fd98dc77374086296d63f79371c468c91bb00947548  lay_sum.glsl
+1a8a030b52c433b50254f74f1a1d21dcf6c79827b1bfc98cd5e50a47318d5bba  lay_sum.spv
+c5c793bb7aad4bfda51eadbe0ff83db0f5cb7d9d898bb7198b2c704316d0aa45  lay_take.glsl
+de35db923bbbeefc36a100f8bd416fac2383eb2802b0e94f337cbf95f92d7dda  lay_take.spv
+6196c886fe34eae576cd2b725df32fc074582827fe95f4a56116b905c25f53db  lay_take_h.spv
+b5b8f81bfd53ec22aeab6b7353f1dafd358dc546678a59274b3953078dae36a3  lngelu.glsl
+a2cb573fd69fbd6f17a47f06f80df3d08079765c26019c85cac0f290a8958c40  lngelu.spv
+f9abc81210c44835d292c68ec09380298be5bb3e30933052c96aff1bebed6564  mul.glsl
+af0f543d25544f5c2be20fed03b8dd78c0695bccbb21c52db487cf4cd3da2026  mul.spv
+70749f01beea0e185c0459946c0a09ad80ccc244bd6af6f65305835c66fb3c48  norm.glsl
+36be87153315f0d73333a05b42ecb06bbf006446b2be6d0d03afef88392440dd  norm.spv
+06828864a680445a189851f3fb31ddcf801e872a348ba8faefd4b89338d5c352  pick.glsl
+95942af44b05d1d859bb447aa07d884695093405ff7f33337d7a5533f377162f  pick.spv
+af5d4df93bfffd50bdf694d71d71264dc2d5ac32f9d11b958b182b092f6079b7  tile.glsl

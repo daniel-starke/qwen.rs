@@ -1,0 +1,29 @@
+[package]
+name = "asr"
+description = "Writes down speech on the discrete GPU with Cohere Transcribe 2: text, the times of words, subtitles."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish.workspace = true
+
+[dependencies]
+quant = { path = "../quant" }
+cardbuild = { path = "../cardbuild" }
+tokenizer = { path = "../tokenizer" }
+offload = { path = "../offload" }
+ocr = { path = "../ocr" }
+
+[features]
+# the model itself; without it only the reading of sound, the features and the formats of texts
+vulkan = ["offload/vulkan", "cardbuild/vulkan", "ocr/vulkan"]
+
+[[example]]
+name = "asrcheck"
+required-features = ["vulkan"]
+
+[lints]
+workspace = true

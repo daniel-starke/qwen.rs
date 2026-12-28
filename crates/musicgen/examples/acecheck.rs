@@ -4,6 +4,8 @@
 //! acecheck enc MODELS DIR       both text encoders
 //! acecheck dit MODELS DIR SEED [w]  the latent of a song, `w`: and every layer of its first evaluation
 //! acecheck dit16 MODELS DIR SEED [w]  the same in f16
+//! acecheck dit-song MODELS FILE.song [SECONDS [w]]  the latent of a song of our own (its first seconds) against
+//!     f16's, `w`: and every layer of its first evaluation, where both have the same input
 //! acecheck lm  MODELS DIR       the language model's float forward
 //! acecheck dec MODELS DIR       the sound of the dump's latent
 //! acecheck lm-build MODELS OUT FORMAT SONG...   the language model, calibrated on songs (JSON, or one .ids)
@@ -31,6 +33,7 @@ use musicgen::lm::Lm;
 use musicgen::stages::{Request, Song, Stages, Writer};
 use musicgen::{noise, wave};
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 fn floats(p: &Path) -> Vec<f32> {
@@ -386,6 +389,58 @@ fn decode(models: &Path, dir: &Path) -> Result<(), String> {
 	Ok(())
 }
 
+/// The latent of the song `p`, or of its first `secs` seconds, in int8 against the one in f16, for which
+/// no dump is needed.
+fn own(models: &Path, p: &Path, rest: &[String]) -> Result<(), String> {
+	let s = musicgen::state::State::read(p)?;
+	let secs = rest.first().and_then(|s| s.parse::<usize>().ok());
+	let most = secs.map_or(usize::MAX, |s| s * musicgen::RATE);
+	let codes = &s.song.tokens[..s.song.tokens.len().min(most)];
+	let noise = noise::seeded(codes.len(), s.seed);
+	let mut want = Vec::new();
+	let layers = Arc::new(Mutex::new(Vec::new()));
+	for exact in [true, false] {
+		let mut dit = Dit::load(&models.join("dit"), exact)?;
+		if rest.len() > 1 {
+			let (all, mut at) = (layers.clone(), 0);
+			dit.watch = Some(Box::new(move |i, n, x| {
+				let mut all = all.lock().unwrap();
+				if i == 0 && exact {
+					all.push(x.to_vec());
+				} else if i == 0 && at < all.len() {
+					println!("{:.2e} off: {n}", off(x, &all[at]));
+					at += 1;
+				}
+			}));
+		}
+		let texts = s.song.condition.encode(&mut dit)?;
+		// (the second time without what a first one costs)
+		for _ in 0..if exact { 1 } else { 3 } {
+			dit.shares();
+			let t0 = Instant::now();
+			let z = dit.latent(
+				codes,
+				[&texts[0], &texts[1]],
+				&noise,
+				&[],
+				Multistep(STEPS),
+				&mut |_, _| Ok(()),
+			)?;
+			let t = t0.elapsed().as_secs_f64();
+			if exact {
+				println!("{} rows in f16: {t:.2} s", codes.len());
+				want = z;
+				continue;
+			}
+			println!("in int8: {t:.3} s, {:.3e} off", off(&z, &want));
+		}
+		for (k, t, n) in dit.shares() {
+			println!("    {k:10} {:9.1} ms in {n} steps", 1e3 * t);
+		}
+	}
+	Ok(())
+}
+
 /// The sound `from` through the filter, to `to`.
 fn filter(from: &Path, to: &Path, level: &str) -> Result<(), String> {
 	let (mut g, mut x) = (Gpu::new()?, floats(from));
@@ -420,6 +475,7 @@ fn main() -> Result<(), String> {
 		"lm-prompt" => return prompts(models, rest),
 		"lm-write" => return write(models, dir, rest),
 		"lm-draw" => return drawn(models, rest),
+		"dit-song" => return own(models, dir, rest),
 		_ => {}
 	}
 	let mut dit = Dit::load(&models.join("dit"), what == "dit16")?;

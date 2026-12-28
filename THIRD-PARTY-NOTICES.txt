@@ -6,6 +6,7 @@ also contains the third-party software listed here, each under its own terms.
 Part 1  Rust crates linked into qcli.exe
 Part 2  Rust standard library and the mingw-w64 / GCC runtime in qcli.exe
 Part 3  Texts embedded in qcli.exe
+Part 4  pdfium, the library beside qcli.exe (pdfium.dll)
 
 ==============================================================================
 Part 1: Rust crates linked into qcli.exe
@@ -4744,8 +4745,58 @@ mingw-w64-libraries/pseh/include/pseh/framebased/internal.h: MIT License
 Part 3: Texts embedded in qcli.exe
 ==============================================================================
 
-The calibration texts assist.txt and multi.txt (crates/cardbuild/calib) contain
-conversations from the OpenAssistant Conversations Dataset Release 2
+The calibration texts assist.txt, multi.txt, muse_assist.txt and muse_multi.txt
+(crates/cardbuild/calib) contain conversations from the OpenAssistant
+Conversations Dataset Release 2
 (https://huggingface.co/datasets/OpenAssistant/oasst2), used under the Apache
 License 2.0, whose text is in part 1. They were selected from the dataset and
-rendered in another chat format.
+rendered in other chat formats.
+
+
+==============================================================================
+Part 4: pdfium, the library beside qcli.exe (pdfium.dll)
+==============================================================================
+
+pdfium.dll draws the pages of PDF files. It is an unchanged build of PDFium
+(https://pdfium.googlesource.com/pdfium/), version 162.0.8230.0, by the
+project pdfium-binaries (https://github.com/bblanchon/pdfium-binaries), and is
+used under the BSD 3-clause license and the Apache License 2.0.
+
+The directory pdfium-licenses beside it has the license of PDFium and those of
+the software that it contains, as they come with the build: Abseil, Anti-Grain
+Geometry, Brotli, Dragonbox, fast_float, FreeType, HarfBuzz, Highway, ICU,
+Little CMS, libjpeg-turbo, OpenJPEG, libyuv, LLVM libc, simdutf, zlib and the
+Rust standard library.
+
+This software is based in part on the work of the Independent JPEG Group.
+Portions of this software are copyright (c) The FreeType Project
+(www.freetype.org). All rights reserved.
+
+PDFium also contains these Rust crates, whose licenses do not come with the
+build: adler2, bitflags, cfg-if, crc32fast, fdeflate, flate2, miniz_oxide, png
+and simd-adler32, under the licenses in part 1; cxx, under MIT, whose text is
+that of adler2 in part 1; and foldhash, under the zlib license:
+
+------------------------------------------------------------------------------
+foldhash 0.2, used under Zlib
+------------------------------------------------------------------------------
+
+Copyright (c) 2024 Orson Peters
+
+This software is provided 'as-is', without any express or implied warranty. In
+no event will the authors be held liable for any damages arising from the use of
+this software.
+
+Permission is granted to anyone to use this software for any purpose, including
+commercial applications, and to alter it and redistribute it freely, subject to
+the following restrictions:
+
+1. The origin of this software must not be misrepresented; you must not claim
+    that you wrote the original software. If you use this software in a product,
+    an acknowledgment in the product documentation would be appreciated but is
+    not required.
+
+2. Altered source versions must be plainly marked as such, and must not be
+    misrepresented as being the original software.
+
+3. This notice may not be removed or altered from any source distribution.

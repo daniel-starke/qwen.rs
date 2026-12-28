@@ -12,8 +12,8 @@ pub struct GenOptions {
 	pub max_new: usize,
 	pub params: SampleParams,
 	pub seed: u64,
-	/// Cap on merged tokens per image.
-	pub max_image_tokens: usize,
+	/// Cap on merged tokens per image; none: the model's (`VisCfg::cap`).
+	pub max_image_tokens: Option<usize>,
 	/// The chat template's thinking switches (`--think`,
 	/// `--no-preserve-thinking`).
 	pub think: Thinking,

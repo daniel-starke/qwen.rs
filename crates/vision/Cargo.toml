@@ -1,6 +1,6 @@
 [package]
 name = "vision"
-description = "Qwen3-VL vision tower, projector and image-to-prompt assembly."
+description = "Vision towers' image preprocessing, and Qwen3-VL's tower and projector."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -13,7 +13,6 @@ publish.workspace = true
 [dependencies]
 quant = { path = "../quant" }
 imgio = { path = "../imgio" }
-tokenizer = { path = "../tokenizer" }
 
 [lints]
 workspace = true

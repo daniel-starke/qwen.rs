@@ -1,7 +1,7 @@
 //! `--generate`, `--interactive` and `--serve` on the discrete GPU's engines (`qcli
-//! <file>.card` with `arch = qwen4` or `qwen35`, `chat::session`): Qwen4-35B-A3B, whose chat format
-//! is its own (`tokenizer::qwen4`), and Qwen3.8-Flash-Next, Qwen3.8-27B and Loyal-6GB (its GGUF in
-//! place of a card file) with Qwen3.8's. They draft
+//! <file>.card` with `arch = qwen4`, `qwen35` or `muse`, `chat::session`): Qwen4-35B-A3B and
+//! Muse-Glimmer-1.5-30B, whose chat formats are their own (`tokenizer::qwen4`, `tokenizer::muse`), and
+//! Qwen3.8-Flash-Next, Qwen3.8-27B and Loyal-6GB (its GGUF in place of a card file) with Qwen3.8's. They draft
 //! with an MTP layer (`mtp` in the `model.card` file) or, the 27B, with DFlash2 (`dflash`), and text that
 //! repeats the context is drafted from there. With a vision tower (`vision`) they take images.
 
@@ -49,7 +49,7 @@ pub fn serve(
 	_: u16,
 	_: usize,
 	_: &server::CacheOpts,
-	_: usize,
+	_: Option<usize>,
 ) -> Res {
 	Err(NO_CARD.into())
 }
@@ -66,16 +66,13 @@ mod on_card {
 	use chat::embeds::ImageSpan;
 	use chat::session::Session;
 	use chat::vision as tower;
-	use sampler::Rng;
-	use tokenizer::chat::{Family, QWEN38, QWEN4};
+	use sampler::{Fed, Rng};
+	use tokenizer::chat::{Family, MUSE, QWEN38, QWEN4};
 	use tokenizer::qwen4::{render, Part, Segment, Turn};
-	use tokenizer::{StreamDecoder, Thinking, Tokenizer};
+	use tokenizer::{muse, StreamDecoder, Thinking, Tokenizer};
 
 	use super::{GenOptions, Model, Res};
-	use crate::engchat::{
-		decode, encode_image, first_rows_mm, image_grid, least_tokens, spec_note, SpecEngine,
-		VisEngine,
-	};
+	use crate::engchat::{decode, encode_image, first_rows_mm, spec_note, SpecEngine, VisEngine};
 
 	/// The engine and, if the model's file names a vision tower, what that takes
 	/// and its learned position grid.
@@ -96,14 +93,14 @@ mod on_card {
 		fn spec_k(&self) -> usize {
 			self.eng.spec_k()
 		}
-		fn verify(&mut self, ids: &[u32]) -> Result<server::Rows<'_>, String> {
+		fn verify(&mut self, fed: &Fed) -> Result<server::Rows<'_>, String> {
 			let v = self.eng.vocab();
-			Ok(server::Rows::In(self.eng.verify(ids)?, v, v))
+			Ok(server::Rows::In(self.eng.verify(fed)?, v, v))
 		}
-		fn commit(&mut self, n: usize) -> Result<(), String> {
-			self.eng.commit(n)
+		fn commit(&mut self, path: &[usize]) -> Result<(), String> {
+			self.eng.commit(path)
 		}
-		fn drafts(&mut self, next: u32) -> Result<Vec<u32>, String> {
+		fn drafts(&mut self, next: u32) -> Result<Fed, String> {
 			self.eng.drafts(next)
 		}
 		fn set_coupling(&mut self, c: Option<sampler::Coupling>) {
@@ -146,7 +143,7 @@ mod on_card {
 	/// An image's embeddings and its grid.
 	type Seen = (Vec<f32>, vision::Grid);
 
-	fn see(eng: &mut Chat, files: &[String], most: usize) -> Result<Vec<Seen>, String> {
+	fn see(eng: &mut Chat, files: &[String], most: Option<usize>) -> Result<Vec<Seen>, String> {
 		files
 			.iter()
 			.map(|f| encode_image(eng, &imgio::load(f)?, most).map_err(|e| format!("{f}: {e}")))
@@ -180,11 +177,15 @@ mod on_card {
 		vec![Part::Text(s.to_string())]
 	}
 
-	/// A user's turn: images of so many tokens, then the text.
-	fn user(prompt: &str, images: &[usize]) -> Turn {
+	/// A user's message: images of so many tokens, then the text.
+	fn message(prompt: &str, images: &[usize]) -> Vec<Part> {
 		let mut v: Vec<Part> = images.iter().map(|&n| Part::Image(n)).collect();
 		v.extend(part(prompt));
-		Turn::User(v)
+		v
+	}
+
+	fn user(prompt: &str, images: &[usize]) -> Turn {
+		Turn::User(message(prompt, images))
 	}
 
 	/// A chat up to its first reply.
@@ -202,6 +203,26 @@ mod on_card {
 		let all = render(&turns, &[], t.effort, t.preserve, true);
 		let opens = |s: &Segment| s.control && s.text.starts_with(QWEN4.turn_open);
 		s.extend(all.into_iter().skip(1).skip_while(|s| !opens(s)));
+		s
+	}
+
+	/// Muse-Glimmer's chat up to its first reply.
+	fn opening_muse(system: Option<&str>, user: Vec<Part>, t: Thinking) -> Vec<Segment> {
+		let mut turns: Vec<muse::Turn> = Vec::new();
+		turns.extend(system.map(|s| muse::Turn::System(part(s))));
+		turns.push(muse::Turn::User(user));
+		muse::render(&turns, &[], t.effort, Some(&muse::today()), true)
+			.expect("a chat without tool results")
+	}
+
+	/// What Muse-Glimmer's format has between a reply's last token and the next
+	/// reply.
+	fn following_muse(user: Vec<Part>, t: Thinking) -> Vec<Segment> {
+		let mut s = vec![Segment::control(MUSE.turn_close)];
+		let all = opening_muse(None, user, t);
+		// (behind the first turn, the model's own)
+		let own = all.iter().position(|s| s.text == MUSE.turn_close);
+		s.extend(all.into_iter().skip(own.map_or(0, |i| i + 1)));
 		s
 	}
 
@@ -223,6 +244,97 @@ mod on_card {
 		format!("{}\n", QWEN38.turn_close)
 	}
 
+	/// Muse-Glimmer's control tokens of a reply.
+	const START: &str = "<|start|>";
+	const MESSAGE: &str = "<|message|>";
+	const ROLE: &str = "assistant";
+
+	/// The recipient in a message's header.
+	fn recipient(header: &str) -> &str {
+		header.split_once("to=").map_or("", |h| h.1.trim())
+	}
+
+	/// The messages of Muse-Glimmer's reply but those to itself, as the tokens behind `<|start|>` (`start`)
+	/// and the role, which every message but the first one names again (`role`). `thinks`: whether a
+	/// message is to itself.
+	fn spoken(
+		reply: &[u32],
+		start: u32,
+		role: &[u32],
+		thinks: impl Fn(&[u32]) -> bool,
+	) -> Vec<u32> {
+		let mut out = Vec::new();
+		for (i, m) in reply.split(|&t| t == start).enumerate() {
+			let m = match i {
+				0 => m,
+				_ => m.strip_prefix(role).unwrap_or(m),
+			};
+			if thinks(m) {
+				continue;
+			}
+			if !out.is_empty() {
+				out.push(start);
+				out.extend(role);
+			}
+			out.extend(m);
+		}
+		out
+	}
+
+	/// Muse-Glimmer's reply as it is printed: its messages to itself between the marks that the other
+	/// models' thinking has, the headers left out.
+	struct Messages {
+		start: Option<u32>,
+		message: Option<u32>,
+		end: Option<u32>,
+		/// the header so far, if the reply is in one
+		header: Option<String>,
+		thinks: bool,
+	}
+
+	impl Messages {
+		/// `open`: the reply starts within a header.
+		fn new(tok: &Tokenizer, open: bool) -> Messages {
+			Messages {
+				start: tok.token_id(START),
+				message: tok.token_id(MESSAGE),
+				end: tok.token_id(MUSE.think_close),
+				header: open.then(String::new),
+				thinks: false,
+			}
+		}
+
+		/// What to print for the token `id`, which is `piece` as text.
+		fn show(&mut self, id: u32, piece: String) -> String {
+			let id = Some(id);
+			if id == self.start {
+				self.header = Some(String::new());
+			} else if id == self.message {
+				let header = self.header.take().unwrap_or_default();
+				let to = recipient(&header);
+				self.thinks = to == "self";
+				return match to {
+					"self" => "<think>\n".into(),
+					"" | "user" | "commentary" => String::new(),
+					name => format!("[to {name}]\n"),
+				};
+			} else if id == self.end {
+				let end = if self.thinks {
+					"\n</think>\n\n"
+				} else {
+					"\n\n"
+				};
+				self.thinks = false;
+				return end.into();
+			} else if let Some(h) = &mut self.header {
+				h.push_str(&piece);
+			} else {
+				return piece;
+			}
+			String::new()
+		}
+	}
+
 	/// Writes a conversation as token ids in the model's format.
 	struct Writer<'a> {
 		tok: &'a Tokenizer,
@@ -232,10 +344,10 @@ mod on_card {
 
 	/// Token ids to feed, and how many of them stay when a later turn leaves this
 	/// reply's thinking out.
-	type Fed = (Vec<u32>, usize);
+	type Feed = (Vec<u32>, usize);
 
 	impl Writer<'_> {
-		fn text(&self, before: String, prompt: &str, images: &[usize]) -> Fed {
+		fn text(&self, before: String, prompt: &str, images: &[usize]) -> Feed {
 			let (head, open) = turn38(before, prompt, images, self.think);
 			let mut ids = self.tok.encode(&head);
 			let keep = ids.len();
@@ -244,29 +356,56 @@ mod on_card {
 		}
 
 		/// A chat up to its first reply.
-		fn first(&self, system: Option<&str>, prompt: &str, images: &[usize]) -> Fed {
+		fn first(&self, system: Option<&str>, prompt: &str, images: &[usize]) -> Feed {
 			match self.family {
 				Family::Qwen38 => {
 					self.text(Tokenizer::system_turn(system, self.think), prompt, images)
 				}
-				Family::Qwen4 => {
-					let s = opening(system, user(prompt, images), self.think);
-					let ids = self.tok.encode_segments(&s);
-					let keep = ids.len();
-					(ids, keep)
+				Family::Qwen4 => self.segments(&opening(system, user(prompt, images), self.think)),
+				Family::Muse => {
+					self.segments(&opening_muse(system, message(prompt, images), self.think))
 				}
 			}
 		}
 
-		/// What follows a reply up to the next one. `said`: the reply without its
-		/// thinking, if the sequence was taken back to before it.
-		fn next(&self, said: Option<&str>, prompt: &str, images: &[usize]) -> Fed {
+		/// A reply's text behind its thinking.
+		fn said(&self, reply: &[u32]) -> String {
+			let end = self.tok.token_id(self.family.format().think_close);
+			let end = reply.iter().rposition(|&t| Some(t) == end);
+			let said = end.map_or(&[][..], |i| &reply[i + 1..]);
+			self.tok.decode(said, true).trim().to_string()
+		}
+
+		/// The tokens of Muse-Glimmer's reply without its thinking.
+		fn spoken(&self, reply: &[u32]) -> Vec<u32> {
+			let id = |t: &str| self.tok.token_id(t);
+			let Some(start) = id(START) else {
+				return reply.to_vec();
+			};
+			let role = self.tok.encode_segments(&[Segment::text(ROLE)]);
+			spoken(reply, start, &role, |m| {
+				let header = m.split(|&t| Some(t) == id(MESSAGE)).next();
+				recipient(&self.tok.decode(header.unwrap_or(m), true)) == "self"
+			})
+		}
+
+		/// What follows a reply up to the next one. `reply`: that one, if the sequence was taken back to
+		/// before it, to go on without its thinking.
+		fn next(&self, reply: Option<&[u32]>, prompt: &str, images: &[usize]) -> Feed {
+			if self.family == Family::Muse {
+				let mut ids = reply.map_or(Vec::new(), |r| self.spoken(r));
+				let next = following_muse(message(prompt, images), self.think);
+				ids.extend(self.tok.encode_segments(&next));
+				let keep = ids.len();
+				return (ids, keep);
+			}
+			let said = reply.map(|r| self.said(r));
 			match self.family {
 				Family::Qwen38 => {
-					let before = said.unwrap_or("").to_string() + &end38();
+					let before = said.unwrap_or_default() + &end38();
 					self.text(before, prompt, images)
 				}
-				Family::Qwen4 => {
+				_ => {
 					let mut s = Vec::new();
 					if let Some(said) = said {
 						s.push(Segment::control("</think>"));
@@ -275,11 +414,28 @@ mod on_card {
 						}
 					}
 					s.extend(following(user(prompt, images), self.think));
-					let ids = self.tok.encode_segments(&s);
-					let keep = ids.len();
-					(ids, keep)
+					self.segments(&s)
 				}
 			}
+		}
+
+		/// The mark of the thinking that the template opened ([`crate::chat::print_open`]). Muse-Glimmer
+		/// opens it itself ([`Messages`]).
+		fn print_open(&self) {
+			if self.family != Family::Muse {
+				crate::chat::print_open(self.think);
+			}
+		}
+
+		fn segments(&self, s: &[Segment]) -> Feed {
+			let ids = self.tok.encode_segments(s);
+			let keep = ids.len();
+			(ids, keep)
+		}
+
+		/// The token that stands for one of an image's.
+		fn pad(&self) -> Option<u32> {
+			self.tok.token_id(self.family.format().image.pad)
 		}
 
 		/// Whether a reply's thinking is left out of the turns after it.
@@ -288,11 +444,12 @@ mod on_card {
 		}
 	}
 
-	/// A reply, printed as it comes; the number of its tokens and of the calls.
+	/// A reply, printed as it comes; the number of its tokens and of the calls. `templated`: it is one to
+	/// a chat's prompt.
 	#[allow(clippy::too_many_arguments)]
 	fn reply(
 		eng: &mut Chat,
-		w: &Writer<'_>,
+		(w, templated): (&Writer<'_>, bool),
 		rows: Vec<Vec<f32>>,
 		history: &mut Vec<u32>,
 		stop: &[u32],
@@ -304,6 +461,9 @@ mod on_card {
 		let think_end = tok
 			.token_id(QWEN4.think_close)
 			.filter(|_| w.family == Family::Qwen4);
+		// (without thinking the reply is opened up to its text)
+		let mut messages =
+			(w.family == Family::Muse).then(|| Messages::new(tok, templated && w.think.enabled()));
 		let mut sd = StreamDecoder::new();
 		let n = decode(
 			eng,
@@ -317,6 +477,9 @@ mod on_card {
 				let mut piece = sd.push(tok, id, true);
 				if Some(id) == think_end {
 					piece += "\n</think>\n\n";
+				}
+				if let Some(m) = &mut messages {
+					piece = m.show(id, piece);
 				}
 				if !piece.is_empty() {
 					print!("{piece}");
@@ -357,7 +520,8 @@ mod on_card {
 			(Some(d), _) => {
 				let cfg = tower::describe(d)?.0;
 				let size = |f: &String| {
-					let g = image_grid(&cfg, &imgio::load(f)?, opts.max_image_tokens)?;
+					let img = imgio::load(f)?;
+					let g = cfg.grid([img.width, img.height], opts.max_image_tokens)?;
 					Ok(g.tokens())
 				};
 				images.iter().map(size).collect::<Result<_, String>>()?
@@ -394,17 +558,18 @@ mod on_card {
 		print!("{prompt}");
 		if templated {
 			println!();
-			crate::chat::print_open(opts.think);
+			w.print_open();
 		}
 		std::io::stdout().flush().ok();
 		let m = quant::cputime::Meter::start();
-		let rows = first_rows_mm(&mut eng, &tok, &ids, &seen)?;
+		let rows = first_rows_mm(&mut eng, w.pad(), &ids, &seen)?;
 		let (prefill_s, prefill_use) = m.read();
 		let mut history = ids.clone();
 		let mut rng = Rng::new(opts.seed);
 		let before = eng.eng.stats();
 		let m = quant::cputime::Meter::start();
-		let (produced, steps) = reply(&mut eng, &w, rows, &mut history, &stop, &opts, &mut rng)?;
+		let how = (&w, templated);
+		let (produced, steps) = reply(&mut eng, how, rows, &mut history, &stop, &opts, &mut rng)?;
 		let (decode_s, decode_use) = m.read();
 		eprintln!(
 			"  [perf] prefill={} tok in {:.1} ms ({:.2} tok/s)  decode={produced} tok in {:.1} ms ({:.2} tok/s{})",
@@ -472,7 +637,6 @@ mod on_card {
 			family: m.chat,
 			think,
 		};
-		let think_end = tok.token_id(m.chat.format().think_close);
 		let mut rng = Rng::new(opts.seed);
 		// all tokens, of which the engine has the first `eng.pos()`
 		let mut history: Vec<u32> = Vec::new();
@@ -521,13 +685,11 @@ mod on_card {
 			let (ids, keep) = match history.is_empty() {
 				true => w.first(system, line, &sizes),
 				false => {
-					let said = before.as_ref().map(|(at, _)| {
-						let end = history[*at..].iter().rposition(|&t| Some(t) == think_end);
+					let reply = before.as_ref().map(|(at, _)| {
 						next.truncate(*at);
-						let said = end.map_or(&[][..], |i| &history[at + i + 1..]);
-						tok.decode(said, true).trim().to_string()
+						&history[*at..]
 					});
-					w.next(said.as_deref(), line, &sizes)
+					w.next(reply, line, &sizes)
 				}
 			};
 			// where a later turn starts again
@@ -550,20 +712,21 @@ mod on_card {
 			let new = &history[history.len() - fed..];
 			let rows = if w.forgets() && keep < history.len() {
 				let (a, b) = new.split_at(new.len() - (history.len() - keep));
-				crate::engchat::feed_images(&mut eng, &tok, a, &seen)?;
+				crate::engchat::feed_images(&mut eng, w.pad(), a, &seen)?;
 				before = Some((keep, eng.eng.snapshot()?));
 				crate::engchat::first_rows(&mut eng, b)?
 			} else {
-				let rows = first_rows_mm(&mut eng, &tok, new, &seen)?;
+				let rows = first_rows_mm(&mut eng, w.pad(), new, &seen)?;
 				if w.forgets() {
 					before = Some((keep, eng.eng.snapshot()?));
 				}
 				rows
 			};
 			let prefill_s = t.elapsed().as_secs_f64();
-			crate::chat::print_open(think);
+			w.print_open();
 			let t = std::time::Instant::now();
-			let (n, steps) = reply(&mut eng, &w, rows, &mut history, &stop, &opts, &mut rng)?;
+			let how = (&w, true);
+			let (n, steps) = reply(&mut eng, how, rows, &mut history, &stop, &opts, &mut rng)?;
 			let decode_s = t.elapsed().as_secs_f64();
 			eprintln!(
 				"  [perf] prefill={fed} tok in {:.1} ms ({:.2} tok/s)  decode={n} tok in {:.1} ms ({:.2} tok/s{})  context {}",
@@ -583,7 +746,7 @@ mod on_card {
 	struct Served {
 		chat: Chat,
 		nv: usize,
-		max_image_tokens: usize,
+		max_image_tokens: Option<usize>,
 	}
 
 	impl server::Engine for Served {
@@ -659,18 +822,18 @@ mod on_card {
 			self.chat.eng.spec_k()
 		}
 
-		fn verify(&mut self, ids: &[u32]) -> Result<server::Rows<'_>, String> {
+		fn verify(&mut self, fed: &Fed) -> Result<server::Rows<'_>, String> {
 			let v = self.chat.eng.vocab();
 			Ok(server::Rows::In(
-				self.chat.eng.verify(ids)?,
+				self.chat.eng.verify(fed)?,
 				v,
 				self.nv.min(v),
 			))
 		}
 
-		fn accept(&mut self, n: usize, next: Option<u32>) -> Result<Vec<u32>, String> {
-			self.chat.eng.commit(n)?;
-			next.map_or(Ok(Vec::new()), |t| self.chat.eng.drafts(t))
+		fn accept(&mut self, path: &[usize], next: Option<u32>) -> Result<Fed, String> {
+			self.chat.eng.commit(path)?;
+			next.map_or(Ok(Fed::default()), |t| self.chat.eng.drafts(t))
 		}
 
 		fn set_coupling(&mut self, c: Option<sampler::Coupling>) {
@@ -723,30 +886,38 @@ mod on_card {
 		port: u16,
 		ctx: usize,
 		cache: &server::CacheOpts,
-		max_image_tokens: usize,
+		max_image_tokens: Option<usize>,
 	) -> Res {
 		let c = &m.config;
 		let most = m.trained;
 		let (tok, stop) = tokenizer(c, m.chat)?;
 		let chat = Chat::load(c, context(ctx, most))?;
+		if cfg.tune.is_some() && m.chat == Family::Muse && !chat.eng.has_dflash() {
+			return Err(format!(
+				"{} runs without a drafter whose knobs could be tuned",
+				m.name
+			)
+			.into());
+		}
 		let nv = tok.vocab_size();
 		// (a saved state holds the drafter's keys and values)
-		let mut tag = tag(&m.path, c)?;
-		if c.arch == chat::config::Arch::Qwen35 {
-			tag = format!("{tag} {}", chat::qwen35::STATES);
-		}
+		let states = match c.arch {
+			chat::config::Arch::Qwen4 => chat::layers::STATES,
+			_ => chat::qwen35::STATES,
+		};
+		let tag = format!("{} {states}", tag(&m.path, c)?);
 		let (with, tag) = match chat.eng.has_dflash() {
 			true => (", DFlash2", tag + " dflash"),
 			false => ("", tag),
 		};
-		let drafter = match (chat.eng.has_dflash(), chat.eng.spec_k() > 1) {
+		let drafter = match (chat.eng.has_dflash(), c.mtp.is_some()) {
 			(true, _) => server::Drafter::Dflash,
 			(false, true) => server::Drafter::Mtp,
 			(false, false) => server::Drafter::None,
 		};
 		let family = match c.arch {
 			chat::config::Arch::Qwen4 => server::Family::Qwen4,
-			chat::config::Arch::Qwen35 => server::Family::Qwen35,
+			chat::config::Arch::Qwen35 | chat::config::Arch::Muse => server::Family::Qwen35,
 		};
 		let info = server::EngineInfo {
 			name: format!("{} (discrete GPU{with})", m.name),
@@ -759,10 +930,11 @@ mod on_card {
 			stop,
 			tag,
 			image: chat.vision().map(|(c, _)| server::ImageGeom {
+				rules: c.rules,
 				patch: c.patch,
 				merge: c.merge,
-				min_tokens: least_tokens(c),
-				max_tokens: max_image_tokens,
+				min_tokens: c.least.unwrap_or(vision::DEFAULT_MIN_TOKENS),
+				max_tokens: c.cap(max_image_tokens),
 			}),
 			chat: m.chat,
 		};
@@ -802,6 +974,84 @@ mod on_card {
 				];
 				assert_eq!(fed, render(&turns, &[], t.effort, true, true));
 			}
+		}
+
+		/// The same for Muse-Glimmer's format.
+		#[test]
+		fn muse_turns_follow_as_in_a_whole_prompt() {
+			use muse::{To, Turn as T};
+			for (t, thought) in [
+				(Thinking::OFF, ""),
+				(Thinking::on(tokenizer::Effort::Medium), "Hm."),
+			] {
+				let mut fed = opening_muse(Some("Be terse."), message("Hi", &[3]), t);
+				// what the model writes: to whom, if that is open, and the text
+				if t.enabled() {
+					let to = fed.pop().unwrap().text;
+					fed.push(Segment::text(to.clone() + " to=self"));
+					fed.push(Segment::control("<|message|>"));
+					fed.push(Segment::text(thought));
+					fed.push(Segment::control(MUSE.think_close));
+					fed.push(Segment::control(MUSE.turn_open));
+					fed.push(Segment::text(to + " to=user"));
+					fed.push(Segment::control("<|message|>"));
+				}
+				fed.push(Segment::text("Hello."));
+				fed.extend(following_muse(message("And <|eot|> now?", &[]), t));
+				let turns = [
+					T::System(part("Be terse.")),
+					T::User(message("Hi", &[3])),
+					T::Assistant {
+						reasoning: thought.into(),
+						content: part("Hello."),
+						to: To::User,
+						calls: Vec::new(),
+					},
+					T::User(part("And <|eot|> now?")),
+				];
+				let date = muse::today();
+				let whole = muse::render(&turns, &[], t.effort, Some(&date), true).unwrap();
+				assert_eq!(fed, whole);
+			}
+		}
+
+		/// What a reply says without its thinking, and what of it is printed.
+		#[test]
+		fn muse_replies_show_and_keep_what_is_said() {
+			const S: u32 = 1; // <|start|>
+			const M: u32 = 2; // <|message|>
+			const E: u32 = 3; // <|eom|>
+			let words = [
+				"assistant",
+				" to=self",
+				" to=commentary",
+				" to=user",
+				"Hm.",
+				"Wait.",
+				"Hello",
+			];
+			let [role, own, all, user, hm, wait, hello] = std::array::from_fn(|i| 10 + i as u32);
+			let reply = [
+				own, M, hm, E, S, role, all, M, wait, E, S, role, own, M, hm, E, S, role, user, M,
+				hello,
+			];
+			let thinks = |m: &[u32]| m[0] == own;
+			let said = [all, M, wait, E, S, role, user, M, hello];
+			assert_eq!(spoken(&reply, S, &[role], thinks), said);
+			assert_eq!(spoken(&said, S, &[role], thinks), said);
+			assert!(spoken(&[own, M, hm], S, &[role], thinks).is_empty());
+			let mut m = Messages {
+				start: Some(S),
+				message: Some(M),
+				end: Some(E),
+				header: Some(String::new()),
+				thinks: false,
+			};
+			let text = |id: u32| words.get(id as usize - 10).unwrap_or(&"").to_string();
+			let show = |id: &u32| m.show(*id, if *id < 10 { String::new() } else { text(*id) });
+			let shown: String = reply.iter().map(show).collect();
+			let thought = "<think>\nHm.\n</think>\n\n";
+			assert_eq!(shown, format!("{thought}Wait.\n\n{thought}Hello"));
 		}
 
 		/// The same for Qwen3.8's format, against the template's renderer.

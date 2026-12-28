@@ -22,7 +22,9 @@ layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer By
 
 // streams, the norms' epsilon
 #define HC 4u
+#ifndef EPS
 #define EPS 1e-6
+#endif
 
 // the invocation's place in its workgroup, its lanes in subgroup order
 #define LANE (gl_SubgroupID * 32u + gl_SubgroupInvocationID)

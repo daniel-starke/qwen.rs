@@ -1,5 +1,6 @@
 //! The discrete GPU for kernels with cooperative matrices: one compute and
-//! one transfer queue, plain buffers by memory kind, each with an address
+//! one transfer queue, another one for jobs beside these where it is asked
+//! for, plain buffers by memory kind, each with an address
 //! kernels can follow, pipelines with push and specialization constants,
 //! recorded jobs with GPU timestamps. It brings no kernels of its own: the
 //! engines and builds that use it do.
@@ -85,6 +86,8 @@ pub struct Device {
 	dev: ash::Device,
 	comp: Queue,
 	xfer: Queue,
+	/// [`Card::aside`]
+	side: Option<Queue>,
 	ext_host: ash::ext::external_memory_host::Device,
 	mp: vk::PhysicalDeviceMemoryProperties,
 	/// the heap of the card's memory
@@ -117,12 +120,16 @@ pub struct Device {
 /// A handle of the device; jobs hold one too. Jobs of one queue need a lock
 /// around their submission when several threads submit them.
 #[derive(Clone)]
-pub struct Card(Arc<Device>);
+pub struct Card {
+	of: Arc<Device>,
+	/// jobs go to the queue on the side
+	aside: bool,
+}
 
 impl std::ops::Deref for Card {
 	type Target = Device;
 	fn deref(&self) -> &Device {
-		&self.0
+		&self.of
 	}
 }
 
@@ -158,10 +165,16 @@ impl Card {
 	/// The first discrete GPU, or the adapter whose name contains `name`
 	/// (any case).
 	pub fn new(name: Option<&str>) -> Result<Card, String> {
-		unsafe { Self::init(name) }
+		unsafe { Self::init(name, false) }
 	}
 
-	unsafe fn init(name: Option<&str>) -> Result<Card, String> {
+	/// [`Card::new`] with another queue ([`Card::aside`]). Its own jobs go to the graphics queue: when both have
+	/// some, these get most of what they would have alone.
+	pub fn with_side(name: Option<&str>) -> Result<Card, String> {
+		unsafe { Self::init(name, true) }
+	}
+
+	unsafe fn init(name: Option<&str>, two: bool) -> Result<Card, String> {
 		let e = |w: &'static str| move |r: vk::Result| format!("{w}: {r}");
 		let entry = ash::Entry::load().map_err(|e| e.to_string())?;
 		let app = vk::ApplicationInfo {
@@ -243,13 +256,21 @@ impl Card {
 			.or(fam(c, vk::QueueFlags::empty()))
 			.ok_or("no compute queue")?;
 		let qf_t = fam(vk::QueueFlags::TRANSFER, g | c).ok_or("no transfer queue")?;
+		// (two compute queues share the card less well)
+		let both = fam(g | c, vk::QueueFlags::empty()).filter(|&f| two && f != qf_c);
+		let (qf_c, qf_s) = match both {
+			Some(f) => (f, Some(qf_c)),
+			None => (qf_c, None),
+		};
 		let prio = [1.0f32];
-		let qci = [qf_c, qf_t].map(|f| vk::DeviceQueueCreateInfo {
+		let fams: Vec<u32> = [qf_c, qf_t].into_iter().chain(qf_s).collect();
+		let one = |&f: &u32| vk::DeviceQueueCreateInfo {
 			queue_family_index: f,
 			queue_count: 1,
 			p_queue_priorities: prio.as_ptr(),
 			..Default::default()
-		});
+		};
+		let qci: Vec<_> = fams.iter().map(one).collect();
 		let mut ext = vec![
 			c"VK_KHR_cooperative_matrix".as_ptr(),
 			c"VK_EXT_external_memory_host".as_ptr(),
@@ -318,7 +339,7 @@ impl Card {
 				pd,
 				&vk::DeviceCreateInfo {
 					p_next: &f as *const _ as *const c_void,
-					queue_create_info_count: 2,
+					queue_create_info_count: qci.len() as u32,
 					p_queue_create_infos: qci.as_ptr(),
 					enabled_extension_count: ext.len() as u32,
 					pp_enabled_extension_names: ext.as_ptr(),
@@ -343,6 +364,7 @@ impl Card {
 			})
 		};
 		let (comp, xfer) = (queue(qf_c)?, queue(qf_t)?);
+		let side = qf_s.map(queue).transpose()?;
 		let b: Vec<_> = (0..BINDINGS)
 			.map(|i| vk::DescriptorSetLayoutBinding {
 				binding: i,
@@ -396,13 +418,14 @@ impl Card {
 		let watch = debug
 			.map(|d| watch::Watch::new(&inst, &dev, d))
 			.transpose()?;
-		Ok(Card(Arc::new(Device {
+		let of = Arc::new(Device {
 			entry,
 			inst,
 			pd,
 			dev,
 			comp,
 			xfer,
+			side,
 			ext_host,
 			mp,
 			heap,
@@ -418,7 +441,8 @@ impl Card {
 			over: AtomicBool::new(false),
 			watch,
 			name,
-		})))
+		});
+		Ok(Card { of, aside: false })
 	}
 
 	/// Whether a job failed. All jobs fail from then on; a new [`Card`] is needed.
@@ -586,7 +610,8 @@ impl Card {
 	}
 
 	unsafe fn create(&self, size: u64, next: *const c_void) -> Result<vk::Buffer, String> {
-		let fam = [self.comp.qf, self.xfer.qf];
+		let all = [&self.comp, &self.xfer].into_iter().chain(&self.side);
+		let fam: Vec<u32> = all.map(|q| q.qf).collect();
 		self.dev
 			.create_buffer(
 				&vk::BufferCreateInfo {
@@ -598,7 +623,7 @@ impl Card {
 						| vk::BufferUsageFlags::TRANSFER_DST
 						| vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
 					sharing_mode: vk::SharingMode::CONCURRENT,
-					queue_family_index_count: 2,
+					queue_family_index_count: fam.len() as u32,
 					p_queue_family_indices: fam.as_ptr(),
 					..Default::default()
 				},
@@ -979,11 +1004,20 @@ impl Card {
 		self.record_copy(c)?.run()
 	}
 
+	/// The same card, whose jobs and copies go to a queue of their own and run at the same time as those of
+	/// `self`: for one other thread. None without [`Card::with_side`] or if the card has no such queue.
+	pub fn aside(&self) -> Option<Card> {
+		self.side.as_ref().map(|_| Card {
+			of: self.of.clone(),
+			aside: true,
+		})
+	}
+
 	fn queue(&self, compute: bool) -> &Queue {
-		if compute {
-			&self.comp
-		} else {
-			&self.xfer
+		match &self.side {
+			Some(q) if self.aside => q,
+			_ if compute => &self.comp,
+			_ => &self.xfer,
 		}
 	}
 
@@ -1189,7 +1223,7 @@ impl Drop for Device {
 			return;
 		}
 		unsafe {
-			for q in [&self.comp, &self.xfer] {
+			for q in [&self.comp, &self.xfer].into_iter().chain(&self.side) {
 				self.dev.destroy_command_pool(q.pool, None);
 			}
 			self.dev.destroy_descriptor_pool(self.dpool, None);

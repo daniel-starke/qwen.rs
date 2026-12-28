@@ -10,7 +10,7 @@ rather than against itself. Regenerating is only needed when adding a case; the
 checked-in data is what the tests assert against.
 """
 import os, struct
-from PIL import Image
+from PIL import Image, ImageOps
 
 OUT = os.path.join("crates", "imgio", "tests", "data")
 os.makedirs(OUT, exist_ok=True)
@@ -55,6 +55,15 @@ save_ref("rgba8.ref.ppm", rgba)   # alpha is opaque, so dropping it == convert
 bw = gray.convert("1")
 bw.save(os.path.join(OUT, "bw1.png"), bits=1)
 save_ref("bw1.ref.ppm", bw)
+
+# a camera's note how to turn the pixels (EXIF orientation), in lossless files so that the turn alone
+# is compared; Pillow's `exif_transpose` is the reference
+for k in range(2, 9):
+    ex = Image.Exif()
+    ex[0x0112] = k
+    rgb.save(os.path.join(OUT, f"turned{k}.png"), exif=ex)
+    with Image.open(os.path.join(OUT, f"turned{k}.png")) as im:
+        save_ref(f"turned{k}.ref.ppm", ImageOps.exif_transpose(im))
 
 # --- BMP / PPM --------------------------------------------------------------
 rgb.save(os.path.join(OUT, "rgb8.bmp"))

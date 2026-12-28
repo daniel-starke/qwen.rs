@@ -1,0 +1,294 @@
+<|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs
+
+Knowledge cutoff: 2026-02-28.
+
+Current date: 2026-12-23.
+
+You are a coding agent working in the user's repository. Keep changes small, run the tests before you report, and never push. Answer in plain text.
+
+In this environment you have access to a set of tools you can use to answer the user's question.
+
+You can invoke a function by writing a "<atem:function_calls>" block like the following:
+<atem:function_calls>
+<atem:invoke name="$FUNCTION_NAME">
+<atem:parameter name="$PARAMETER_NAME">$PARAMETER_VALUE</atem:parameter>
+...
+</atem:invoke>
+</atem:function_calls>
+
+String and scalar parameters should be specified as is, while lists and objects should use JSON format. Note that spaces for string values are not stripped. The output is not expected to be valid XML and is parsed with regular expressions.
+Here are the functions available in JSONSchema format:
+// Tool metadata
+{"name": "", "description": ""}
+// Function schemas
+{"name": "read_file", "description": "Read a text file and return its lines with line numbers.", "parameters": {"type": "object", "properties": {"path": {"type": "string", "description": "Path relative to the workspace root"}, "offset": {"type": "integer", "description": "First line, 1-based"}, "limit": {"type": "integer"}}, "required": ["path"], "additionalProperties": false}}
+{"name": "edit_file", "description": "Replace one exact occurrence of old_text by new_text.", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "old_text": {"type": "string"}, "new_text": {"type": "string"}}, "required": ["path", "old_text", "new_text"], "additionalProperties": false}}
+{"name": "grep", "description": "Search the workspace with a regular expression.", "parameters": {"type": "object", "properties": {"pattern": {"type": "string"}, "glob": {"type": "string", "description": "Only files that match, e.g. **/*.py"}}, "required": ["pattern"], "additionalProperties": false}}
+{"name": "run", "description": "Run a shell command and return its output and exit code.", "parameters": {"type": "object", "properties": {"command": {"type": "string"}, "timeout_s": {"type": "integer", "description": "Default 120"}}, "required": ["command"], "additionalProperties": false}}
+
+Here are examples of how to call functions in the tool set. To make parallel tool calls, emit each call as its own message (one tool call per message) in consecutive messages, as shown below:
+(If the tool namespace is not specified, invoke the function directly as `example_function_name_1` rather than `example_tool_name_1.example_function_name_1`)
+
+to=example_tool_name_1.example_function_name_1
+
+<atem:function_calls>
+<atem:invoke name="example_tool_name_1.example_function_name_1">
+<atem:parameter name="example_parameter_1">value_1</atem:parameter>
+</atem:invoke>
+</atem:function_calls>
+
+to=example_tool_name_2.example_function_name_2
+
+<atem:function_calls>
+<atem:invoke name="example_tool_name_2.example_function_name_2">
+<atem:parameter name="example_parameter_2">This is the value for the second parameter
+that can span
+"multiple" lines
+</atem:parameter>
+<atem:parameter name="example_parameter_3">value_3</atem:parameter>
+</atem:invoke>
+</atem:function_calls>
+
+Tool Use Constraints:
+You can only invoke one tool call in a single message. To invoke multiple tools in parallel, emit them across separate messages in the same assistant turn, one per message.
+
+Reasoning strength: 256.
+
+Use the appropriate recipient for each message:
+
+- "self": private reasoning and tool planning.
+- "commentary": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.
+- "tool" or "[tool name]": the name of the tool to call.
+- "user": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.
+
+# Valid recipients: "self", "commentary", "[func_name] (e.g., read_file)", "user".<|eot|><|start|>user<|message|>The nightly import drops rows when two suppliers use the same article number. Can you find out why and fix it? The code is in importer/.<|eot|><|start|>assistant to=self<|message|>The user says rows vanish when two suppliers share an article number. That smells like a dictionary or a unique key built from the article number alone. I'll look for where the key is built.<|eom|><|start|>assistant to=commentary<|message|>I'll look for the place where rows are keyed.<|eom|><|start|>assistant to=grep<|message|><atem:function_calls>
+<atem:invoke name="grep">
+<atem:parameter name="pattern">article_no</atem:parameter>
+<atem:parameter name="glob">importer/**/*.py</atem:parameter>
+</atem:invoke>
+</atem:function_calls><|eom|><|start|>assistant to=run<|message|><atem:function_calls>
+<atem:invoke name="run">
+<atem:parameter name="command">ls -la importer tests && git log --oneline -5</atem:parameter>
+</atem:invoke>
+</atem:function_calls><|eot|><|start|>tool grep<|message|><tool_output name="grep">
+importer/merge.py:14:    by_article = {}
+importer/merge.py:16:        by_article[row.article_no] = row
+importer/merge.py:31:        if row.article_no not in seen:
+importer/model.py:9:    article_no: str
+importer/model.py:10:    supplier_id: int
+
+</tool_output><|eot|><|start|>tool run<|message|><tool_output name="run">
+importer:
+total 24
+-rw-r--r-- 1 ci ci  812 merge.py
+-rw-r--r-- 1 ci ci  430 model.py
+-rw-r--r-- 1 ci ci 1904 reader.py
+
+tests:
+total 8
+-rw-r--r-- 1 ci ci  655 test_merge.py
+
+9f31c2a reader: accept semicolon separated files
+41d07be merge: keep the newest row of an article
+c8810e5 first import
+
+</tool_output><|eot|><|start|>assistant to=read_file<|message|><atem:function_calls>
+<atem:invoke name="read_file">
+<atem:parameter name="path">importer/merge.py</atem:parameter>
+</atem:invoke>
+</atem:function_calls><|eom|><|start|>assistant to=read_file<|message|><atem:function_calls>
+<atem:invoke name="read_file">
+<atem:parameter name="path">tests/test_merge.py</atem:parameter>
+</atem:invoke>
+</atem:function_calls><|eot|><|start|>tool read_file<|message|><tool_output name="read_file">
+1  from importer.model import Row
+2  
+3  
+4  def newest(a: Row, b: Row) -> Row:
+5      return a if a.changed_at >= b.changed_at else b
+6  
+7  
+8  def merge(rows: list[Row]) -> list[Row]:
+9      """One row per article: the newest.
+10 
+11     The order of the result is the order of first appearance.
+12     """
+13 
+14     by_article = {}
+15     for row in rows:
+16         by_article[row.article_no] = row
+17     return list(by_article.values())
+
+</tool_output><|eot|><|start|>tool read_file<|message|><tool_output name="read_file">
+1  from datetime import date
+2  
+3  from importer.merge import merge
+4  from importer.model import Row
+5  
+6  
+7  def row(no, supplier, day, price=100):
+8      return Row(article_no=no, supplier_id=supplier, changed_at=date(2025, 3, day), price_cents=price)
+9  
+10 
+11 def test_keeps_one_row_per_article():
+12     assert len(merge([row("A1", 1, 1), row("A1", 1, 2)])) == 1
+
+</tool_output><|eot|><|start|>assistant to=self<|message|>Two bugs. First, the key is article_no alone, so supplier 2's A1 overwrites supplier 1's A1: the dropped rows. Second, `newest` is never called: the last row in file order wins, not the newest, although the docstring promises the newest. The existing test doesn't notice since it only checks the length.
+
+Fix both: key on (supplier_id, article_no), and call newest. dict keeps the first insertion's position on overwrite, so the documented order still holds. The second fix changes behaviour beyond the question, but it is what the docstring says; I should mention it.<|eom|><|start|>assistant to=commentary<|message|>The key is the article number alone, so one supplier's row overwrites the other's. `newest` is also never called: the last row in the file wins, whatever its date. I'll fix both and add tests.<|eom|><|start|>assistant to=edit_file<|message|><atem:function_calls>
+<atem:invoke name="edit_file">
+<atem:parameter name="path">importer/merge.py</atem:parameter>
+<atem:parameter name="old_text">    by_article = {}
+    for row in rows:
+        by_article[row.article_no] = row
+    return list(by_article.values())
+</atem:parameter>
+<atem:parameter name="new_text">    kept: dict[tuple[int, str], Row] = {}
+    for row in rows:
+        key = (row.supplier_id, row.article_no)
+        kept[key] = newest(row, kept[key]) if key in kept else row
+    return list(kept.values())
+</atem:parameter>
+</atem:invoke>
+</atem:function_calls><|eot|><|start|>tool edit_file<|message|><tool_output name="edit_file">
+ok: 1 replacement
+</tool_output><|eot|><|start|>assistant to=run<|message|><atem:function_calls>
+<atem:invoke name="run">
+<atem:parameter name="command">cat >> tests/test_merge.py <<'EOF'
+
+
+def test_suppliers_do_not_share_articles():
+    rows = [row("A1", 1, 1), row("A1", 2, 1)]
+    assert merge(rows) == rows
+
+
+def test_the_newest_row_wins_whatever_the_order():
+    old, new = row("A1", 1, 1, 100), row("A1", 1, 9, 120)
+    assert merge([new, old]) == [new]
+    assert merge([old, new]) == [new]
+EOF
+python -m pytest -q</atem:parameter>
+<atem:parameter name="timeout_s">300</atem:parameter>
+</atem:invoke>
+</atem:function_calls><|eot|><|start|>tool run<|message|><tool_output name="run">
+...                                                                      [100%]
+3 passed in 0.04s
+[exit code 0]
+</tool_output><|eot|><|start|>assistant to=self<|message|>All three pass. Report briefly, mention the second behaviour change.<|eom|><|start|>assistant to=user<|message|>Fixed in `importer/merge.py`; the three tests pass.
+
+- **Dropped rows:** rows were keyed by article number only. The key is now supplier and article number.
+- **Wrong row kept:** for duplicates within one supplier, the last row in the file won. Now the newest `changed_at` wins, as the docstring says. Prices can change in the next import if a file lists an older row last.
+
+I added a test for each case. Rows lost in earlier imports come back only when those files are imported again.<|eot|><|start|>user<|message|>Great. Which files would I have to re-import? They're in /data/in, one per day, named import-YYYY-MM-DD.csv.<|eot|><|start|>assistant to=self<|message|>Rows were lost since the first import, really, whenever two suppliers shared an article number within the same merge call. Find files in which the same article appears with different suppliers. Columns? Look at the header first.<|eom|><|start|>assistant to=run<|message|><atem:function_calls>
+<atem:invoke name="run">
+<atem:parameter name="command">ls /data/in | wc -l; head -n 3 /data/in/$(ls /data/in | tail -n 1)</atem:parameter>
+</atem:invoke>
+</atem:function_calls><|eot|><|start|>tool run<|message|><tool_output name="run">
+212
+supplier;article;changed;price
+17;A-1009;2025-06-02;1299
+17;A-1010;2025-06-02;249
+[exit code 0]
+</tool_output><|eot|><|start|>assistant to=run<|message|><atem:function_calls>
+<atem:invoke name="run">
+<atem:parameter name="command">cd /data/in && for f in import-*.csv; do
+  n=$(tail -n +2 "$f" | cut -d';' -f1,2 | sort -u | cut -d';' -f2 | sort | uniq -d | wc -l)
+  [ "$n" -gt 0 ] && echo "$f $n"
+done</atem:parameter>
+</atem:invoke>
+</atem:function_calls><|eot|><|start|>tool run<|message|><tool_output name="run">
+import-2025-04-11.csv 3
+import-2025-04-12.csv 3
+import-2025-05-30.csv 41
+[exit code 0]
+</tool_output><|eot|><|start|>assistant to=user<|message|>Three of the 212 files contain articles that two suppliers share:
+
+| File | Shared articles |
+|---|---|
+| `import-2025-04-11.csv` | 3 |
+| `import-2025-04-12.csv` | 3 |
+| `import-2025-05-30.csv` | 41 |
+
+Import them oldest first. I have not started the import.<|eot|><|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs
+
+Knowledge cutoff: 2026-02-28.
+
+Current date: 2026-12-23.
+
+Reasoning strength: 8.
+
+Use the appropriate recipient for each message:
+
+- "self": private reasoning and tool planning.
+- "commentary": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.
+- "user": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.
+
+# Valid recipients: "self", "commentary", "user".<|eot|><|start|>user<|message|>Kannst du mir in einfachen Worten erklären, warum der Himmel blau ist, der Sonnenuntergang aber rot?<|eot|><|start|>assistant to=user<|message|>Sonnenlicht ist eine Mischung aller Farben. Auf dem Weg durch die Luft stößt es auf winzige Gasmoleküle, und die lenken blaues Licht viel stärker ab als rotes. Dieses abgelenkte Blau erreicht uns aus allen Richtungen, deshalb wirkt der ganze Himmel blau.
+
+Am Abend steht die Sonne tief, und ihr Licht legt einen viel längeren Weg durch die Luft zurück. Unterwegs geht fast das gesamte Blau verloren. Übrig bleiben Gelb, Orange und Rot.<|eot|><|start|>user<|message|>Und warum ist er dann nicht violett? Violett hat doch eine noch kürzere Wellenlänge.<|eot|><|start|>assistant to=user<|message|>Gute Frage, denn violettes Licht wird tatsächlich noch stärker gestreut. Drei Gründe sprechen trotzdem für Blau:
+
+1. Die Sonne strahlt weniger Violett als Blau ab.
+2. Ein Teil davon wird schon in der oberen Atmosphäre verschluckt.
+3. Unsere Augen sind für Violett deutlich unempfindlicher.
+
+Aus der Mischung, die übrig bleibt, macht das Gehirn ein helles Blau.<|eot|><|start|>user<|message|>Schreib mir bitte eine kurze, höfliche E-Mail an meinen Vermieter: Die Heizung im Bad fällt seit Montag immer wieder aus, ich bin ab 16 Uhr zu Hause.<|eot|><|start|>assistant to=user<|message|>Betreff: Heizung im Bad fällt aus
+
+Sehr geehrte Damen und Herren,
+
+seit Montag fällt die Heizung im Badezimmer meiner Wohnung immer wieder aus. Ein Neustart am Thermostat hilft nur für kurze Zeit.
+
+Könnten Sie bitte einen Handwerker beauftragen? Ich bin werktags ab 16 Uhr zu Hause und kann nach Absprache auch einen früheren Termin einrichten.
+
+Vielen Dank und freundliche Grüße<|eot|><|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs
+
+Knowledge cutoff: 2026-02-28.
+
+Current date: 2026-12-23.
+
+Reasoning strength: 512.
+
+Use the appropriate recipient for each message:
+
+- "self": private reasoning and tool planning.
+- "commentary": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.
+- "user": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.
+
+# Valid recipients: "self", "commentary", "user".<|eot|><|start|>user<|message|>A tank fills through pipe A in 6 hours and through pipe B in 4 hours. A drain empties the full tank in 12 hours. All three are open and the tank starts one quarter full. How long until it is full?<|eot|><|start|>assistant to=self<|message|>Rates per hour: A 1/6, B 1/4, drain -1/12. Sum: 2/12 + 3/12 - 1/12 = 4/12 = 1/3. Remaining volume: 3/4. Time = (3/4) / (1/3) = 9/4 = 2.25 hours. Check: in 2.25 h A gives 0.375, B 0.5625, the drain takes 0.1875; the net is 0.75. Correct.<|eom|><|start|>assistant to=user<|message|>**2 hours 15 minutes.**
+
+Per hour, the pipes add $\frac16 + \frac14$ of the tank and the drain removes $\frac1{12}$:
+
+$$\frac{2}{12} + \frac{3}{12} - \frac{1}{12} = \frac{1}{3}$$
+
+Three quarters of the tank are still empty, so the time is $\frac34 : \frac13 = \frac94$ hours.<|eot|><|start|>user<|message|>Write that as a SQL query over a table flows(name, hours_to_full), where the drain has a negative value. And the same in JavaScript.<|eot|><|start|>assistant to=self<|message|>Rate is 1.0 / hours_to_full, the drain -12 gives -1/12. Time = 0.75 / sum(1.0/hours). Guard against a sum <= 0: the tank never fills.<|eom|><|start|>assistant to=user<|message|>```sql
+SELECT CASE WHEN SUM(1.0 / hours_to_full) > 0
+            THEN 0.75 / SUM(1.0 / hours_to_full)
+       END AS hours
+FROM flows;
+```
+
+```js
+function hoursUntilFull(flows, missing = 0.75) {
+  const rate = flows.reduce((sum, f) => sum + 1 / f.hoursToFull, 0);
+  return rate > 0 ? missing / rate : Infinity;
+}
+
+hoursUntilFull([{ hoursToFull: 6 }, { hoursToFull: 4 }, { hoursToFull: -12 }]); // 2.25
+```
+
+If the drain is at least as fast as the pipes, the tank never fills: the query returns `NULL`, the function `Infinity`.<|eot|><|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs
+
+Knowledge cutoff: 2026-02-28.
+
+Current date: 2026-12-23.
+
+Reasoning strength: 8.
+
+Use the appropriate recipient for each message:
+
+- "self": private reasoning and tool planning.
+- "commentary": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.
+- "user": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.
+
+# Valid recipients: "self", "commentary", "user".<|eot|><|start|>user<|message|>请用三句话解释什么是死锁，并给出一个避免它的办法。<|eot|><|start|>assistant to=self<|message|>用户要三句话加一个办法。简洁回答。<|eom|><|start|>assistant to=user<|message|>死锁是指两个或多个线程各自占有一把锁，同时又在等待对方手里的锁。因为谁都不肯先释放，所有相关线程都会永远停在那里。只要出现循环等待，程序就无法自行恢复。
+
+最常用的办法是规定全局的加锁顺序：所有线程都按同样的次序获取锁，循环等待就不可能出现。<|eot|><|start|>user<|message|>Réponds maintenant en français : et si je ne peux pas imposer cet ordre ?<|eot|><|start|>assistant to=user<|message|>Dans ce cas, utilise une acquisition avec délai : chaque thread tente de prendre le second verrou pendant un temps limité. S'il échoue, il libère le premier, attend une durée aléatoire et recommence. Le blocage devient alors une simple perte de temps, mais il faut que l'opération puisse être reprise depuis le début.<|eot|>

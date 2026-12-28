@@ -13,8 +13,8 @@ already failed unless the new path removes the reason.
 
 Relative gains describe the engine a technique was measured on. Read them as
 the order of magnitude to expect, not as a promise. Tags name that engine:
-**Qwen4**, **Flash-Next** and **27B** (the models on the discrete GPU, every
-phase there), **GGUF** (quantized weights on the cores and a smaller discrete
+**Qwen4**, **Flash-Next**, **27B**, **Loyal** and **Muse-Glimmer** (the models on the discrete GPU, every
+phase there), **MoE** (the build of the first two), **ACE Music** (a language model, a diffusion transformer and a decoder of sound), **OCR** and **Speech** (a vision tower, or an encoder of sound, with a small decoder), **GGUF** (quantized weights on the cores and a smaller discrete
 GPU), **NPU** (the dense model on the NPU), **Flash** (the MoE model on the
 NPU and iGPU for prefill, that GPU and the cores for decode), **Image** and
 **H3** (the diffusion transformers and VAEs). The GGUF, NPU and Flash engines
@@ -33,6 +33,14 @@ See [Method](#method) · [CPU kernels](#cpu-kernels) ·
 
 ## Method
 
+- **Know how much a model's results change by nothing at all.** Another seed for a noise that nobody hears changed a fifth as many texts as rounding all products
+  to 8 bits. Scales that cut each product's own error by 40 % did not lower the texts' divergence. What counts is the error rate on sets large enough
+  to see a tenth of a percent (Speech).
+- **Compare a row's bits alone and in company, by position and size of the call.** Variants of a kernel for other sizes did the same arithmetic on paper;
+  the driver fused a product and a sum in one and not in the other, and left out a rounding to f16 whose value goes on as f32. One token in many thousands showed it. Fuse by name (`fma`), and keep in f32 what is
+  only passed on (Speech).
+- **Read the hardware counters of single dispatches** in a GPU trace: L2 hit rate, share of VRAM's rate, activity of the matrix units, bank conflicts. They tell in a minute which
+  kernels wait for what; ablations of the largest one (no weights loaded, no activations loaded) tell what a remedy could bring before it is written (Speech).
 - **Read every element of a peak probe's results.** The compiler drops the half of a cooperative matrix product
   that nobody reads, and a probe that summed one element reported twice the card's rate. Kernels at three quarters
   of the real ceiling then looked as if they had room (Image).
@@ -40,6 +48,10 @@ See [Method](#method) · [CPU kernels](#cpu-kernels) ·
   on a core, and whether they share or queue for something in it (Image).
 - **Simulate a number format in the kernels there are before writing its own.** Rounding values onto the int8 grid and
   storing them as f16 again takes minutes and gives the accuracy of the real thing (Image).
+- **Put guard zones behind what kernels write.** Kernels that take addresses are checked by nobody, and where buffers are pieces of
+  a large allocation an overrun lands in the next piece without a fault. A megabyte of a known value behind each piece, read back
+  in one copy after each run, names the kernel at a twentieth more time; the same job with two different values must give the same bytes, which finds
+  stray reads. Off it costs nothing, and tests can always have it on.
 - **Find the bound first.** Decode is bound by reading weights, from DRAM for
   every byte that lives in RAM, and prefill by compute. While a decode is
   DRAM-bound, a lever that does not cut DRAM bytes per token does not move it.
@@ -50,6 +62,10 @@ See [Method](#method) · [CPU kernels](#cpu-kernels) ·
   phase: a device's queue, its kernel, or the host waiting for either.
 - **Test whether a phase is critical by injecting delay.** If added delay does
   not change the total, speeding that phase up will not either (Flash).
+- **Make the reference's random part too.** A model whose features are made with a faint noise differs from its reference in every value until the
+  same generator with the same seed is there. With it all texts and nearly all times are equal, and any difference is a fault of ours to look for (Speech).
+- **Compare a decoder of files with another one on thousands of real files, sample by sample.** Unit tests of every kind of block passed; one file in 2600 showed a shift by the
+  full width of a register, which some processors take for none (Speech).
 - **Do not trust a bound taken by removing work.** Dropping an operation can
   change the work downstream and overstate the possible gain (Flash).
 - **Run interleaved A/B rounds, never one run against one run.** A host can
@@ -78,7 +94,7 @@ See [Method](#method) · [CPU kernels](#cpu-kernels) ·
   intercept is a step's latency, ramp and tail. Intercepts and the steps that
   read no weights make up about half of the token. A kernel on that line is not slow by itself, and
   starting a product while the step ahead still runs does not remove the intercept either (Qwen4).
-  Ternary products behind compute-to-compute barriers cost about 2.4 us a step
+  Ternary products behind compute-to-compute barriers cost a fixed latency a step
   plus the compute of their last pair of blocks; workgroups that load their
   first weights and then wait on the previous step's completion counter
   instead of a barrier were 5 % slower, and each workgroup reading part of the
@@ -160,6 +176,18 @@ Other prefill passes:
   take the same time (Image, H3). It took a seventh off sparse attention, whose queries' rows were 512 bytes apart
   (Qwen4, Flash). Where weights are decoded or loaded beside it, and with rows 64 bytes apart, it gains only 0 to 5 %
   by itself (all chat models), but the best tile is another one afterwards: measure the sizes again (next item).
+- **Time each kernel with the gap between tiles and without.** Products that decode their weights are 4 to 9 % faster without it, whatever the size of the gap and of their shared memory (Muse-Glimmer, 27B), or
+  as fast (Qwen4's experts); products that load their weights as matrices, 4 to 9 % slower (Image, Loyal). Attention keeps it.
+- **Store a matrix tile by tile for products of a few positions.** Such a product waits for its weights. A 16 x 16 tile of f16 weights in one
+  piece comes from VRAM as whole lines, as 16 pieces of rows 32 bytes each: the same kernel reads large matrices up to twice as fast, and those for many
+  positions a tenth faster. Activations, keys and values in such tiles too, with partial sums of 64 products in f16 and more rows and positions a workgroup the more
+  texts there are, took two fifths off a call of 64 texts (OCR).
+- **Split a small matrix's rows over several subgroups.** With 16 or 32 rows a subgroup a matrix of 1536 rows keeps a few dozen subgroups busy, too few loads to
+  fill the memory's bandwidth, however fast each one is. Three to nine subgroups for the elements of the same 16 rows, their sums added in shared memory, take
+  a third to a sixth of the time (OCR, a model of 1536 channels; wide models have enough rows).
+- **Make a convolution a matrix over the pixels it sees.** One kernel gathers the pixels into rows, with stride, border, activation, concatenation and nearest
+  upsampling on the way, and the ordinary cooperative matrix product does the rest. A network of a hundred convolutions of many shapes needs a handful of
+  kernels then, and its products take as long as the gathering (OCR's layout model).
 - **Give a product's tiles more positions and fewer rows.** The weights of a tile, loaded or decoded, serve all its
   positions; the sums that fit the registers bound rows x positions. From 64 rows x 64 positions a subgroup to
   32 x 128 took 10 to 15 % off int8 products with many rows, from 64 x 32 to 32 x 64 a sixth off ternary ones, which had
@@ -171,19 +199,48 @@ Other prefill passes:
   Half the rows a subgroup is faster for these too, by a seventh. A piece of 4096 positions gains 3 % (Qwen4).
 - **Do not sum f16 products in f32 all the way.** The card multiplies f16 cooperative matrices into f32 sums at
   half the rate of f16 sums. Sums over 64 elements in f16 and those in f32 keep the error at the f16 inputs' own.
-  That needs activations without outliers, as after a Hadamard transform (Image).
+  But only behind a norm: a head that read a residual as it is got a row in which one channel was a hundred times as large as the others, and 64
+  products passed f16's range, in 0.5 % of the recordings of one language and none of the others. Such products are summed in f32, which also took
+  their error to a fourth (Speech).
+  That needs activations without outliers, as after a Hadamard transform (Image). Check it for each network: a language model and its vision tower
+  were as accurate as before, but the maps of a convolutional network three to four times as far off, where f32 sums cost 4 % of its time (OCR).
 - **Take int8 on both sides where the accuracy allows it**: twice the rate of f16 sums, four times that of f32
   sums, exact, half the weights' and activations' traffic. With a scale a row on transformed weights and
   activations a transformer's products ran 3.3x as fast as f16 ones with f32 sums, at a tenth more velocity
   error (Image). Against f16 sums they gained 1.9x, but doubled the error of a model whose f16 products had
   half of it (H3): the float noise of whole images, not a step's error, says whether that is too much. A scale
   per 256 elements took a fifth off the added error and cost a quarter of the speed, in registers.
+  Without any transform, a scale a row for weights and activations of an encoder of sound and its decoder took the
+  encoder's products -42 % and its attention, with int8 queries and keys and 32 keys a step, -65 %, half the weights' way to VRAM with
+  them; the errors on whole test sets stayed the same to a tenth of a percent of their number (Speech).
+- **Lay int8 weights in tiles of 16 rows x 32 columns, each in one piece**, as f16 ones: +24 % against whole rows one after the other,
+  with fewer joules a product (Speech).
+- **Issue all loads of a kernel's end before its first store.** A product that adds its tiles to a residual, loading and storing them by turns,
+  waited for each load by itself. With f16 values that had left the cache it took two to three times as long as with all tiles loaded first (Speech).
 - **Let workgroups that read the same weights follow each other**, over as many positions as leave their
   activations in the L2 cache. Rows first, a product read the whole matrix from VRAM for every tile of positions.
   Runs of 2048 positions first made it 1.25x as fast with f32 sums and 2.2x with f16 ones, which memory
-  had held back (Image). With pieces of 1024 positions the plain swap was a loss (see Rejected, 27B). It pays where
-  the matrix does not fit the L2 cache: runs of 1024 positions took 11 to 25 % off a build's f16 products, with the
-  same bits, and nothing off small matrices (27B).
+  had held back (Image). It pays where the matrix does not fit the L2 cache: runs of 1024 positions took 11 to 25 % off a
+  build's f16 products, with the same bits, and nothing off small matrices (27B). In a piece of 1024 positions let all of
+  them go over a run of rows, whose weights fill a quarter of the cache, before the next run: 1.35x to 1.6x for gate and up, 1.1x for down
+  (Muse-Glimmer). Only the plain swap, a workgroup's rows at a time, is a loss there. The sign: the same product at the
+  same width is much faster with fewer rows.
+- **Go through the tiles of a second moment in squares.** Each tile of `X^T X` reads two blocks of columns of all rows. In squares of 16 x 16 tiles, whose
+  columns fit the L2 cache, and with X in f16 once before instead of in every tile, the same bits took under half of the time (Muse-Glimmer).
+- **Decode weights in words, those that a lane has of the matrix.** A cooperative matrix of int8 cannot be made
+  of words, and filled element by element from a tile of codes it took three quarters of a product's instructions. A lane's elements are four times 4 bytes side by side: load the
+  codes of just these, decode four levels at a time in registers, and only the bytes are put together at the end (by shifts, not by unpacking a vector, which the driver makes a third more of).
+  Through shared memory, stored a step ahead and loaded as matrices, was 1.1x with the weights in VRAM and 1.3x together with runs of rows that fit the cache;
+  straight from registers is another 1.03x to 1.07x, 1.15x for tiles of few positions, with the same bits and half of the shared memory. Load the activations before the codes: the other order cost 4 %
+  (Muse-Glimmer, 27B). The product then draws the card's power limit, so its energy falls as its time does. An MoE's experts, decoded byte by byte before, took 0.78x to 0.52x the time with their weights in the cache, 0.86x to 0.54x
+  without, and prefill +3 % (Qwen4). There the codes that follow have to be loaded a step ahead, else each step waits for VRAM: a kernel that is timed with cached weights does not show it.
+- **Compute the SwiGLU in the product of gate and up.** A subgroup takes half of its rows from the one and half from the other, so one f16 result is written in place of two, a 64th of it, as some values
+  before the transform are above f16's range. One kernel then transforms and rounds a whole row at a time, a subgroup some blocks of it, in f16: what was between gate, up and down took a
+  quarter of its time, prefill +4 %. For a few positions two steps of small workgroups stay faster (Muse-Glimmer, 27B).
+- **Verify 9 to 16 positions with cooperative matrices whose weights come ahead.** Such a call is bound by VRAM if the arithmetic stays out of the
+  way; packed dot products are too slow for it, and a prefill kernel's tile of 16 positions, one step of columns ahead, waits for every step: 3x as long. Every subgroup is a
+  workgroup of its own with 16 rows, has eight steps of weights on their way while it computes the eight before, and uses shared memory only to turn words
+  into matrices, without a barrier between subgroups. 0.7x the time of the dot products; a call of 16 positions takes 1.24x as long as one of a single position, 1.8x before (Muse-Glimmer).
 - **Split a wide attention head's channels over the subgroups of a workgroup.** One head of 1152 channels has too many
   sums for a lane's registers. Eight subgroups with an eighth of the channels each add their parts of the scores
   through shared memory and keep their own values' sums: 11x a scalar f32 kernel (Image).
@@ -302,6 +359,14 @@ Other prefill passes:
   permutations included, one layer at a time through one scratch buffer: a
   model loads in seconds from the file as it was published, without a converted
   copy on disk (Loyal).
+- **Turn the keys of an attention with one query, so that a lane has whole keys.** Blocks of 32 keys lie by 16 bytes of each: a load is one
+  piece of memory, a score needs no sum over lanes, and with int8 it is exact. Then load only the values whose weight is more than a
+  thousandth of the largest: a quarter of them. Together with int8 half the time for attention over what a model hears (Speech).
+- **Have enough loads under way where the memory is slow to answer.** The profiler showed such a kernel waiting at its loads with the memory at
+  half its rate: eight rows at a time meant two dozen round trips. Four times as many rows a trip took a tenth off the whole call (Speech).
+- **Load a neighborhood once for many outputs.** A convolution over nine rows, a workgroup for each, was bound by the L2 cache, which gave every row nine
+  times; 16 rows a workgroup load each once and a half: half the time. Two small convolutions, of which the first wrote all its channels to
+  VRAM for the second, took a third less as one kernel that computes the first one's pixels again for each result (Speech).
 - **Read the driver's machine code before reasoning about a kernel's
   instruction mix.** With its shader disk cache pointed at an empty directory,
   the NVIDIA Vulkan driver writes each pipeline's compiled code (zstd-packed);
@@ -374,13 +439,24 @@ Other prefill passes:
 - **Split a query's attention into parts that can be joined.** A workgroup takes a run of keys and leaves its sums together with its largest score; a second step scales
   the parts to the largest of all. Keys and values are read once, no score is stored, and there are workgroups enough for a single query.
 - **Keep keys and values in int8 with a scale per row**, the products in f16 after converting the tile: the same accuracy as f16, half the bytes, twice the context in VRAM (27B).
+  With a block indexer that chooses blocks of the context too, whose own keys are apart: half the RAM of a long context, and where the bus had bound the
+  prefill, at the longest contexts, 1.45x its rate (Qwen4). Multiply the weights with the values' scales, not the values: then the products take the integers as they are. A model near the limit of its accuracy gate can miss it by
+  nothing but another draw of the noise: win the margin back where the error is made, not in the format that happened to tip it (Flash-Next).
+- **Order a matrix product's inner dimension by what a lane owns.** A sum over dimensions, or keys, may go in any order. If the columns of a tile stand for those elements that are neighbours in memory for the lane that
+  has them, the lane loads a row of a key in 16 bytes instead of 4 and the values of a block of positions in 8 instead of 2; only the order in which the other factor is staged changes. Together with int8
+  the attention took half the time, a prefill piece -8 to -10 % (Qwen4). With f16 values it is worth 0 to 4 % (Flash-Next, whose attention is a smaller part). The largest weight is then no longer exactly 1, and its rounding to f16 is the largest error of the sum, far below that of int8.
 - **Page keys and values that do not fit VRAM, and bring them ahead on the copy queue.** Pages of a fixed size in VRAM or RAM, reached through a table of addresses; a ring in VRAM that the
   transfer queue fills while the layers without attention compute, the page being written kept in VRAM too. Pages read by kernels between the attention's steps arrive at half the bus' rate and add
-  their time; ahead, a token deep in RAM costs what the bus takes beyond the layers' time: 2.7x faster with all keys and values in RAM (27B).
+  their time; ahead, a token deep in RAM costs what the bus takes beyond the layers' time: 2.7x faster with all keys and values in RAM (27B). Copy the same number of bytes at a time whatever a page
+  has: with pages a quarter as large, batches of four times as many make a deep token 22 % faster than the same number of pages; twice as many again bring nothing for a token (Muse-Glimmer).
+- **Write new keys and values to VRAM, and copy whole lines from there to RAM.** Kernels that store single bytes in host memory wait for the bus at each: with the page being written in RAM that was a third
+  of a prefill. Written to a page in VRAM, from which a small kernel copies the blocks of rows that changed, it is not measurable: prefill 1.5x to 2x faster with keys in RAM (27B), as fast as with all of them in VRAM (Muse-Glimmer).
+- **Let work buffers share memory where VRAM is short.** What a call of a few positions needs besides (sums of the attention) fits behind its few rows in the buffers of a piece, the queries fit behind the projections, and
+  an elementwise step writes in place. That made room for the ring of pages that come ahead, next to a drafter that takes all the rest: a token deep in the context 1.4x to 1.7x faster (Muse-Glimmer).
 - **Let the queries of a verify call share one read of the keys.** One workgroup scores a run of keys for all queries and heads that read them with cooperative matrices; a call of 8 deep in the
   context takes a third less time, a single token 5 % less (27B).
-- **Count registers before tiling attention.** Nsight Graphics showed the matrix units a third active and 7 warps a core, waiting on loads: four subgroups with a quarter of the columns each, two heads
-  sharing a key load, and each subgroup finishing one tile's scores took a quarter off prefill attention; three heads, or queries in shared memory, were slower (27B).
+- **Count registers before tiling attention.** Nsight Graphics showed the matrix units a third active and 7 warps a core, waiting on loads. Four subgroups with a quarter of the columns each, two heads
+  sharing a key load, and each subgroup finishing one tile's scores took a quarter off prefill attention (27B); sums that stay in registers took more than twice as much again, see "Keep all of an attention's sums in registers".
 - **Scale attention to a running maximum.** One pass over the keys with sums that are rescaled whenever the largest score so far grows replaces a pass for the maximum and one for the sums:
   every key is read once, +1 % prefill at 8k tokens (27B).
 - **Give one matrix tile more positions.** The weights of a tile are decoded once for all of its positions, so 128 positions a workgroup in place of 64 took 30 % off the matrix products of a dense prefill.
@@ -413,7 +489,7 @@ Other prefill passes:
 - **For short prompts let a kernel copy the missing experts the router chose** from host
   memory to the slots. The card knows them without the host, and few are missing: half the time of
   uploading all ahead at 64 tokens, the same at about 300, +25 to 40 % from 512 on.
-  With most experts in RAM, upload the half of each layer that the calibration used most and let the kernel copy
+  With most experts in RAM, upload the likeliest half of each layer and let the kernel copy
   the chosen ones of the others: up to 25 % faster than either way alone from 200 to 1000 tokens (Flash-Next).
 - **Build an MoE's lists on the card.** One workgroup counts, sums up and scatters a piece's
   routes in shared memory and writes the grids of the indirect dispatches that follow. No layer waits for
@@ -457,8 +533,9 @@ Other prefill passes:
   products, a serial one through the chunks. The serial part took 0.8-1.0 times the
   step form and the parallel part another third, 7 % slower end to end in six layouts.
   It does three quarters of the step form's FMAs, and its matrix products are bound by
-  shared-memory loads (four FMAs per 16-byte load), not by FMAs. It needs many
-  FMAs per shared load, or matrix units with the precision of the state (Qwen4).
+  shared-memory loads (four FMAs per 16-byte load), not by FMAs. It needs the matrix
+  units, for which f16 factors and f32 sums are precise enough ("Take a delta-net's
+  recurrence in blocks of positions", Qwen4).
 - **Split one query's attention into steps of many small workgroups**, less than
   half the time of the form that is fastest for many queries.
 - **Let neighbouring queries of a sparse attention share a workgroup** over the
@@ -489,9 +566,15 @@ Other prefill passes:
   ahead.** Uploading everything a layer lacks ahead of it costs the same whatever the prompt's
   length, more than the compute of a few hundred tokens. A kernel that copies what the router chose
   leaves no waits but copies at the rate the GPU reads host memory, half the copy engine's, and
-  it is on the critical path. Between the two, upload a fixed number of the missing experts that
-  calibration used most and copy the rest on demand: -6 to -9 % in the middle of the range. Below
-  it the missing experts, the rarely used ones, are too rarely chosen for a ranking to pick them (Qwen4).
+  it is on the critical path. Between the two, upload as many as the bus takes while the GPU computes and copy the rest on demand; that
+  number grows with about the root of the prompt's length, and the time over it is flat near the best one. Upload far fewer and the kernel
+  copies more, upload more and the GPU waits: up to a quarter less time than the better of the two ways alone (Qwen4).
+- **Rank what is not in VRAM by how often the text used it, over a long memory.** The missing experts are the rarely used ones, and a ranking from
+  calibration texts foretells poorly which of them a prompt takes. The uses of the text before, fading over some thousand positions, found half more of them with few uploads and an eighth more with many;
+  together with a number of uploads that follows the prompt's length -3 to -20 % time from 64 to 500 tokens, also where the subject changes with every prompt (Qwen4), and alone -8 to -15 % where most experts are in RAM (Flash-Next). The score that decides what stays in VRAM fades a hundred times
+  as fast and is the worse predictor here: what has left VRAM was all used long ago, so how often says more than how lately.
+- **Compare ways to handle a prompt on the same prompts, far apart in time.** With other prompts for each way the number of missing experts differed several times over between them and gave the wrong order; with
+  the same prompt right after another way had it, its experts were still in VRAM. Let every way go through one list, each from another place on (Qwen4).
 - **Upload beside the compute, in blocks of half a megabyte or more.** A copy
   queue at full rate costs a running kernel 2-7 %. Blocks of 64 KiB take
   almost twice as long per byte.
@@ -507,6 +590,39 @@ Other prefill passes:
 - **Give a small attention as many workgroups as fill the card, and load all of a workgroup's keys and values first.**
   A few queries over some thousand keys in 32 workgroups waited for one load after the other. A quarter of the keys a
   workgroup, all its tiles loaded before the first product, took the step to a third and a token -10 % (ACE Music).
+  The queries of a call share the keys, but not a workgroup: one that took all 16 positions one after the other waited 16 times; a
+  workgroup for each position took a quarter of the time, though every one loads the keys (Muse-Glimmer).
+- **Share a page of keys among a workgroup's subgroups, then the channels of its values.** Each of four subgroups scores a quarter of the keys; the largest scores and
+  the weights, few bytes, go through shared memory; then each sums a quarter of the channels over all keys. The chain of steps that wait for memory is a quarter as long,
+  and nothing is added up afterwards: a call with one text -13 %, with 4 or 16 texts -4 %. With a quarter of the keys and all channels for each subgroup the sums themselves
+  had to go through shared memory, 32 KiB a workgroup: -7 % with one text, but +6 % with four, as too few workgroups fit a core (OCR).
+- **Keep all of an attention's sums in registers where heads are narrow.** For heads of 128 a subgroup has 16 queries of one head, the four of a workgroup
+  heads that share keys and values, which go through shared memory a step ahead. With int8 queries the scores are exact integers at four times the
+  rate. 2.7x the rate of a kernel whose subgroups shared the columns and added the scores up
+  in shared memory, prefill 2x as fast at 130000 positions, KL unchanged (Muse-Glimmer). Bring the lanes' partial sums together where a page ends, or
+  the bits depend on where the pages are.
+- **Round an attention's weights to 8 bits of each step's largest one.** Leaving parts of the kernel out showed that neither the products nor the arithmetic held it up but the way of the f16 values through
+  shared memory. With the weights of a step of 64 keys, times the values' scales, as unsigned bytes relative to the query's largest one there, the values stay int8, half the bytes and half the products' time, and a
+  step's sums are exact. That was nearer to the exact result than f16 weights and sums over long texts, and further off, but far below the rounding of what follows, over a window. 1.3x the rate, prefill +17 % at 130000
+  positions and +22 % at 260000 (Muse-Glimmer). For heads of 256 a subgroup has room for 32 keys a step, and a workgroup takes two heads and two tiles of queries, where only 6 heads share their keys: 2.7x the rate of the kernel that
+  split the columns, prefill 1.4x as fast at 32000 positions, 1.9x at 100000, 2.3x at 260000 (27B), KL unchanged. The keys of a tile go in the order in which a lane has their scores, so nothing is exchanged between lanes.
+  Where each query reads a few thousand keys with a long flat tail of small weights (Qwen4's 512 blocks), 8 bits lose that tail: 50 times the error of f16 weights. Two matrices, of the lower and the upper bytes of 16 bits, cost
+  12 % of the attention's time and are nearer to the exact result than f16.
+- **Choose an attention's matrices so that a lane's elements are whole blocks.** The orders of dimensions, keys and value columns in the matrices are free. With queries as the left factor a lane's four scores of a row can be
+  the four positions of one block of keys: one entry of the block list, one test and one word of weights in place of four; keys, values and results load and store in vectors; and a query's largest score needs
+  two exchanges among four lanes, not five among all. With int8 queries, two barriers a step instead of four and nothing loaded inside a step's chain (each value product had waited for its own
+  load), the sparse attention took half the time (Qwen4).
+- **Make a matrix of bytes from words by shifts, close to where the words come from.** `int8_t(w >> 8 k)` for a lane's four neighbouring bytes compiles to nothing, `unpack8` to nine byte permutations a word. The driver also takes words to
+  pieces that come from a loop's last turn; an exclusive or with a run time zero before the shifts stops that (-12 %). Handing whole matrices on from turn to turn made it spill hundreds of registers.
+- **Do not let fresh loads cross a loop's edge or the end of a branch.** The driver copies what goes on under another name, and the copy waits for the load: loading ahead is worth nothing then. Turn the loop, so
+  that a step's scores are made at the end of the turn before and all loads are issued at its top (-5 %, Qwen4's sparse attention). And load at the last step its own operands once more in place of
+  `if (more) load(next)`, whose end is such a place: -9 % for an attention over all keys (Muse-Glimmer), -4 % for a recurrence (Qwen4), the same bits.
+  A product whose loads have most of a step to arrive gained nothing by it (27B, Muse-Glimmer). In the machine code these are `MOV`s of registers right behind the loads into them.
+- **Forbid the driver to unroll a loop whose body fills the registers.** It had made eight copies of an attention's step and put sums into local or shared memory for that: `[[dont_unroll]]` took another -5 % (heads of 128) and, with heads of 256, whose step
+  spilled hundreds of registers, -26 % together with the point before (27B, Loyal). Look for `STL` / `LDL` and for more shared memory than the source declares, in the shape the engine uses: with other constants the same source may look worse or better than it is.
+- **Watch the shared memory of kernels between memory-bound ones.** A kernel with 26 KiB a workgroup in place of 8 made a call 10 % slower, though
+  each step timed by itself took as long as before; its arrays now take turns in one piece (Muse-Glimmer).
+  Freeing another kernel of 26 KiB changed nothing, so measure the call.
 - **Let the number of workgroups divide well by the card's cores.** 512 on 70 cores are 7 on some and 8 on others, and all
   wait for those. At least 1024, of two rows if need be: -2 % a token (ACE Music), -1 % (27B). For calls of 8 positions
   it is a loss of 40 %, since every workgroup loads their inputs.
@@ -514,10 +630,16 @@ Other prefill passes:
   way to memory: -1 % a token (ACE Music). So do the second half of a product's short rows, loaded with the first:
   -1 % (ACE Music).
 - **Take a delta-net's recurrence in blocks of positions, as matrices.** In a block of 16 the updates are a triangular system
-  that depends on keys, queries and rates alone: its inverse and four matrices made of it, for all blocks at once, turn
-  the state's way through a block into 26 products of tiles instead of 16 steps that wait for each other. Recurrence and
-  convolution of a whole sequence took -55 %, at the same error (ACE Music's transformer). The bits are others than those of
-  single steps.
+  that depends on keys, queries and rates alone. With its inverse `N` and the matrix `T` of the queries' products with the block's own keys, both 16 x 16 and made for all
+  blocks at once, a block is `D = N (V - g K S)`, `O = g Q S + T D`, `S = g S + K^T D`: 26 products of tiles instead of 16 steps that wait for each other. A seventh of the step form's
+  time or less, at the same error of a layer (Qwen4). Three things made that out of a first form that took more than twice as long (ACE Music's transformer, which has had both): the keys and queries themselves are
+  multiplied, not four matrices made of them for each block and head, which were 17 times the bytes of `N` and `T`; the state never leaves
+  the registers, f32 in the sums and rounded to f16 as a factor; and a workgroup's four subgroups, each with 16 of a head's columns, share what a block needs, staged
+  a block ahead. For the state to be a factor without going through memory the whole recurrence has to be computed transposed: a lane holds the same elements of a sum and of a
+  left factor, but others of a right one. The bits are others than those of single steps, so calls of a few positions keep the steps. A sequence that is gone through from its end needs no other kernel for the
+  products: with the inverse and `T` made in the order of time and stored in the order of positions, only the blocks come in the other order, and what pads the last one comes first, where it changes nothing.
+- **Let a lane of a causal convolution walk along the positions.** With one position a workgroup every row is loaded by each of the four that read it. With 16 positions a lane, 19 rows loaded
+  at once, a quarter of the time (Qwen4).
 - **Multiply a pixel once with all taps of a convolution that has few outputs, and add the taps up afterwards.** A 7 x 7
   convolution to two channels loaded each of 128 inputs 49 times for tiles that were padded to 16 channels. As one dense
   product of 98 rows a pixel and a small kernel that sums over the neighbours it took a quarter of the time (ACE Music).
@@ -604,10 +726,28 @@ Other prefill passes:
   time, if it lowers a quadratic error with a ridge of 1 to 3 times the mean diagonal: a fifth less squared
   error of an expert on held-out tokens, an eighth less KL on chat and multilingual text, the same on code, in an unchanged
   format. Rows are independent, so it is parallel and repeatable (MoE).
+- **Encode a trellis code in blocks, and take everything out of the search that is not a choice.** A Viterbi search with GPTQ's
+  feedback along each path read two rows of the whole width for every weight, and walked every state's path back over all open weights. What all
+  earlier chains cost a chain is one matrix product before it, for all rows at once. Within a chain, blocks of 16 weights: what the open blocks cost
+  the next one is a cooperative matrix product of the paths' levels with the feedback, and a state carries what its path costs each weight that is still to come,
+  copied from state to state, so nothing is traced back. With the same delay the error is the same to a thousandth, in a seventh to an
+  eleventh of the time, the most for the widest matrices (Muse-Glimmer). A shorter delay is no way there: half of it cost 4 to 5 % of the error, a third 7 to 8 %.
+- **Factor the feedback on the card.** A blocked Cholesky with blocks of 128 factored in shared memory, their inverses in place of triangular
+  solves, and f16 products with f32 sums for the rest took a twentieth of the time on all cores. The moments, scaled to 1 in the mean so that the factor fits f16,
+  never cross the bus. The factor is off by a thousandth, the encoded matrices are as good, since their error is flat around its best feedback (Muse-Glimmer).
 - **Reach more bits by coding what a code leaves over with the same code again.** Encoder and
   decoder stay as they are, the decoder adds two levels, and each matrix can have one code or
   both. Give every row its own scale in both, chosen by the error within the levels plus what is
   cut off at their ends: with one ratio for a matrix the few heavy-tailed rows kept most of the error.
+- **Balance a matrix's columns when the layer before can take it up.** Where an untransformed matrix has columns with weights far larger than the others', they set the int8 scale of every row. Divided by its largest weight, a column takes its
+  share of the range, and the weights of the norm before the matrix are multiplied by the same. What else reads the normed values takes it back with one more factor where it has weights anyway. The error of the
+  matrix's output fell by half for no bytes and no time, the wrongly chosen experts of a layer by 15 %, the model's KL by 4 to 6 % (Flash-Next). The largest weight was better than the root mean square or softer norms, and
+  searching the rows' scales after it brought nothing.
+- **Find out where a model's error is made by starting it from the float model's streams at each depth.** What is left of the KL when the first layers are exact shows each range's share without a new build. Here it was spread over
+  two thirds of the layers, which spoke for a fault in all of them, and a table of every matrix's relative error named it (Flash-Next).
+- **Take off what all keys have in common before rounding them.** A softmax does not see an offset that is the same for all keys, so the mean of every channel and head, from the calibration texts, can go: one vector to subtract. In
+  one layer two nearly constant channels were many times larger than all others and left them a few of the 256 steps; without their mean the scores were more exact than with keys in f16. Rotated channels keep theirs. Then
+  a gain per channel, its root mean square to the power 0.6, folded into the norms of keys and queries (Flash-Next). The error of the scores on real queries shows this; the relative error of the keys hides it, as the large channels dominate it.
 - **With two codes, let the first scale reach the outliers.** Rows that are heavy-tailed in the basis they are stored in
   lose most at what the first scale cuts off, which the second code cannot bring back. Choosing the first scale for the error
   that the second one leaves, not for its own, made 8 bits in the trellis code better than int8; before that it was ten times worse (MoE).
@@ -704,6 +844,13 @@ Other prefill passes:
 - **Dense models tolerate 4 bits better than experts do.** In a trellis code with one scale per row and calibrated feedback a dense 27B model
   kept a third of the KL that a mixture of experts with the same code has on code. Its matrices see every calibration token, an expert only its own.
   Raising any one kind of matrix to 8 bits gained less than the measure's noise: try 4 bits everywhere before searching for a mix. That held for the parts that draft too: a drafter with 4 bits had as many drafts accepted as the float one.
+- **Measure a vendor's ready-made 4-bit weights before adopting their format.** Against NVFP4 weights (floats of 4 bits in blocks of 16 with a scale
+  each) of a dense 30B model the trellis code with one scale per row and calibrated feedback had less than half the KL on code, chat and multilingual text in
+  a tenth less memory. Its products took an eighth less time for a single position and a third less for long pieces: integers against
+  int8 activations, where the format's own activations need floating-point products (Muse-Glimmer).
+- **Look at how a KL is spread before hunting for its cause.** One dense model lost four times as much on chat as another in the same format. No matrix, layer range or input
+  was behind it: a hundredth of the positions carried half of the loss, and rounding the activations alone already moved those. Keeping the most sensitive input in
+  float helped the float weights and did nothing for the 4-bit ones (Muse-Glimmer).
 - **Every matrix in every format once, then any mix of them.** Encoding is the slow part of a format comparison. With a bank of encoded
   matrices a run of the whole model takes about a twentieth of the encoding time, and a dozen mixes share one pass over the layers.
 
@@ -716,6 +863,19 @@ Other prefill passes:
   inverse transform, another window length, more sampler steps, rendering in overlapping windows.
 - **Test every shared part once by itself.** A listening test of a port against its original says nothing about a fault that
   both have; a part that all variants share stays unsuspected (ACE Music's decoder).
+
+### Beyond the model's own text (Speech)
+
+A port that writes what the reference writes has the reference's faults too. Where a better search gains nothing, look for whole parts that are missing.
+
+- **Ask the decoder's attention what it left out.** An encoder and decoder model for speech skipped whole sentences where speakers or languages take turns, and was as sure of the rest as
+  ever. One head of its attention over the sound finds them: summed over all tokens it leaves the skipped stretch dark. Alone it found nine of ten at 1 % false alarms, three heads together hardly more.
+  To write one head's weights to the host's memory costs nothing that can be measured. Hearing such a piece again, cut where the gap begins and ends, took two thirds off the errors of recordings in changing languages.
+- **Keep the first text and take only what it lacks.** The parts have less around them and get other words wrong. Insertions alone, only if they are long enough for the gap, and nothing in the place of digits: a number takes few looks and long to say.
+- **Judge loudness by what is around it.** The model skips the quiet speaker after a loud one, whom a threshold for the whole piece takes for silence. But keep a low floor for the whole: noise that is cut out and normalized by itself becomes words.
+- **Normalize a part anew.** With the features as they were in the whole piece the gain was a third smaller.
+- **Test such a repair with what is not missing**: noise, hum and music behind speech, numbers, hesitations, thousands of short recordings. The error rate hardly shows what goes wrong there.
+- **Take half the recordings for choosing and half for the proof.** Gains of 4 to 6 % by other cuts and by overlapping pieces, each beyond the range of chance on the first half, were gone or turned round on the second.
 
 ## Memory and data movement
 
@@ -808,7 +968,16 @@ GPU:
   Not a wide output of several rows: an output head of 4 to 8 positions writing a few floats per subgroup
   across the bus ran at a third of its rate. Written to VRAM and moved by one copy step in whole lines, a
   verify call of 4 positions took -12 %, of 8 -18 %. The writes of one position hide behind its weight reads;
-  keep those direct (Qwen4).
+  keep those direct (Qwen4). Nor weights that are copied once a job: to pin, map and unpin them took four times as long as the copy. A ring of small
+  staging buffers, filled by threads while the ones before are on the bus, took half the time (OCR). More threads, a buffer for each, larger or smaller pieces
+  changed nothing: the transfer queue is the bound. Threads that write right into VRAM the host can see took half of that time again, but
+  to allocate such a buffer of some GiB took several times as long as they saved (OCR, Speech).
+  A ring of such buffers in VRAM, from which the card copies on, has most of the gain without that: -12 % (Speech).
+- **Read a checkpoint by several threads, each tensor by the one that converts it.** One reader with a parallel conversion waits by turns for the
+  file and for the threads: eight that do both took less than a third of the time with the file in the system's cache, and with one buffer a thread for all its tensors a seventh less again. A drive that turns is as fast with four
+  readers in the file's order as with one (Speech, OCR).
+- **Decode a compressed stream in parts by its own checksums.** The frames of a FLAC file are found from any byte on by their header's checksum, and are right if the frame's
+  own one is. Parts that begin at the first such frame and have to meet the next part's took a fourth of the time; if two do not meet, all is read from the start (Speech).
 - **Calibrate on the GPU layer by layer, with the activations in RAM.** They cross the bus once per use, which
   costs little beside the products. Run a MoE once for all texts, so that each expert is loaded once and not
   once per text. With GPTQ and a local search on the GPU too, a build took about a fourteenth of the time on the
@@ -829,6 +998,13 @@ GPU:
   device loss at full context, with speed within 1 % (Flash).
 - **Recover from device loss in-process** by rebuilding and re-uploading (GGUF),
   and drop and re-upload when another application takes the VRAM (Flash).
+- **Give a sliding window's layers one page that the text goes round.** If keys and values stand in pages that kernels find through a
+  table, a layer that sees only the last positions needs no kernel or bookkeeping of its own to write them: every entry of its table names the same page. It has to
+  hold the window and the longest call together, else a call takes the place of rows that its own first positions still read. The rows
+  that a rejected draft replaced are then out of every window too, so taking a call back costs nothing (Muse-Glimmer).
+- **Group a window's partial sums by the query, not by the call.** Pieces of keys aligned to the position, added up from the piece in which that query's
+  window begins, give a position the same logits bit by bit in a call of any size. Counted from the call's first piece the order of the
+  additions would change with the call (Muse-Glimmer).
 
 ## Splitting work across devices
 
@@ -870,10 +1046,17 @@ GPU:
 - **Stream the weights of a rarely used model part** from RAM through two slots, each uploaded while
   the block before computes, with slots and work buffers taken from the VRAM plan's reserve: no VRAM
   lost for the rest of the time, and only small inputs notice the upload (Qwen4's vision tower).
+- **Let such a part work in the memory of weights that are idle meanwhile**, and copy the overwritten bytes back
+  from RAM: a vision tower never runs beside the drafter, so a card that the model fills to the last
+  half GiB takes images of any size, also with another application on it (Muse-Glimmer, 27B). Check that what was
+  lent comes back: verified drafts hide damaged drafter weights.
 - **Compute attention scores twice instead of keeping them** when there are too many for shared memory: once
   for each query's maximum, once for the sums. A column of ones in the values gives the sum of the weights
   in the same product. Best with 32 queries a subgroup; 64, whose
   matrices probably no longer fit the registers, are about 5x slower (Qwen4's vision tower).
+- **Judge a kernel's error by the network's own sensitivity.** A tower whose residual has a few huge values moves more
+  when 0.2 % of the pixels change by one step than between f16 with f32 sums and f32, and bf16 is 2 to 13 times as far off
+  as that f16; sums of 64 products in f16 were no worse and a seventh faster (Muse-Glimmer's vision tower).
 - **Use int8 prefix K / V only when they do not fit**, about -30 % memory with
   many references (Image).
 - **Keep the cores and discrete GPU free in prefill when other work needs them**,
@@ -892,6 +1075,39 @@ GPU:
 - **Let the card draw the tokens where nothing is drafted.** A kernel that samples as the host does, with its random numbers,
   and writes the next token's embedding into the residual runs 32 tokens without the host, byte for byte the same text. It
   takes the host's reaction off each token (-2 %) and the work off its cores (ACE Music).
+- **Write many short texts together.** A small model's call is bound by its weights and by what a submission costs, both the same for one text or 64: 32 texts
+  have 6x the tokens/s and 4x the tokens/J of one. Keys and values in small pages from one pool let texts of any length share the VRAM (OCR).
+- **Queue the next call before the host has read the last one.** A decoder's next call takes its tokens from the results of the one before on the card, by the row they stood
+  in. Between two calls the card had waited a third of a call for the host. A text that has ended costs one row too many. The whole job -5 % (Speech).
+- **Fill groups by what binds, and see that the queue behind them is not the bound.** Groups by rows instead of by pieces: -12 % for recordings of a few seconds. A queue
+  between threads for four messages held one for each opened file, so the features were made in lockstep with the card; one message for all took another 6 % off, and only then more texts at a time paid (Speech).
+- **Compute features on lanes of frames.** Sixteen frames of a spectrum at once, two real ones in a complex transform and eight transforms in a register, with the logarithm, sine and cosine as polynomials,
+  took more than three quarters off the host's work (Speech).
+- **Time the whole command with tens of thousands of inputs too.** With that many recordings a fifth of the time came after the card had finished: each output's name was looked for in a list of all others, and the files
+  were written one after the other. A set of names and some threads took nearly all of it off (Speech).
+- **Give the card full groups from many small inputs.** Recordings of a few seconds, four opened at a time, filled a quarter of the encoder's group and left the card half
+  idle. As many as 48 at once, by the size of their files, and groups that wait until they are full while there is something else to do: -42 % (Speech).
+- **Run a part that waits for arithmetic beside one that waits for memory, on two queues.** A vision tower keeps the matrix units busy and leaves the VRAM idle, writing texts does
+  the opposite: at the same time they take 0.72 to 0.80 of what they take one after the other, and 0.77 to 0.85 on two queues of the compute family instead of one of it and the graphics queue.
+  Give the graphics queue to the short calls that others wait for: on the compute queue they ran at a third of their speed beside the tower, on the graphics queue at half and more. 41 pages took
+  a tenth less time, with the same bits, as the results of neither depend on the other's progress (OCR).
+- **Count the calls of the longest text.** Texts that are written together need as many calls as the longest one, however fast the others are: a third of a job was the last few texts. Start
+  those first that promise to be long, and cut running text between two lines into pieces that are written at the same time and joined: -9 %. Pieces need enough lines: with 14 to 28 in place of
+  36 the model left out accents (OCR).
+- **See whether the card is at its power limit all the time.** The time is then the energy by the limit, and only less work helps: other group sizes, a better order and an earlier start of the
+  long texts changed nothing any more (OCR).
+- **Start the host's work before the card is ready.** Opening a device and copying the weights takes as long as preparing the first images; what needs few weights, such as a detector, goes first while
+  the others are on their way. Together with the ring above a single page took a fifth less (OCR).
+- **Cut an image into regions before a tower with global attention.** Its cost grows with the square of the patches: for the regions of a page the
+  tower takes a fifth of the time, and a detector for them costs a twentieth of what they save (OCR).
+- **Draw a small page larger instead of enlarging its image.** Where the reader enlarges small pages anyway, a renderer that gives them that size at once costs no time and gets a few points more of the numbers in very
+  small print right; at 60 % of the size of ordinary print it makes no difference yet. A page that is a scan is drawn no finer than the scan, else its letters are only blurred (OCR).
+- **Enlarge an image by the height of its letters, not by its size.** A vision model misreads letters below a certain height, digits above all. The median height of the connected pieces of ink tells it in a few
+  milliseconds on the host; enlarged to that of ordinary print at 200 dpi, small tables lost five sixths and more of their wrong numbers, and sharp images cost next to nothing, where a rule by the image's size made them two to five
+  times as slow. The threshold for ink has to follow the image's contrast (OCR).
+- **Let a detector's unsure finds count where it has no sure one.** A lower threshold everywhere adds doubles; one that holds only for places with ink and no sure region adds what is missing and nothing
+  else, for no measurable time. Classes that mean "leave it out" are worth a second look with the other pages at hand: a running title is one that several pages have or that stands in the text too.
+  Together they took away two thirds of the words that were missing (OCR).
 - **Choose the sampler's steps by the flow's own curvature.** The errors of a flow came from its first steps, where small ones grow,
   and from its last, where the velocity turns fastest. A second-order multistep method with the times of a cosine needs 14
   evaluations where the midpoint method at equal steps took 32, and is closer to the exact flow by latent and by sound.
@@ -904,9 +1120,9 @@ GPU:
   song needs little, freeing a model, noise, loudness and checksums took 7 % of a song's time one after the other. Beside each other or
   beside the card's work they take next to none (ACE Music).
 - **Read several layer files at once, and import them afterwards.** One file at a time leaves a fast drive or the system's
-  cache half idle, even with several threads a file: four layers together, and the small matrices beside them, took a load
-  from 4.5 s to 2 (Image).
-- **Do not give a model's memory back at the end of the process.** Unpinning 14 GB of imported pages one by one took as long as
+  cache half idle, even with several threads a file: four layers together, and the small matrices beside them, took more than half
+  off a load (Image).
+- **Do not give a model's memory back at the end of the process.** Unpinning the imported pages one by one took as long as
   two denoising steps; the system does it at the exit (Image, H3).
 - **Order a chain of small dispatches with compute-to-compute barriers only.**
   A barrier that also names the host stage drains the card each time: a
@@ -968,10 +1184,40 @@ positions costs about as much as decoding one.
   acceptance rate depends on a draft's precision. Int4 drafter experts in place
   of int8 halve their memory and the bytes a draft reads: about +1 % decode at
   0.5 % lower acceptance, output unchanged (Flash MTP).
+- **Draft and verify in one submission** where the drafter is small. The drafts' tokens never visit the host: the card picks each, looks up its embedding
+  and feeds the next pass and the main model. With several sequences in a call all of them share the drafts' reads of the weights too; MTP drafts gain
+  1.8x for one text and as much for 32 together (OCR).
+- **Let each text's luck choose the number of drafts** a call has for all: as many as give the most tokens by the time of a call and of one more draft. Tables take
+  seven, prose three (OCR).
+- **Look for a draft's token with a coarse head.** The head with its columns added up in fours reads a quarter of the bytes; the best 32 tokens by it are weighed with the whole head. 98.8 % of the
+  drafts stay the same, and a wrong one costs no accuracy. The main directions of the head in place of plain sums were no better (OCR).
 - **Use a block drafter** that drafts from the target's features, +25 % over MTP
   on code (GGUF).
-- **Choose the drafter by the VRAM it leaves.** The block drafter is 5 to 22 % faster than the MTP layer, but takes the keys and values of 20000 positions. Load it if the requested
-  context fits beside it, else the MTP layer if that fits, else the block drafter again: with keys in RAM its drafts read none, and it is 15 % faster at 78000 tokens (27B).
+- **Take the faster drafter whatever VRAM it leaves.** The block drafter takes the keys and values of 20000 positions, and with drafts in trees it is still 9 to 26 % faster than the
+  MTP layer at every depth tried, also where keys come from RAM: its drafts read none of the model's keys (27B).
+  A drafter that pushes all keys and values into RAM still pays if these come ahead: 3x on code, 1.5x on prose, 1.1x to 1.2x on languages it knows badly (Muse-Glimmer).
+  The ring they come through is worth more than any page: without it, left out when a few MB were missing at load, a token at 130000 positions took 1.7x as long (Muse-Glimmer).
+- **Ask which logits a drafter means.** A drafter that borrows the model's output head may have a final norm of its own that already scales its results, and must then not go through the model's scale and limit of the logits:
+  with them its selector had little more than half as many drafts accepted. The size of the two norms tells it (Muse-Glimmer).
+- **Verify a tree of drafts, not a text.** A block drafter's one pass has the best tokens of every position; with a selector's word on each token by the one before it
+  they make a tree without another pass: take the likeliest path that is not taken yet until the call is full (DDTree). At 15 drafts it had 6 % more
+  tokens a call on code, 17 % on chat and multilingual text, by a simulation on fixed texts, and 5 to 20 % when generating. Decode +2 to +10 %, the same text (Muse-Glimmer).
+  Twice the drafts gave 8 to 9 % more, as much as they cost. A tree may be larger than the drafter's block is deep: with a block of 7 and calls of up to 16, 20 % more
+  drafts taken on code, 28 % on chat, 54 % on multilingual text at 15 drafts, and decode along fixed texts +2 to +9 % (27B), +8 to +12 % (Loyal). A tree of 7 drafts costs next to nothing more than a
+  text and has a third to half of that.
+- **Correct what a drafter says of itself.** Counted on fixed texts, tokens that it gave 60 % came 34 to 50 % of the time, those with 94 % as often as it said (less in languages it knows badly), and unlikely alternatives
+  up to three times as often. With a fixed correction by rank and probability trees took 1 to 3 % more drafts and decode gained 2 to 3 % (all three models with a block drafter).
+  The ratio of drafts taken to expected over the last calls corrects the rest: +5 % on text in languages that the drafter knows badly, nothing on code.
+- **Judge draft rules along fixed texts.** Decoding a given text as if the model had written it, a few thousand tokens with real calls and real take-backs, repeats within half a percent;
+  generated texts of a few hundred tokens differed by several percent, as the rules follow measured times and every text is one sample.
+- Rejected: to size a call by the whole text's pace (a ms more has to bring as many tokens as the last calls did) in place of its own tokens a ms: no difference (27B, Loyal).
+- **Give a branch its keys in the order of their positions.** Each row of a tree call stands where its number puts it; a query of a branch reads the call's own
+  rows through a table of its ancestors, so all sums have the order that the plain text's have, and the bits. After the call a kernel moves the rows of the path that was
+  taken to their positions, beside the drafter's next block. Trees cost a call 1 % that way (Muse-Glimmer). Only the two tiles of keys that hold the call's own rows go through that table, the others are loaded as
+  in a text: less than half of what gathering all keys of their piece cost. Where a query's heads do not fill a tile of the product, that piece has a kernel of its own, a query a workgroup (27B).
+- **Let a recurrence walk the tree.** A delta-net's state follows each path: the kernel takes the rows in an order in which nearly every row follows the one before it, and keeps the state only
+  where a row has several followers. If the follower with the most rows behind it comes last, 16 rows never need more than 3 states at once. Kept in registers, by a kernel for as many places as the tree needs
+  (nearly always one), that costs 1 to 3 % of a call; in shared memory it slowed the steps around it too, and a call by 5 % more. After the call the path that stays runs again from the state before it (27B, Loyal).
 - **Draft from context without a model** by copying what followed an earlier
   occurrence of the last tokens, 2.6-2.9x on edit-style output and neutral on
   prose (GGUF). Written scores repeat themselves too: 1.6x with matches of two tokens on (ACE Music).
@@ -1015,11 +1261,15 @@ positions costs about as much as decoding one.
   vocabulary that was computed, and read the next call's n-gram rows from disk while the card runs the
   drafts. Together +11 % decode on code with drafts, +4 % without, the same output (Qwen4).
 - **Let the card summarize the logits that a draft's choice reads.** For 7 rows of drafts the host
-  looked for the best 16 tokens and summed e^(v - largest) over all near ones, which took 1 to 3 ms a
+  looked for the best 16 tokens and summed e^(v - largest) over all near ones, which took a tenth to a fifth of a
   step, the most on flat distributions. A kernel beside the copy to host memory gives the largest value
   and that sum of each block of 512, so the host reads only the blocks with the best tokens, and the
   sum is exact. With the rollback beside the drafter's own steps in one submission, in place of a round trip of its own:
-  +8 % decode on code, +12 % on prose, +11 to 14 % sampled (Loyal).
+  +8 % decode on code, +12 % on prose, +11 to 14 % sampled (Loyal). Where a selector needs only the best tokens, a second step finds them among the
+  blocks with the largest values, and no logits cross the bus: a seventh off a block of 15 drafts, the same drafts (Muse-Glimmer).
+- **Give a workgroup as many rows as its activations are worth.** For 16 positions every workgroup of a ternary product loaded five times the bytes of its 16 rows of weights in activations: 64 rows a workgroup
+  for the large matrices took a quarter off the product, 32 for the middle ones 10 to 20 %; matrices with few long rows lost, as the card needs enough workgroups. An output head that computes 8
+  positions at a time goes over runs of rows that fit the cache, twice (Loyal). Rejected there: decoding ternary weights through shared memory (20 % slower, their bytes are apart), loading the next blocks ahead (25 to 65 % slower, registers).
 - **Try a model's drafter on its derivatives.** The 27B's block drafter, trained on that model's hidden
   states, keeps 87 to 96 % of its accepted drafts on a ternary model made from it, at 3x the decode rate without
   drafts on code (Loyal).
@@ -1092,10 +1342,27 @@ Device placement:
 - **SwiGLU as a SHAVE kernel.** Stock elementwise chains already stay in CMX.
 
 Discrete GPU kernels:
-- **Positions before rows in a matrix product's grid**, so that neighbours share weights. -3 % (27B).
+- **More keys a step in an attention of narrow heads.** In the machine code only a twelfth of the instructions of a step are products, a third convert and rescale the sums. Two or four times
+  the keys a step, which shares those out, changed the time by 1 %: the matrix units and the power limit decide (OCR).
+- **Loading cooperative matrices by 16 bytes a lane.** 1 to 7 %, for an order of the elements that no specification gives (OCR).
+- **Positions before rows in a matrix product's grid**, a workgroup's rows at a time, so that neighbours share weights. -3 % (27B). Runs of rows that fit the
+  L2 cache pay instead: see above.
 - **More columns a subgroup in the delta recurrence.** It waits for its chain of positions, not for arithmetic (27B).
+- **A scale for each 128 or 256 elements in an encoder's int8 products.** Two to three times closer to the float model and a third fewer texts that differ from its, but on whole test sets exactly as many errors as with a scale a row, and no
+  fewer on long and mixed ones. The cheapest way was to bring the integer sums to the next block's unit in place, which takes no registers: +10 % a product with 256, +19 % with 128, +6 and +13 % for the whole job (Speech).
+- **Other ways for an int8 product's weights and activations.** Weights through shared memory (a leaner loop, but its steps are too short for the loads), weights one or more tiles ahead, activations straight from the L2 cache, strides without
+  bank conflicts, an order in which two workgroups of a core share their activations: 0 to -40 % speed. Without any loads the kernel ran 1.4x as fast, so the traffic is the bound, and tiles of 32 rows x 128 positions a subgroup are the best that fit the registers (Speech).
+- **Groups small enough for the L2 cache.** Half as many rows a group kept more of the intermediate results out of VRAM and read the weights twice: no difference (Speech).
 
 Scheduling:
+- **Copying weights to VRAM while others are still being read.** The reading got as much slower as the copy was shorter: both wait for the RAM (Speech).
+- **Polling for the end of a call instead of sleeping.** -2 % a call for a core that never rests; most of the gap between two calls is the card's own (OCR).
+- **An encoder and its decoder at the same time on two queues.** No gain where the decoder has a fifth of the work: the encoder lost as much as the decoder hid behind it, and the card was
+  near its power limit before. Compare the tower and the texts of OCR, where both are large (Speech).
+- **Queue priorities on the discrete GPU.** A low one for the queue beside changed nothing, a high one needs rights that a program does not have (OCR).
+- **Drafts for each text by its own luck in a call of many.** No gain in three tries: the texts that end last are those whose drafts fail (OCR).
+- **Enlarging the regions of a page at 200 dpi by their letters.** Not one character in a thousand more was right, not even in newspapers, for 15 % more time: above the height of ordinary print more pixels tell the model nothing (OCR).
+- **Twice as many texts a call.** At most 1 %, for twice the keys and values (OCR).
 - **Longer spins, `UMWAIT`, or shorter spin windows.** `UMWAIT` lost 1.5-2.4 %,
   and windows short enough to save CPU pay the wake-up on most dispatches.
 - **Host attention on a side pool beside the experts.** Oversubscription cost up
@@ -1148,8 +1415,9 @@ Scheduling:
   at every piece size (Qwen4).
 
 Speculation:
-- **Tree drafting and sibling verification.** At most 1-3 %, about the cost of the
-  extra position.
+- **Tree drafting and sibling verification with a drafter that takes a step a token.** At most 1-3 %, about the cost of the
+  extra position (Flash). A block drafter's trees cost no step more: see above.
+- **Shared noise for the drafts of a tree.** No more of them were taken than of the likeliest ones (Muse-Glimmer).
 - **Drafters with fewer routed experts.** Acceptance falls more than step time.
 - **Block verification of long copy runs.** Such runs are too rare in agentic output.
 - **Retuning cost vectors from a single run.** Tune only with interleaved rounds in
@@ -1180,6 +1448,11 @@ Accuracy shortcuts:
   some became others. An image metric does not see that: judge schedules on small print (Image).
 - **Int8 values in an attention that keeps its sums in registers.** The products took half the time, the conversion of
   their integer sums to floats more than that: 12 % slower than f16 values (Image).
+- **An odd distance between the rows of a tile in shared memory**, against the bank conflict that the counters show for each load of a matrix: 4 to 9 % slower, so rows 32 bytes apart are the best there is (Muse-Glimmer).
+- **Other shapes of an attention that waits for shared memory.** Keys and values loaded by each head itself, without shared memory or barriers: half the rate. 32 queries a subgroup, whose sums do not fit the registers: -4 %. Eight
+  subgroups, one workgroup a core: -9 %. A third fewer instructions by f16 sums over four steps: -4 %. Fences that keep the driver from using all registers: +2 % at best (Muse-Glimmer).
+- **Weights and inputs of 9 to 16 positions straight from registers**, without shared memory and barriers: 9 to 48 % slower, for four times the loads (Muse-Glimmer).
+- **The driver's decoding of weights while it loads a matrix** (`VK_NV_cooperative_matrix_decode_vector`). It took the function for single weights where the matrix goes to registers, and made the same code of it as of our own (Muse-Glimmer).
 - **Prefetching a product's weights across the barrier.** 5 % slower at the power limit: the loads were not what it waited
   for (Image).
 - **A decoder's convolutions in fewer submissions**, once its buffers and weights are reused: 0 to 1 % (Image).
@@ -1190,3 +1463,11 @@ Accuracy shortcuts:
 - **Per-row activations everywhere.** Per-row inputs of the out and gate /
   up projections raised the velocity error 1.8x over calibrated ranges,
   and per-row QKV gained nothing (Image, H3).
+
+Accuracy of speech recognition (Speech), measured on hours of sound each:
+- **Beams.** Four gained nothing, on clean and on noisy speech: the model is sure of its first choice, right or wrong.
+- **Several hearings of a piece at once**, at other speeds, shifted by a few frames or with other prompts, their probabilities averaged. 0 to 2 % for two to three times the time; a vote of three passes with other cuts nothing.
+- **Other cuts**: in the longest pause, pieces of equal or smaller length, 2 to 8 s of overlap joined where both texts agree. Nothing that held on other recordings.
+- **The text so far as context** in the prompt's place for it. The model was not trained with it and lost whole pieces.
+- **Reading a gap from the encoder's rows that are there** instead of hearing it again. Without the end of the sound the decoder finds no end and repeats itself.
+- **The labels of a head for alignment as a second opinion.** They only compare the labels of a given text; its own likeliest ones are no text.

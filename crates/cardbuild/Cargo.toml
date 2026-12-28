@@ -20,8 +20,6 @@ quant = { path = "../quant" }
 offload = { path = "../offload" }
 tokenizer = { path = "../tokenizer" }
 vision = { path = "../vision" }
-
-[dev-dependencies]
 imgio = { path = "../imgio" }
 
 [features]

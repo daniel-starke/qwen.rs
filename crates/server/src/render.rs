@@ -44,10 +44,12 @@ pub(crate) enum Block {
 		input: Json,
 	},
 	/// A `user` turn's `tool_result` block: its text and image parts, in
-	/// order, and the id of its call. No format renders the id: Qwen3.8 matches
-	/// results to calls by position, Qwen4's are sorted by it.
+	/// order, the id of its call and the function's name, if the client says it.
+	/// No format renders the id: Qwen3.8 matches results to calls by position,
+	/// Qwen4's are sorted by it, Muse-Glimmer's have the name of the call.
 	ToolResult {
 		id: Option<String>,
+		name: Option<String>,
 		content: Vec<Block>,
 	},
 	/// An `assistant` turn's `thinking` block, replayed into its `<think>`.
@@ -174,9 +176,10 @@ pub(crate) fn blocks_of(v: Option<&Json>) -> Result<Vec<Block>, String> {
 								_ => parts.insert(0, Block::Text(ERROR.to_string())),
 							}
 						}
-						let id = item.get("tool_use_id").and_then(|v| v.as_str());
+						let text = |k: &str| item.get(k).and_then(|v| v.as_str());
 						out.push(Block::ToolResult {
-							id: id.map(str::to_string),
+							id: text("tool_use_id").map(str::to_string),
+							name: text("name").map(str::to_string),
 							content: parts,
 						});
 					}
@@ -372,13 +375,23 @@ pub(crate) struct Prompt<T> {
 	pub(crate) text: String,
 	/// What the caller kept of the images, in prompt order.
 	pub(crate) images: Vec<T>,
-	/// The reply starts inside a think block.
+	/// The request asked for thinking, and the reply may start with it.
 	pub(crate) thinking: bool,
 	/// `thinking.budget_tokens`.
 	pub(crate) budget: Option<usize>,
-	/// The start of a tool call the prompt ends on ([`tools::forced_prefix`]).
-	pub(crate) forced: String,
+	/// What ends the thinking for the model once the budget is spent: the first
+	/// time, and if it thinks again.
+	pub(crate) think_end: [Vec<u32>; 2],
+	/// The reply as far as the prompt has it: within a think block, a header, or
+	/// a tool call (a forced `tool_choice`).
+	pub(crate) reply: tools::OutputSplitter,
 	pub(crate) opening: Opening,
+}
+
+/// [`Prompt::think_end`] of a format with think blocks.
+pub(crate) fn think_end(tok: &Tokenizer, f: &Format) -> [Vec<u32>; 2] {
+	let end = tok.encode_segments(&[Segment::control(f.think_end)]);
+	[end.clone(), end]
 }
 
 /// Render `req` (Messages shape) in the model's chat family, with the
@@ -395,20 +408,14 @@ pub(crate) fn render_request<T>(
 	// `tool_choice: none` means "you may not call these", which is the same
 	// prompt as having none at all.
 	let choice = tools::choice_from_request(req);
-	let tool_json: Vec<String> = if choice == tools::Choice::None {
-		Vec::new()
-	} else {
-		tool_specs.iter().map(|t| t.json.clone()).collect()
+	let offered = match choice {
+		tools::Choice::None => &[],
+		_ => tool_specs,
 	};
-	// A forced `tool_choice` is honored by opening the call for the model
-	// rather than by asking it to comply; see `tools::forced_prefix`. The prefix
-	// is part of the prompt, so the splitter has to see it too or the
-	// `<function=` it already contains would never be recognized.
-	let forced = tools::forced_prefix(&choice);
 	// What the caller keeps of each image, in the order it saw them; the
 	// prompt says in which order they stand.
 	let mut kept: Vec<Option<T>> = Vec::new();
-	let p = codec(family).render(tok, req, def, tool_json, forced, &mut |img| {
+	let p = codec(family).render(tok, req, def, offered, &choice, &mut |img| {
 		let (tokens, x) = on_image(img)?;
 		kept.push(Some(x));
 		Ok(tokens)
@@ -424,7 +431,8 @@ pub(crate) fn render_request<T>(
 		images,
 		thinking: p.thinking,
 		budget: p.budget,
-		forced: p.forced,
+		think_end: p.think_end,
+		reply: p.reply,
 		opening: p.opening,
 	})
 }
@@ -435,6 +443,8 @@ pub(crate) fn render_qwen38(
 	req: &Json,
 	def: Thinking,
 	tools: Vec<String>,
+	// A forced `tool_choice` is honored by opening the call for the model
+	// rather than by asking it to comply; see `tools::forced_prefix`.
 	forced: String,
 	on_image: &mut dyn FnMut(imgio::Image) -> Result<usize, String>,
 ) -> Result<Prompt<usize>, String> {
@@ -457,13 +467,21 @@ pub(crate) fn render_qwen38(
 	}
 	let open = format!("{}{forced}", think.open());
 	let text = Tokenizer::build_prompt_with(&turns, &tools, think, &open);
+	let mut reply = match think.enabled() {
+		true => tools::OutputSplitter::thinking(),
+		false => tools::OutputSplitter::new(),
+	};
+	// The opened call is part of the prompt, so the splitter has to see it too or
+	// the `<function=` it already contains would never be recognized.
+	let _ = reply.push(&forced);
 	Ok(Prompt {
 		ids: encode_prompt(tok, &QWEN38, &text),
 		text,
 		images,
 		thinking: think.enabled(),
 		budget,
-		forced,
+		think_end: think_end(tok, &QWEN38),
+		reply,
 		opening: Opening {
 			family: chat::Family::Qwen38,
 			system_turns: 1,

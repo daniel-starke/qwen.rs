@@ -1,12 +1,22 @@
 #version 450
 #include "common.glsl"
-// The vision tower's layer norm: `x` [n][1152] f32 to `o` f16, with the weight
-// and then the bias in `w` [2][1152].
-// With WIDE the rows are 4608 wide, a merged token's four patches.
+// The vision tower's layer norm: `x` [n][W] f32 to `o` f16, with the weight
+// and then the bias in `w` [2][W].
+// With WIDE the rows are 4 W wide, a merged token's four patches. With PLUS the rows are the sums of
+// `x` and `p`, and `o` is f32.
 // Grid: y = rows.
-layout(local_size_x = 288) in;
+#ifndef W
+#define W 1152
+#endif
+#define LANES (W / 4)
+#define PARTS (W / 128)
+layout(local_size_x = LANES) in;
+#ifdef PLUS
+layout(push_constant) uniform Pc { V4 x; V4 w; V4 o; V4 p; };
+#else
 layout(push_constant) uniform Pc { V4 x; V4 w; H4 o; };
-shared vec2 part[9];
+#endif
+shared vec2 part[PARTS];
 
 #ifdef WIDE
 void main() {
@@ -32,18 +42,26 @@ void main() {
 }
 #else
 void main() {
-    uint i = LANE, at = gl_WorkGroupID.y * 288u + i;
+    uint i = LANE, at = gl_WorkGroupID.y * uint(LANES) + i;
     vec4 v = x.v[at];
+#ifdef PLUS
+    v += p.v[at];
+#endif
     part[gl_SubgroupID].x = subgroupAdd(dot(v, vec4(1.0)));
     barrier();
     float m = 0.0;
-    [[unroll]] for (uint g = 0u; g < 9u; g++) { m += part[g].x; }
-    v -= m / 1152.0;
+    [[unroll]] for (uint g = 0u; g < uint(PARTS); g++) { m += part[g].x; }
+    v -= m / float(W);
     barrier();
     part[gl_SubgroupID].y = subgroupAdd(dot(v, v));
     barrier();
     float s = 0.0;
-    [[unroll]] for (uint g = 0u; g < 9u; g++) { s += part[g].y; }
-    o.v[at] = f16vec4(v * inversesqrt(s / 1152.0 + EPS) * w.v[i] + w.v[288u + i]);
+    [[unroll]] for (uint g = 0u; g < uint(PARTS); g++) { s += part[g].y; }
+    v = v * inversesqrt(s / float(W) + EPS) * w.v[i] + w.v[uint(LANES) + i];
+#ifdef PLUS
+    o.v[at] = v;
+#else
+    o.v[at] = f16vec4(v);
+#endif
 }
 #endif

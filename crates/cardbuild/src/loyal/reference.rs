@@ -219,17 +219,7 @@ pub fn write_ref(
 	let d = lo.map.dims;
 	let mut xs = Vec::new();
 	for t in texts {
-		let dir = out.join(&t.name);
-		std::fs::create_dir_all(&dir).map_err(|e| er(&dir, e))?;
-		let list = |f: &str, v: Vec<String>| {
-			let p = dir.join(f);
-			std::fs::write(&p, v.join(" ") + "\n").map_err(|e| er(&p, e))
-		};
-		list("ids.txt", t.ids.iter().map(u32::to_string).collect())?;
-		if t.scored.len() < t.ids.len() {
-			let on = |i| (t.scored.binary_search(&i).is_ok() as u8).to_string();
-			list("scored.txt", (0..t.ids.len()).map(on).collect())?;
-		}
+		let dir = t.save(out)?;
 		let x = lo.embeddings(t.ids.iter().copied())?;
 		if short(t) {
 			q::put(&dir.join("X.f32"), &x)?;

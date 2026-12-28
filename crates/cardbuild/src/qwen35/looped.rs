@@ -11,7 +11,7 @@
 
 use std::ops::Range;
 
-use super::build::{encode, named, quantize, Formats, Moments, CONFIG, HEAD};
+use super::build::{encode, named, quantize, Fed, Formats, Moments, CONFIG, HEAD};
 use super::*;
 use crate::refm::norm_w;
 
@@ -311,10 +311,10 @@ pub fn build(
 	let start = net.g().mark();
 	let mut layers = Vec::with_capacity(d.nl);
 	for _ in 0..d.nl {
-		let g = net.no_moments(&taps(&d))?;
+		let g = no_moments(net.g(), &taps(&d))?;
 		layers.push([g[0], g[1], g[2], g[3]]);
 	}
-	let g = net.no_moments(&[d.w, d.w])?;
+	let g = no_moments(net.g(), &[d.w, d.w])?;
 	let grams = (layers, [g[0], g[1]]);
 	let run = Run {
 		ck,
@@ -330,12 +330,12 @@ pub fn build(
 	for g in &grams.0 {
 		let one = g.iter().zip(taps(&d));
 		hs.push(
-			one.map(|(&a, k)| Ok((net.summed(a, k)?, k)))
+			one.map(|(&a, k)| Moments::at(net.g(), a, k))
 				.collect::<Result<_, String>>()?,
 		);
 	}
-	let of_loop = net.feedback(grams.1[0], d.w)?;
-	let of_head = net.feedback(grams.1[1], d.w)?;
+	let of_loop = Fed::Ram(feedback_of(net.g(), grams.1[0], d.w)?);
+	let of_head = Fed::Ram(feedback_of(net.g(), grams.1[1], d.w)?);
 	net.g().reset(&start);
 	log(&format!("forward {:.1} s", t0.elapsed().as_secs_f64()));
 	for (l, h) in hs.into_iter().enumerate() {
@@ -345,7 +345,8 @@ pub fn build(
 			.map(|m| ck.mat(&format!("{p}.{}.weight", m.tensor), m.n, m.k))
 			.collect::<Result<Vec<_>, _>>()?;
 		let mut o = Dense(Vec::new());
-		encode(&mut net, &mut o, named(&d, l, mats, f.layers), h)?;
+		let jobs = named(&d, l, mats, f.layers);
+		encode(net.g(), &mut o, jobs, h, Duration::ZERO)?;
 		for (n, k, v) in &small_at(ck, &d, d.is_attn(l), &p)? {
 			o.vector(n, *k, v);
 		}
@@ -354,7 +355,7 @@ pub fn build(
 	}
 	let mut o = Dense(Vec::new());
 	quantize(
-		&mut net,
+		net.g(),
 		&mut o,
 		"projection",
 		lo.projection.clone(),
@@ -390,7 +391,7 @@ pub fn build(
 	let b = unsafe { std::slice::from_raw_parts(half.as_ptr() as *const u8, 2 * half.len()) };
 	crate::qwen4::cal::put(&out.join("emb_table.f16"), b)?;
 	o.vector("norm", d.w, &norm_w(ck, NORM, d.w)?);
-	quantize(&mut net, &mut o, "lm_head", head, &of_head, f.head)?;
+	quantize(net.g(), &mut o, "lm_head", head, &of_head, f.head)?;
 	super::build::write(&out.join(HEAD), "qwen35-head", d.nl, &o)?;
 	let p = out.join(CONFIG);
 	std::fs::write(&p, d.config_json()).map_err(|e| format!("{}: {e}", p.display()))?;

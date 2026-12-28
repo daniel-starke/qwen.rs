@@ -30,8 +30,9 @@ const LOGIN_ENV: &str = "QWEN_RS_LOGIN";
 const MAX_OUTPUT: usize = 32768;
 
 /// The document for a client that reached the server at `host` (the request's
-/// `Host` header); `media`: whether the image tools and those for music are served.
-pub fn well_known_json(loaded: &Loaded, host: &str, media: [bool; 2]) -> String {
+/// `Host` header); `media`: whether the image tools, those for music, the one that reads images and the one
+/// that writes down speech are served.
+pub fn well_known_json(loaded: &Loaded, host: &str, media: [bool; 4]) -> String {
 	let base = format!("http://{host}");
 	let id = loaded.model_id();
 	let ctx = loaded.ctx();
@@ -40,12 +41,15 @@ pub fn well_known_json(loaded: &Loaded, host: &str, media: [bool; 2]) -> String 
 	// Anthropic's effort name, which OpenCode's Anthropic package passes on as
 	// `output_config.effort` (`max` for `xhigh`), and a budget that grows with
 	// the level.
-	let variants = loaded
-		.format()
-		.levels
+	let levels = loaded.format().levels;
+	let variants = levels
 		.iter()
-		.zip([4096usize, 16384, 32768])
-		.map(|(&level, budget)| {
+		.enumerate()
+		.map(|(i, &level)| {
+			let budget = match i {
+				0 => 4096,
+				_ => 32768usize >> (levels.len() - 1 - i),
+			};
 			let name = level.name();
 			let effort = if level == Effort::Xhigh { "max" } else { name };
 			let budget = budget.min(ctx / 2);
@@ -73,8 +77,10 @@ pub fn well_known_json(loaded: &Loaded, host: &str, media: [bool; 2]) -> String 
 		id = jstr(id),
 	);
 	let name = match media {
-		[true, _] => "qwen-image",
-		[_, true] => "ace-music",
+		[true, ..] => "qwen-image",
+		[_, true, ..] => "ace-music",
+		[.., true, _] => "glm-ocr",
+		[.., true] => "cohere-transcribe",
 		_ => "",
 	};
 	let keys = !loaded.cfg.api_keys.is_empty();

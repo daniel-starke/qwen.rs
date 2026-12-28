@@ -33,9 +33,8 @@ layout(constant_id = 0) const uint BT = 4;
 layout(constant_id = 2) const uint BR = 4;
 layout(push_constant) uniform Pc { Table tab; F1 rs; V2U tiles; B1 x; F1 ts; H1 o; };
 // two steps' activations. A tile of 16 rows x 32 elements lies in one piece: the lanes that load it
-// are in each other's way where its rows lie apart. 16 bytes from one tile to the next (with a gap,
-// for the stores' banks), of a step
-const uint TS = 34u, NS = 2u * BT * TS;
+// are in each other's way where its rows lie apart. 16 bytes from one tile to the next, of a step
+const uint TS = 32u, NS = 2u * BT * TS;
 shared uvec4 xs[2u * NS];
 // where 16 bytes i = [16 BT rows][4] go
 #define TO(i) ((((i) >> 6u) * 2u + (((i) & 3u) >> 1u)) * TS + (((i) >> 2u) & 15u) * 2u + ((i) & 1u))
@@ -49,12 +48,26 @@ shared uvec4 xs[2u * NS];
 #define BM coopmat<int8_t, gl_ScopeSubgroup, KS, 16, gl_MatrixUseB>
 
 #ifdef TC
+#include "words.glsl"
 #ifdef GU
 // the row that follows `r` in its group, or `r`, the last one
 uint follow(uint r) { return (r & 16u) == 0u ? r + 16u : r < FE ? r - 16u + FE : r; }
 #else
 uint follow(uint r) { return (r & 240u) == 240u ? r : r + 16u; }
 #endif
+#endif
+
+#ifdef TC
+// the first word of a lane's codes for step `s` of row `r`; behind the last step what follows in the chain
+uint first(uint r, uint s) {
+    if (s >= K / 64u) {
+        uint f = follow(r);
+        s = f == r ? K / 64u - 1u : s - K / 64u;
+        r = f;
+    }
+    return (r + ROW_OF) * (K / 8u) + s * 8u + WORD_OF;
+}
+#define OWN(r, s) words(codes, wb / 4u + first(r, s), K / 8u)
 #endif
 
 FAC scaled(ACC a, uint row, uint t) {
@@ -84,8 +97,12 @@ void main() {
     [[unroll]] for (uint i = 0u; i < BR * BT; i++) { acc[i] = ACC(0); }
 #ifdef TC
     // the codes of this step and of the next one
-    coopmat<uint8_t, gl_ScopeSubgroup, 16, KS, gl_MatrixUseA> now[BR], nx;
-    [[unroll]] for (uint i = 0u; i < BR; i++) { coopMatLoad(now[i], ex.v, wb + ROW(i) * (K / 2u), K / 2u, RM); }
+    U1 codes = U1(tab.at[e]);
+    uvec4 now[BR], nx[BR];
+    [[unroll]] for (uint i = 0u; i < BR; i++) {
+        now[i] = OWN(ROW(i), 0u);
+        nx[i] = OWN(ROW(i), 1u);
+    }
 #endif
     // invocation `l` loads the 16 bytes `l`, `l` + 128, .. of a step
     U4 xv = U4(x);
@@ -104,6 +121,11 @@ void main() {
             uint i = l + m * 128u;
             if (i < 64u * BT) { ahead[m] = xv.v[(x0 + (i >> 2u) * K + kn) / 16u + (i & 3u)]; }
         }
+#ifdef TC
+        // (a step ahead: else each one waits for its weights)
+        uvec4 far[BR];
+        [[unroll]] for (uint i = 0u; i < BR; i++) { far[i] = OWN(ROW(i), k / 64u + 2u); }
+#endif
         BM be[BT], bo[BT];
         [[unroll]] for (uint j = 0u; j < BT; j++) {
             coopMatLoad(be[j], xs, now_at + j * 2u * TS, 2u, CM);
@@ -112,19 +134,12 @@ void main() {
         [[unroll]] for (uint i = 0u; i < BR; i++) {
             AM lo, hi;
 #ifdef TC
-            // where what follows starts in the row, or the group's next row
-            uint r = ROW(i), at = k / 2u + KS;
-            if (at == K / 2u) {
-                r = follow(r);
-                at = r == ROW(i) ? k / 2u : 0u;
-            }
-            coopMatLoad(nx, ex.v, wb + r * (K / 2u) + at, K / 2u, RM);
-            [[unroll]] for (uint q = 0u; q < nx.length(); q++) {
-                uint b = pair(uint(now[i][q]) | (uint(nx[q]) << 8u));
-                lo[q] = int8_t(b);
-                hi[q] = int8_t(b >> 16u);
-            }
-            now[i] = nx;
+            uvec4 even, odd;
+            levels(now[i], nx[i], even, odd);
+            lo = made(even);
+            hi = made(odd);
+            now[i] = nx[i];
+            nx[i] = far[i];
 #else
             coopmat<uint8_t, gl_ScopeSubgroup, 16, KS, gl_MatrixUseA> b;
             coopMatLoad(b, ex.v, wb + ROW(i) * (K / 2u) + k / 2u, K / 2u, RM);

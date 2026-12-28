@@ -1,7 +1,7 @@
 //! MCP server over Streamable HTTP (`POST /mcp`, protocol 2025-06-18):
 //! `initialize`, `ping`, `tools/list`, `tools/call` (`generate_image`,
-//! `edit_image`, `generate_music`), `notifications/cancelled`, and `roots/list` asked of the
-//! client. A `tools/call` answers as an SSE stream when the client accepts
+//! `edit_image`, `generate_music`, `read_images`, `transcribe_audio`), `notifications/cancelled`, and
+//! `roots/list` asked of the client. A `tools/call` answers as an SSE stream when the client accepts
 //! one: `notifications/progress` per stage and denoising step (with the
 //! request's `progressToken`), a `roots/list` request when a file is to be
 //! written and the client has roots, then the result. The client's answer
@@ -10,8 +10,10 @@
 //! Write paths (`docs/image.md` "Interface"): a file goes only inside one
 //! of the client's roots or an `--image-out-dir`.
 
+use crate::asr::{self, Asr};
 use crate::images::{self, Done, Images, Job};
 use crate::music::{self, Music};
+use crate::ocr::{self, Ocr};
 use crate::{jstr, Json};
 use imagegen::Info;
 use std::collections::HashMap;
@@ -27,16 +29,26 @@ use std::time::Duration;
 pub(crate) struct Tools<'a> {
 	pub images: Option<&'a Images>,
 	pub music: Option<&'a Music>,
+	pub ocr: Option<&'a Ocr>,
+	pub asr: Option<&'a Asr>,
 }
 
 impl Tools<'_> {
+	pub fn any(&self) -> bool {
+		self.images.is_some() || self.music.is_some() || self.ocr.is_some() || self.asr.is_some()
+	}
+
 	/// What a client is told about all of them.
 	fn instructions(&self) -> String {
 		let images = self.images.map(|g| instructions_of(&g.info()));
 		let music = self.music.map(|_| music::instructions());
+		let ocr = self.ocr.map(|o| ocr::instructions(o.cfg.layout.is_some()));
+		let asr = self.asr.map(|_| asr::instructions());
 		images
 			.into_iter()
 			.chain(music)
+			.chain(ocr)
+			.chain(asr)
 			.collect::<Vec<_>>()
 			.join(" ")
 	}
@@ -49,7 +61,19 @@ impl Tools<'_> {
 			let what = "Where to save the sound (.flac or .wav, or .abc or .mid for a score alone)";
 			music::tool_json(&output_path_doc(what, &m.cfg.out_dirs))
 		});
-		let all: Vec<String> = images.into_iter().chain(music).collect();
+		let ocr = self.ocr.map(|o| {
+			let what = "Where to save the text (e.g. a .md file)";
+			ocr::tool_json(
+				&output_path_doc(what, &o.cfg.out_dirs),
+				o.cfg.layout.is_some(),
+			)
+		});
+		let asr = self.asr.map(|a| {
+			let what = "Where to save the text; .srt, .vtt and .json files get that format";
+			asr::tool_json(&output_path_doc(what, &a.cfg.out_dirs))
+		});
+		let all = images.into_iter().chain(music).chain(ocr).chain(asr);
+		let all: Vec<String> = all.collect();
 		format!("[{}]", all.join(","))
 	}
 }
@@ -489,7 +513,7 @@ fn job_of(g: &Images, name: &str, a: &Json) -> Result<Job, String> {
 }
 
 /// A `file://` URI as a path.
-fn uri_path(u: &str) -> Option<PathBuf> {
+pub(crate) fn uri_path(u: &str) -> Option<PathBuf> {
 	let r = u.strip_prefix("file://")?;
 	let r = r.strip_prefix("localhost").unwrap_or(r);
 	let mut b = Vec::new();
@@ -570,7 +594,8 @@ fn roots(sid: Option<&str>, sse: &mut Sse) -> Vec<PathBuf> {
 /// A refused `output_path`, with what to do about it when nothing at all
 /// is writable: the agent relays this to the user, and "not inside the
 /// client's roots" alone sent it guessing at path spellings.
-fn write_error(e: String, sid: Option<&str>, allowed: &[PathBuf], image: bool) -> String {
+/// `without`: what happens without an `output_path`.
+fn write_error(e: String, sid: Option<&str>, allowed: &[PathBuf], without: &str) -> String {
 	if !allowed.is_empty() {
 		return e;
 	}
@@ -583,11 +608,7 @@ fn write_error(e: String, sid: Option<&str>, allowed: &[PathBuf], image: bool) -
 	format!(
 		"{e}. Nothing is writable: {why} and the server was started without --image-out-dir. \
 		 The user has to restart the server with --image-out-dir DIR (a directory containing \
-		 the project); retrying with another path spelling will not help.{}",
-		match image {
-			true => " Without output_path the image is returned inline.",
-			false => "",
-		}
+		 the project); retrying with another path spelling will not help.{without}"
 	)
 }
 
@@ -612,6 +633,8 @@ enum Work<'a> {
 	/// `return`, and whether the alpha channel stays
 	Image(&'a Images, Job, &'a str, bool),
 	Music(&'a Music, Box<music::Job>),
+	Ocr(&'a Ocr, ocr::Job),
+	Asr(&'a Asr, asr::Job),
 }
 
 /// The extension of the file `p`.
@@ -640,13 +663,25 @@ fn call(
 		.and_then(Json::as_str)
 		.map(str::to_string);
 	let ret = args.get("return").and_then(Json::as_str).unwrap_or("");
-	let work = match (name, g.images, g.music) {
-		("generate_image" | "edit_image", Some(g), _) => job_of(g, name, args).map(|j| {
+	let ending = ext(want.as_deref());
+	let work = match (name, g) {
+		(
+			"generate_image" | "edit_image",
+			Tools {
+				images: Some(g), ..
+			},
+		) => job_of(g, name, args).map(|j| {
 			let alpha = j.transparent;
 			Work::Image(g, j, ret, alpha)
 		}),
-		(music::TOOL, _, Some(m)) => {
-			let j = music::job_of(args, &ext(want.as_deref()));
+		(ocr::TOOL, Tools { ocr: Some(o), .. }) => {
+			ocr::job_of(args, o.cfg.layout.is_some()).map(|j| Work::Ocr(o, j))
+		}
+		(asr::TOOL, Tools { asr: Some(a), .. }) => {
+			asr::job_of(args, &ending).map(|j| Work::Asr(a, j))
+		}
+		(music::TOOL, Tools { music: Some(m), .. }) => {
+			let j = music::job_of(args, &ending);
 			j.map(|j| Work::Music(m, Box::new(j)))
 		}
 		_ => {
@@ -673,10 +708,16 @@ fn call(
 		allowed.extend(match &work {
 			Work::Image(g, ..) => g.cfg().out_dirs.clone(),
 			Work::Music(m, _) => m.cfg.out_dirs.clone(),
+			Work::Ocr(o, _) => o.cfg.out_dirs.clone(),
+			Work::Asr(a, _) => a.cfg.out_dirs.clone(),
 		});
 		if let Err(e) = images::path_in(want.as_deref().unwrap_or(""), &allowed) {
-			let image = matches!(work, Work::Image(..));
-			let e = write_error(e, sid.as_deref(), &allowed, image);
+			let without = match work {
+				Work::Image(..) => " Without output_path the image is returned inline.",
+				Work::Ocr(..) | Work::Asr(..) => " Without output_path the text is returned.",
+				Work::Music(..) => "",
+			};
+			let e = write_error(e, sid.as_deref(), &allowed, without);
 			return sse.finish(&tool_error(id, &e));
 		}
 	}
@@ -734,14 +775,18 @@ fn call(
 		Work::Image(g, job, ret, alpha) => {
 			image(g, job, &mut report).map(|d| finish(g, &d, want.as_deref(), &allowed, ret, alpha))
 		}
+		Work::Ocr(o, j) => {
+			let out = want.as_deref().map(|w| file_in(w, &allowed)).transpose();
+			let texts = out.and_then(|p| ocr::run(o, &j, p.as_deref(), &cancel, &mut report));
+			texts.map(|t| Ok(texts_json(&t)))
+		}
+		Work::Asr(a, j) => {
+			let out = want.as_deref().map(|w| file_in(w, &allowed)).transpose();
+			let texts = out.and_then(|p| asr::run(a, &j, p.as_deref(), &cancel, &mut report));
+			texts.map(|t| Ok(texts_json(&t)))
+		}
 		Work::Music(m, j) => {
-			let out = images::path_in(want.as_deref().unwrap_or(""), &allowed);
-			let out = out.and_then(|p| match p.parent() {
-				Some(d) => std::fs::create_dir_all(d)
-					.map(|_| p.clone())
-					.map_err(|e| format!("{}: {e}", d.display())),
-				None => Ok(p),
-			});
+			let out = file_in(want.as_deref().unwrap_or(""), &allowed);
 			out.and_then(|p| {
 				let mut progress = |at: f64, msg: &str| report(at, music::TOTAL, msg);
 				let text = music::run(m, &j, &p, &cancel, &mut progress)?;
@@ -766,6 +811,22 @@ fn call(
 		Err(e) => tool_error(id, &e),
 	};
 	sse.finish(&msg)
+}
+
+/// A result of some texts.
+fn texts_json(texts: &[String]) -> String {
+	let text = |t: &String| format!("{{\"type\":\"text\",\"text\":{}}}", jstr(t));
+	let texts: Vec<String> = texts.iter().map(text).collect();
+	format!("{{\"content\":[{}],\"isError\":false}}", texts.join(","))
+}
+
+/// The file `w` inside one of `allowed`, whose directory is there then.
+fn file_in(w: &str, allowed: &[PathBuf]) -> Result<PathBuf, String> {
+	let p = images::path_in(w, allowed)?;
+	if let Some(d) = p.parent() {
+		std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
+	}
+	Ok(p)
 }
 
 /// Write the file and build the tool result.
@@ -854,9 +915,21 @@ mod tests {
 			card: PathBuf::new(),
 			out_dirs: Vec::new(),
 		});
+		let o = Ocr::new(ocr::OcrCfg {
+			dir: PathBuf::new(),
+			layout: None,
+			out_dirs: Vec::new(),
+		});
+		let a = Asr::new(asr::AsrCfg {
+			dir: PathBuf::new(),
+			out_dirs: Vec::new(),
+			stays: false,
+		});
 		let tools = Tools {
 			images: Some(&g),
 			music: Some(&m),
+			ocr: Some(&o),
+			asr: Some(&a),
 		};
 		handle(&mut out, tools, "POST", &h, body.as_bytes()).unwrap();
 		String::from_utf8(out).unwrap()
@@ -882,7 +955,7 @@ mod tests {
 				.as_array()
 				.unwrap()
 				.len(),
-			3
+			5
 		);
 		let r = post(
 			r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,

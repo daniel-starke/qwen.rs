@@ -129,7 +129,7 @@ pub fn vision_rows_card(
 	rows_by(dir, &c, ndeep, conds, &mut |patches, grid| {
 		let pos = vision::tower::position_embedding(&c, pos_w, grid);
 		let hw = vision::patch_positions(grid, c.merge_size);
-		tower.encode_deep(patches, &pos, &hw)
+		tower.encode_deep(patches, &pos, &hw, None)
 	})
 }
 

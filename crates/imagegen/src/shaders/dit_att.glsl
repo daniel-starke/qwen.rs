@@ -8,6 +8,8 @@
 // [32][qs][128] (rows `qoff` on) against two ranges of keys, `k0` / `v0`
 // [32 / G][s0][128] (the first `n0` rows) and `k1` / `v1` [32][s1][128] (the first
 // `n1`), to `o` [qs][A] f16. With I8 queries and keys are int8, a scale a row behind them.
+// Heads of HD channels instead of 128 are for f16 rows. With SEEN only the first `seen`[i] rows of
+// the 16 from row 16 i of the second range on are there, for GK = 1.
 // With `causal`, query row r sees the keys of the
 // first range up to row r only (the prompt's rows; queries and keys of one pass).
 // A subgroup takes 16 BQ queries of one head and goes through the keys once, 16 GK at a time:
@@ -31,12 +33,25 @@ layout(constant_id = 2) const uint A = 4096;
 // invocations
 layout(constant_id = 3) const uint NL = 128;
 layout(constant_id = 4) const uint GK = 1;
+// (16 bytes i of rows of values: the row, the place in it)
+#ifdef HD
+#define ROW(i) ((i) / VB)
+#define AT(i) ((i) % VB)
+#else
+#define HD 128u
+#define ROW(i) ((i) >> 4u)
+#define AT(i) ((i) & 15u)
+#endif
 #ifdef I8
 #define Q B1
 #else
 #define Q H1
 #endif
-layout(push_constant) uniform Pc { Q q; U4 k0; U4 v0; U4 k1; U4 v1; H1 o; uint qs; uint qoff; uint s0; uint n0; uint s1; uint n1; uint causal; uint nq; };
+layout(push_constant) uniform Pc { Q q; U4 k0; U4 v0; U4 k1; U4 v1; H1 o; uint qs; uint qoff; uint s0; uint n0; uint s1; uint n1; uint causal; uint nq;
+#ifdef SEEN
+    U1 seen;
+#endif
+};
 
 #define RM gl_CooperativeMatrixLayoutRowMajor
 #define CM gl_CooperativeMatrixLayoutColumnMajor
@@ -56,22 +71,24 @@ const uint KC = 32u, KT = 4u;
 #define KM BM
 #define SM ACC
 #define ZERO 0.0
-const uint KC = 16u, KT = 8u;
+const uint KC = 16u, KT = HD / 16u;
 #endif
+// tiles and 16 bytes of a row of the values
+const uint VT = HD / 16u, VB = HD / 8u;
 
 // keys of a step; 16 bytes of its keys and of all, those a lane loads; from one tile to the
 // next (with a gap, for the stores' banks), of 16 keys and their values, of a step
-const uint KB = 16u * GK, NK = KB * 2u * KT, NE = NK + KB * 16u, ML = NE / NL, TS = 34u, KS = (KT + 8u) * TS, NS = GK * KS;
+const uint KB = 16u * GK, NK = KB * 2u * KT, NE = NK + KB * VB, ML = NE / NL, TS = 34u, KS = (KT + VT) * TS, NS = GK * KS;
 shared uvec4 kv[2u * NS];
 #ifdef I8
 // the scales of the two steps' keys
 shared float kscale[2u * KB];
 #endif
-// where 16 bytes i of keys [KB][2 KT], then values [KB][16] go
+// where 16 bytes i of keys [KB][2 KT], then values [KB][VB] go
 uint place(uint i) {
     bool v = i >= NK;
     i = v ? i - NK : i;
-    uint row = v ? i >> 4u : i / (2u * KT), c = v ? i & 15u : i % (2u * KT);
+    uint row = v ? ROW(i) : i / (2u * KT), c = v ? AT(i) : i % (2u * KT);
     return (row >> 4u) * KS + ((v ? KT : 0u) + (c >> 1u)) * TS + (row & 15u) * 2u + (c & 1u);
 }
 // of the elements 0-7 of a matrix that a lane holds: which of its two rows, the column
@@ -94,7 +111,7 @@ uvec4 part(uint s, uint i) {
         return s < steps0 ? k0.v[at] : k1.v[at];
     }
     i -= NK;
-    uint at = key(s, i >> 4u) * 16u + (i & 15u);
+    uint at = key(s, ROW(i)) * VB + AT(i);
     return s < steps0 ? v0.v[at] : v1.v[at];
 }
 
@@ -116,7 +133,7 @@ void main() {
     // a workgroup's last queries may not be there: it computes the last ones there are instead
     uint qe = qoff + ((nq + 15u) & ~15u);
     QM a[BQ * KT];
-    ACC acc[BQ * 8u];
+    ACC acc[BQ * VT];
     // of the lane's two rows of a tile: the largest score, the sum of the weights
     vec2 top[BQ], sum[BQ];
 #ifdef I8
@@ -127,8 +144,8 @@ void main() {
         top[i] = vec2(-1e30);
         sum[i] = vec2(0.0);
         uint row = h * qs + min(q0 + i * 16u, qe - 16u);
-        [[unroll]] for (uint d = 0u; d < KT; d++) { coopMatLoad(a[i * KT + d], q.v, row * 128u + d * KC, 128u, RM); }
-        [[unroll]] for (uint d = 0u; d < 8u; d++) { acc[i * 8u + d] = ACC(0.0); }
+        [[unroll]] for (uint d = 0u; d < KT; d++) { coopMatLoad(a[i * KT + d], q.v, row * HD + d * KC, HD, RM); }
+        [[unroll]] for (uint d = 0u; d < VT; d++) { acc[i * VT + d] = ACC(0.0); }
 #ifdef I8
         F1 qf = F1(uvec2(q));
         row += gl_NumWorkGroups.y * qs * 32u + (gl_SubgroupInvocationID >> 2u);
@@ -139,6 +156,9 @@ void main() {
 #ifdef I8
     if (l < KB) { kscale[l] = scale(0u, l); }
 #endif
+#ifdef SEEN
+    uint there = seen.v[0];
+#endif
     barrier();
     [[dont_unroll]] for (uint s = 0u; s < steps; s++) {
         uint now = (s & 1u) * NS, next = NS - now, sn = min(s + 1u, steps - 1u);
@@ -146,6 +166,9 @@ void main() {
         [[unroll]] for (uint m = 0u; m < ML; m++) { ahead[m] = part(sn, l + m * NL); }
 #ifdef I8
         float ahead_scale = l < KB ? scale(sn, l) : 0.0;
+#endif
+#ifdef SEEN
+        uint ahead_there = seen.v[sn - min(sn, steps0)];
 #endif
         ACC sc[BQ * GK];
         [[unroll]] for (uint g = 0u; g < GK; g++) {
@@ -180,6 +203,14 @@ void main() {
                 }
             }
         }
+#ifdef SEEN
+        if (there < 16u) {
+            [[unroll]] for (uint i = 0u; i < BQ; i++) {
+                [[unroll]] for (uint e = 0u; e < 8u; e++) { if (COL(e) >= there) { sc[i][e] = -1e30; } }
+            }
+        }
+        there = ahead_there;
+#endif
         AM w[BQ * GK];
         // (rescaled always: a branch around it copies all sums)
         vec2 less[BQ];
@@ -200,7 +231,7 @@ void main() {
                 }
             }
         }
-        [[unroll]] for (uint d = 0u; d < 8u; d++) {
+        [[unroll]] for (uint d = 0u; d < VT; d++) {
             HAC c[BQ];
             [[unroll]] for (uint g = 0u; g < GK; g++) {
                 BM b;
@@ -208,7 +239,7 @@ void main() {
                 [[unroll]] for (uint i = 0u; i < BQ; i++) { c[i] = coopMatMulAdd(w[i * GK + g], b, g == 0u ? HAC(0.0) : c[i]); }
             }
             [[unroll]] for (uint i = 0u; i < BQ; i++) {
-                const uint j = i * 8u + d;
+                const uint j = i * VT + d;
                 [[unroll]] for (uint e = 0u; e < 8u; e++) { acc[j][e] = fma(acc[j][e], less[i][HALF(e)], float(c[i][e])); }
             }
         }
@@ -221,10 +252,10 @@ void main() {
     }
     [[unroll]] for (uint i = 0u; i < BQ; i++) {
         vec2 f = 1.0 / subgroupClusteredAdd(sum[i], 4u);
-        [[unroll]] for (uint d = 0u; d < 8u; d++) {
+        [[unroll]] for (uint d = 0u; d < VT; d++) {
             HAC r;
-            [[unroll]] for (uint e = 0u; e < 8u; e++) { r[e] = float16_t(acc[i * 8u + d][e] * f[HALF(e)]); }
-            if (q0 + i * 16u < qe) { coopMatStore(r, o.v, (q0 + i * 16u) * A + h * 128u + d * 16u, A, RM); }
+            [[unroll]] for (uint e = 0u; e < 8u; e++) { r[e] = float16_t(acc[i * VT + d][e] * f[HALF(e)]); }
+            if (q0 + i * 16u < qe) { coopMatStore(r, o.v, (q0 + i * 16u) * A + h * HD + d * 16u, A, RM); }
         }
     }
 }

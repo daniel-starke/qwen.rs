@@ -1,6 +1,6 @@
 //! The model from token ids to logits.
 //!
-//! A call of up to [`FEW`] positions is one job on the card. More are a piece, of up to [`CHUNK`],
+//! A call of up to [`Sizes::few`] positions is one job on the card. More are a piece, of up to [`CHUNK`],
 //! whose layers go out in several jobs, so that the desktop gets its turn between them. The host's
 //! part is looking up the token embeddings.
 //!
@@ -20,10 +20,12 @@ use offload::card::{Buf, Card, Disp, Job, Mem, Pipe, Timeline};
 use offload::vram;
 use quant::ltime::span;
 use quant::snap::{self, Chunk};
+use sampler::Fed;
 
-use super::layers::{page, Call, Layers, Steps, AHEAD, BATCHES, CHUNK, FEW, WINDOW};
+use super::layers::{page, Call, Layers, Stays, Steps, AHEAD, BATCHES, CHUNK, WINDOW};
+use super::sizes::Sizes;
 use super::weights::{Drafts, Files};
-use crate::config::Config;
+use crate::config::{Arch, Config};
 use crate::embeds::Embeds;
 use crate::engine::Stats;
 use crate::pending::{Back, Undoable};
@@ -36,35 +38,36 @@ mod drafts;
 mod run;
 use drafts::Spec;
 
-/// Positions of a sequence at most.
+/// Positions of a sequence at most, and Muse-Glimmer's.
 pub const CTX: usize = 1 << 18;
+pub const MUSE_CTX: usize = 1 << 20;
 /// Layers of a job of a piece.
 const GROUP: usize = 8;
 /// Calls of a few positions between two looks at the VRAM.
 const FIT_EVERY: usize = 64;
-/// Pages taken at once, time between that, and how long none is taken after a shortage: twice as
-/// long each time it comes back soon, up to the second.
-const MORE: usize = 32;
+/// Bytes of the pages taken at once, time between that, and how long none is taken after a shortage:
+/// twice as long each time it comes back soon, up to the second.
+const MORE: u64 = 260 << 20;
 const STEP: Duration = Duration::from_secs(1);
 const PAUSE: [Duration; 2] = [Duration::from_secs(5), Duration::from_secs(300)];
 
 /// Jobs that are recorded once.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Key {
-	/// positions, how many of the last ones get logits, whether some may be taken back, and
-	/// [`Call::ahead`]
-	Few(usize, usize, bool, bool),
+	/// positions, how many of the last ones get logits, whether some may be taken back,
+	/// [`Call::ahead`] and [`Call::fork`]
+	Few(usize, usize, bool, bool, usize),
 	/// the layers of a piece of [`CHUNK`], whether the drafter sees its positions, and [`Call::ahead`]
 	Piece(bool, bool),
-	/// takes back all but so many positions of the last call
-	Undo(usize),
+	/// takes back the rest of the last call
+	Undo(Stays),
 	/// the MTP layer's keys and values: row of the residual, rows
 	Keys(usize, usize),
 	/// its draft: row of the residual, or the rows of the draft before that it goes on from; rows
 	/// whether it may be any token
 	Draft(Result<usize, usize>, usize, bool),
-	/// the drafter's block, and [`Key::Undo`] beside it if not 0; whether its drafts may be any token
-	Block(usize, bool),
+	/// the drafter's block, and [`Key::Undo`] beside it; whether its drafts may be any token
+	Block(Stays, bool),
 	/// a run of calls whose tokens the card draws
 	Run,
 }
@@ -100,7 +103,7 @@ pub struct Engine {
 	layers: Layers,
 	/// the layers' weights
 	files: Files,
-	/// `[FEW][vocab]`, host memory
+	/// `[few][vocab]`, host memory
 	logits: Buf,
 	emb: Embeds,
 	/// the vision tower's file, and the tower once there was an image
@@ -131,8 +134,9 @@ pub struct Engine {
 impl Engine {
 	/// For sequences of up to `ctx` positions.
 	pub fn load(c: &Config, ctx: usize) -> Result<Engine, String> {
-		if ctx == 0 || ctx > CTX {
-			return Err(format!("a context of {ctx} positions, not 1 to {CTX}"));
+		let most = if c.arch == Arch::Muse { MUSE_CTX } else { CTX };
+		if ctx == 0 || ctx > most {
+			return Err(format!("a context of {ctx} positions, not 1 to {most}"));
 		}
 		let mut files = Files::open(c)?;
 		if files.looped.is_some() && ctx > looped::POSITIONS {
@@ -145,17 +149,13 @@ impl Engine {
 		let sp = span(|| "qwen35: layers".into());
 		let mut layers = Layers::new(&files)?;
 		sp.end();
-		// the faster drafts that leave VRAM for the whole sequence; if none do, the pages that the
-		// drafter displaces cost less than the MTP layer's own keys and values from RAM
-		let free = card.vram().left(vram::reserve(RESERVE));
-		let all = Drafts::of(c)?;
-		let fits = |d: Drafts, p| d.bytes(p, files.vocab) + Layers::needs(&files.d, d, ctx) <= free;
-		let one = all.iter().find(|(d, p)| fits(*d, p)).or(all.first());
-		let drafts = one.map(|o| o.0);
-		if let Some(&(d, p)) = one {
+		// (the keys and values that the drafter displaces to RAM cost less than slower drafts)
+		let drafts = Drafts::of(c)?;
+		if let Some((d, p)) = drafts {
 			files.draft_with(d, p)?;
 			layers.draft_with(&files)?;
 		}
+		let drafts = drafts.map(|d| d.0);
 		let (r, emb) = std::thread::scope(|s| {
 			let emb = s.spawn(|| files.embeddings(&c.emb));
 			(files.load(), emb.join())
@@ -178,11 +178,12 @@ impl Engine {
 				None => "none",
 			}
 		);
+		let saved = Saved::of(&layers);
 		Ok(Engine {
 			jobs: HashMap::new(),
 			lines: [card.timeline()?, card.timeline()?],
 			sent: 0,
-			logits: card.buf((FEW * files.vocab * 4) as u64, Mem::HostCached)?,
+			logits: card.buf((files.d.few * files.vocab * 4) as u64, Mem::HostCached)?,
 			drafts,
 			spec: Spec::new(&card, &mut files)?,
 			own: None,
@@ -195,7 +196,7 @@ impl Engine {
 			pos: 0,
 			ctx,
 			tokens,
-			saved: Saved::default(),
+			saved,
 			calls: 0,
 			more: (Instant::now() + PAUSE[0], PAUSE[0], None),
 			stats: Stats::default(),
@@ -302,19 +303,20 @@ impl Engine {
 
 	/// Run the job of `key`, recorded at its first use.
 	fn run_key(&mut self, key: Key) -> Result<(), String> {
+		let few = self.files.d.few;
 		let jobs = match self.jobs.remove(&key) {
 			Some(j) => j,
 			None => self.draft_job(key)?,
 		};
 		let done = self.run(&jobs);
 		// (the row a piece ends in is another one each time)
-		if !matches!(key, Key::Keys(row, _) | Key::Draft(Ok(row), ..) if row >= FEW) {
+		if !matches!(key, Key::Keys(row, _) | Key::Draft(Ok(row), ..) if row >= few) {
 			self.jobs.insert(key, jobs);
 		}
 		done
 	}
 
-	/// Feed up to [`CHUNK`] tokens at once; the logits of the last `rows` of them, up to [`FEW`].
+	/// Feed up to [`CHUNK`] tokens at once; the logits of the last `rows` of them, up to [`Sizes::few`].
 	pub fn call(&mut self, ids: &[u32], rows: usize) -> Result<&[f32], String> {
 		self.call_by(ids, rows, false, true)
 	}
@@ -328,8 +330,8 @@ impl Engine {
 		undo: bool,
 		seen: bool,
 	) -> Result<&[f32], String> {
-		let n = ids.len();
-		if n == 0 || n > CHUNK || rows > n.min(FEW) {
+		let (n, few) = (ids.len(), self.files.d.few);
+		if n == 0 || n > CHUNK || rows > n.min(few) {
 			return Err(format!("{n} tokens in a call, logits of {rows}"));
 		}
 		self.check(ids)?;
@@ -338,7 +340,7 @@ impl Engine {
 		self.catch_up(ids[0])?;
 		self.watch(ids);
 		self.calls += 1;
-		if n > FEW || self.calls.is_multiple_of(FIT_EVERY) {
+		if n > few || self.calls.is_multiple_of(FIT_EVERY) {
 			self.fit()?;
 		}
 		let ahead = self.reach(self.pos, n)?;
@@ -346,8 +348,9 @@ impl Engine {
 		self.saved.touch(self.pos, n);
 		let to = self.layers.tokens.slice(n * self.files.d.w * 2);
 		self.emb.write(ids.iter().copied(), self.pos, to);
+		let fork = if n <= few { self.layers.forks() } else { 0 };
 		let key = match n {
-			0..=FEW => Some(Key::Few(n, rows, undo, ahead)),
+			n if n <= few => Some(Key::Few(n, rows, undo, ahead, fork)),
 			CHUNK => Some(Key::Piece(seen, ahead)),
 			_ => None,
 		};
@@ -357,6 +360,7 @@ impl Engine {
 			slot: 0,
 			undo,
 			ahead,
+			fork,
 		};
 		let jobs = known.map_or_else(|| self.jobs_of(c, rows, seen), Ok)?;
 		let done = self.run(&jobs);
@@ -364,10 +368,10 @@ impl Engine {
 			self.jobs.insert(k, jobs);
 		}
 		done?;
-		if n > FEW && rows > 0 {
+		if n > few && rows > 0 {
 			self.rows(n - rows, rows)?;
 		}
-		match n > FEW {
+		match n > few {
 			true => self.left(n - 1, 1, self.pos + n - 1, &[]),
 			false => self.left(0, n, self.pos, &ids[1..]),
 		}
@@ -394,10 +398,11 @@ impl Engine {
 			*next = now + *pause;
 		} else if now >= *next && self.layers.missing() > 0 {
 			*next = now + STEP;
-			let room = card.vram().left(vram::reserve(RESERVE)) / page(&self.files.d) as u64;
-			if room > 0 {
+			let room = card.vram().left(vram::reserve(RESERVE)).min(MORE);
+			let n = room as usize / page(&self.files.d);
+			if n > 0 {
 				*taken = Some(now);
-				self.layers.take_more(MORE.min(room as usize))?;
+				self.layers.take_more(n)?;
 				self.jobs.clear();
 			}
 		}
@@ -470,7 +475,7 @@ impl Engine {
 	/// Those of a call; the logits only of a few positions'.
 	fn jobs_of(&self, c: Call, rows: usize, seen: bool) -> Result<Jobs, String> {
 		let (l, n) = (&self.layers, c.n);
-		let few = n <= FEW;
+		let few = n <= l.dm.few;
 		let mut jobs = Jobs::default();
 		if c.ahead {
 			jobs.fetches = l.fetches()?;
@@ -507,7 +512,7 @@ impl Engine {
 				let e = l.tokens.addr + (l.dm.w * 2) as u64;
 				s.extend(l.draft_keys(0, e, n - 1, 0));
 			}
-			if !few && (i + 1).is_multiple_of(GROUP) {
+			if !few && ((i + 1).is_multiple_of(GROUP) || i + 1 == nl) {
 				add(&mut s)?;
 			}
 		}
@@ -520,12 +525,21 @@ impl Engine {
 		Ok(jobs)
 	}
 
-	/// The logits of rows `at..at + n`, up to [`FEW`], of the last call.
+	/// The logits of rows `at..at + n`, up to [`Sizes::few`], of the last call.
 	pub fn rows(&mut self, at: usize, n: usize) -> Result<&[f32], String> {
 		let l = &self.layers;
 		let j = self.record(&l.logits(at, n, self.logits.addr, &self.tokens), 1, true)?;
 		self.run(&Jobs::one(j))?;
 		Ok(self.last(n))
+	}
+
+	/// The images of the next `n` tokens, however those are fed.
+	pub fn images(&mut self, n: usize, spans: &[ImageSpan<'_>]) -> Result<(), String> {
+		let images = self.emb.give(self.pos, n, spans)?;
+		if self.files.d.by_grid() {
+			self.layers.images.extend(images);
+		}
+		Ok(())
 	}
 
 	/// `rows`: those of the last tokens that get logits, 0 or 1.
@@ -567,9 +581,11 @@ impl Engine {
 						slot: 0,
 						undo: false,
 						ahead: false,
+						fork: 0,
 					},
 				);
-				self.record(&steps, 1, n <= FEW)?.0.run()?;
+				let steps = self.layers.fused(steps);
+				self.record(&steps, 1, n <= self.files.d.few)?.0.run()?;
 				card.run_copy(&[(self.layers.x, s, vec![(0, 0, bytes)])])?;
 				out.extend_from_slice(s.slice::<f32>(n * w));
 			}
@@ -598,7 +614,7 @@ impl Engine {
 		self.reach(pos.max(1) - 1, 1)?;
 		self.layers.load(&mut self.saved, pos, fixed, keys)?;
 		self.layers.changed();
-		(self.spec.owed, self.spec.rare) = (None, None);
+		(self.spec.owed, self.spec.rare) = (Stays::All, None);
 		self.layers.images = images;
 		self.emb.clear();
 		self.pos = pos;
@@ -632,7 +648,7 @@ impl Core for Engine {
 	}
 
 	fn spec_k(&self) -> usize {
-		FEW
+		self.files.d.few
 	}
 
 	fn pin(&self, c: &mut Config) {
@@ -661,7 +677,7 @@ impl Core for Engine {
 		self.layers.images.clear();
 		self.emb.clear();
 		self.spec.back = Back::default();
-		(self.spec.owed, self.spec.rare) = (None, None);
+		(self.spec.owed, self.spec.rare) = (Stays::All, None);
 		self.pos = 0;
 		Ok(())
 	}
@@ -678,8 +694,7 @@ impl Core for Engine {
 		self.check(ids)?;
 		// (the MTP layer may still need those of the feed before)
 		let old = self.emb.held();
-		let images = self.emb.give(self.pos, ids.len(), spans)?;
-		self.layers.images.extend(images);
+		self.images(ids.len(), spans)?;
 		let r = self.feed(ids, 0);
 		match r.is_ok() {
 			true => self.emb.forget(old),
@@ -706,28 +721,33 @@ impl Core for Engine {
 				t.insert(Tower::load(&self.files.card, p)?)
 			}
 		};
+		// (an image is encoded before a text goes on, so the drafter's weights can make way for it)
+		let needs = t.needs(hw);
+		let drafter = self.files.dflash.as_mut().map(|d| &mut d.1);
+		if let Some(d) = drafter.filter(|d| d.size() >= needs) {
+			return d.lend(needs, |at| t.encode(patches, pos, hw, Some(at)));
+		}
 		// (the reserve is for what comes and goes, as this)
-		let needs = t.needs(hw.len());
 		self.make_room(needs)
 			.map_err(|e| format!("an image of {} patches: {e}", hw.len()))?;
 		let t = self.tower.as_mut().expect("just loaded");
-		t.encode(patches, pos, hw)
+		t.encode(patches, pos, hw, None)
 	}
 
-	fn verify(&mut self, ids: &[u32]) -> Result<(), String> {
-		self.tentative(ids)
+	fn verify(&mut self, fed: &Fed) -> Result<(), String> {
+		self.tentative(&fed.ids, fed.after())
 	}
 
 	fn last(&self, rows: usize) -> &[f32] {
 		let v = self.files.vocab;
-		&self.logits.slice::<f32>(FEW * v)[..rows * v]
+		&self.logits.slice::<f32>(self.files.d.few * v)[..rows * v]
 	}
 
-	fn commit(&mut self, n: usize) -> Result<(), String> {
-		self.keep(n)
+	fn commit(&mut self, path: &[usize]) -> Result<(), String> {
+		self.keep_rows(path)
 	}
 
-	fn drafts(&mut self, next: u32) -> Result<Vec<u32>, String> {
+	fn drafts(&mut self, next: u32) -> Result<Fed, String> {
 		self.guesses(next)
 	}
 

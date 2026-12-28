@@ -1441,6 +1441,11 @@ impl weights::Solve for Gpu {
 			}
 		};
 		let at = [m, self.put(&f.d)?];
+		if self.chains && crate::chains::takes(k) {
+			let c = self.coded(&w, k, rot, at, fine);
+			self.reset(&mark);
+			return c;
+		}
 		// whole groups, as many as the card takes at once
 		let block = 16 * tr::span(k);
 		let rows = ((96 << 20) / (k * block)).max(1) * block;
@@ -1558,6 +1563,7 @@ mod tests {
 			down: rnd(d.rank * hcw, seed + 1, 0.3),
 			up: rnd(d.rank * hcw, seed + 2, 1.0),
 			inject: Some(rnd(HC * hcw, seed + 3, 0.2)),
+			gain: Vec::new(),
 		}
 	}
 
@@ -1575,6 +1581,7 @@ mod tests {
 				wi: rnd((fr::IH + 1) * fr::ID * w, 7, 0.2),
 				iqn: ones(fr::ID, 8),
 				ikn: ones(fr::ID, 9),
+				kmean: Vec::new(),
 				turns: None,
 			}),
 			false => Mixer::Delta(Delta {

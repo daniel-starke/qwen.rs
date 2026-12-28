@@ -1,6 +1,6 @@
 [package]
 name = "tokenizer"
-description = "Byte-level BPE tokenizer and chat templates, read from a checkpoint's tokenizer.json."
+description = "BPE tokenizers, over bytes and over characters, and chat templates, read from a checkpoint's tokenizer.json."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

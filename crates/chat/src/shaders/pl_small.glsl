@@ -1,7 +1,7 @@
 #version 450
 #include "common.glsl"
 #extension GL_EXT_integer_dot_product : require
-// The products of a matrix of few rows of W int8 weights for NP positions, 1 to 8, the same bit by
+// The products of a matrix of few rows of W int8 weights for NP positions, 1 to 16, the same bit by
 // bit as `gemm.glsl`'s: the sums are integers. A workgroup takes 4 rows, a lane 16 weights of each.
 // Grid: x = rows / 4.
 layout(local_size_x_id = 0) in;

@@ -18,7 +18,7 @@
 
 use std::io::Cursor;
 
-use image::{ImageFormat, ImageReader, Limits};
+use image::{ImageDecoder, ImageFormat, ImageReader, Limits};
 
 pub mod netpbm;
 pub mod pil;
@@ -124,15 +124,40 @@ pub fn format_name(src: &[u8]) -> &'static str {
 
 /// Decode any supported container from its bytes.
 pub fn decode(src: &[u8]) -> Result<Image, String> {
+	// `to_rgb8` drops alpha without compositing and widens grayscale, which is
+	// what `Image::convert("RGB")` does on the Pillow side of the fixtures.
+	let rgb = decode_any(src)?.to_rgb8();
+	Image::from_rgb(rgb.width() as usize, rgb.height() as usize, rgb.into_raw())
+}
+
+/// An image as its file has it, the right way up.
+fn decode_any(src: &[u8]) -> Result<image::DynamicImage, String> {
 	let format = detect(src)
 		.ok_or_else(|| "image: unrecognized format (want PNG, JPEG, BMP or Netpbm)".to_string())?;
 	let mut reader = ImageReader::with_format(Cursor::new(src), format);
 	reader.limits(limits());
-	let decoded = reader.decode().map_err(|e| format!("image: {e}"))?;
-	// `to_rgb8` drops alpha without compositing and widens grayscale, which is
-	// what `Image::convert("RGB")` does on the Pillow side of the fixtures.
-	let rgb = decoded.to_rgb8();
-	Image::from_rgb(rgb.width() as usize, rgb.height() as usize, rgb.into_raw())
+	let er = |e| format!("image: {e}");
+	let mut from = reader.into_decoder().map_err(er)?;
+	// (`into_decoder` leaves the pixels' own bytes unchecked)
+	limits().reserve(from.total_bytes()).map_err(er)?;
+	// (a camera writes how it was held instead of turning the pixels; `load_image` of transformers
+	// follows that too)
+	let turned = from.orientation().map_err(er)?;
+	let mut decoded = image::DynamicImage::from_decoder(from).map_err(er)?;
+	decoded.apply_orientation(turned);
+	Ok(decoded)
+}
+
+/// [`decode`], what is transparent over white: a drawing's black lines on nothing stay lines.
+pub fn decode_over_white(src: &[u8]) -> Result<Image, String> {
+	let i = decode_any(src)?;
+	if !i.color().has_alpha() {
+		let rgb = i.to_rgb8();
+		return Image::from_rgb(rgb.width() as usize, rgb.height() as usize, rgb.into_raw());
+	}
+	let i = i.to_rgba8();
+	let (w, h) = (i.width() as usize, i.height() as usize);
+	Image::from_rgb(w, h, pil::over_white(&i.into_raw()))
 }
 
 /// Decode to 8-bit RGBA (`width`, `height`, `width * height * 4` bytes):

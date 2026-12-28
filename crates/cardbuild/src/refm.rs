@@ -333,11 +333,16 @@ pub fn load_mtp_layer(ck: &Checkpoint) -> Result<Layer, String> {
 /// `x / sqrt(mean(x^2) + eps) * w` per row of `[s][n]`; `w` of `n` values or
 /// of a divisor of `n` (repeated).
 pub fn rmsnorm(x: &[f32], n: usize, w: &[f32]) -> Vec<f32> {
+	rmsnorm_eps(x, n, w, EPS)
+}
+
+/// [`rmsnorm`] with another `eps`.
+pub fn rmsnorm_eps(x: &[f32], n: usize, w: &[f32], eps: f32) -> Vec<f32> {
 	let mut y = vec![0f32; x.len()];
 	par_rows(&mut y, n, |t, yr| {
 		let xr = &x[t * n..][..n];
 		let ms = xr.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>() / n as f64;
-		let r = (1.0 / (ms + EPS as f64).sqrt()) as f32;
+		let r = (1.0 / (ms + eps as f64).sqrt()) as f32;
 		for (i, (yv, xv)) in yr.iter_mut().zip(xr).enumerate() {
 			*yv = xv * r * w[i % w.len()];
 		}

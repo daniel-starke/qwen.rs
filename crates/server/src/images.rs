@@ -557,7 +557,17 @@ pub(crate) fn multipart(
 		.trim_matches('"');
 	let delim = format!("--{b}").into_bytes();
 	let find = |h: &[u8], n: &[u8], from: usize| -> Option<usize> {
-		(from..=h.len().checked_sub(n.len())?).find(|&i| &h[i..i + n.len()] == n)
+		let last = h.len().checked_sub(n.len())?;
+		let mut at = from;
+		while at <= last {
+			// (a recording has many bytes: most of them are none of the first)
+			at += h[at..=last].iter().position(|b| *b == n[0])?;
+			if h[at..].starts_with(n) {
+				return Some(at);
+			}
+			at += 1;
+		}
+		None
 	};
 	let mut out = Vec::new();
 	let mut pos = find(body, &delim, 0).ok_or("multipart: no first boundary")? + delim.len();

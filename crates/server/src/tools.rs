@@ -27,10 +27,14 @@ pub struct ToolSpec {
 	/// goes into the prompt on every request of the conversation.
 	pub json: String,
 	/// `(parameter, JSON Schema "type")` for each declared property (Qwen4:
-	/// its [`chatfmt::schema_type`]). This is
+	/// and Muse-Glimmer: its [`chatfmt::schema_type`]). This is
 	/// the *only* thing that can tell `"123"` (a string parameter) from `123`
 	/// (a number one) when parsing a call back out of the model's text.
 	pub params: Vec<(String, String)>,
+	/// Its description and the schema of its arguments, spelled as in `json`,
+	/// for a format that has them apart; empty: none.
+	pub description: String,
+	pub schema: String,
 }
 
 /// What the caller asked for in `tool_choice`.
@@ -59,6 +63,8 @@ pub fn specs_from_request(req: &Json, family: Family) -> Vec<ToolSpec> {
 	let Some(arr) = req.get("tools").and_then(|v| v.as_array()) else {
 		return Vec::new();
 	};
+	let text = |v: Option<&Json>| v.and_then(|v| v.as_str()).unwrap_or("").to_string();
+	let spaced = |v: Option<&Json>| v.map_or(String::new(), |s| s.to_string_spaced());
 	let mut out = Vec::new();
 	for t in arr {
 		if let (Family::Qwen4, Some(f)) = (family, t.get("function")) {
@@ -76,6 +82,8 @@ pub fn specs_from_request(req: &Json, family: Family) -> Vec<ToolSpec> {
 				name: name.to_string(),
 				json: wrapped.to_string_spaced(),
 				params: param_types(f.get("parameters"), family),
+				description: text(f.get("description")),
+				schema: spaced(f.get("parameters")),
 			});
 			continue;
 		}
@@ -106,6 +114,8 @@ pub fn specs_from_request(req: &Json, family: Family) -> Vec<ToolSpec> {
 			name: name.to_string(),
 			json: wrapped.to_string_spaced(),
 			params,
+			description: text(t.get("description")),
+			schema: spaced(schema),
 		});
 	}
 	out
@@ -140,7 +150,8 @@ pub fn choice_from_request(req: &Json) -> Choice {
 	}
 }
 
-/// Text to seed the assistant turn with so a forced choice is actually forced.
+/// Text to seed the assistant turn with so a forced choice is actually forced
+/// (Muse-Glimmer's: `musefmt::render`).
 ///
 /// `tool_choice` cannot be honored by asking nicely: a model told "you must
 /// call a function" still sometimes answers in prose. Opening the call for it
@@ -259,6 +270,11 @@ pub enum Mark {
 	ThinkClose,
 	CallOpen,
 	CallClose,
+	/// Muse-Glimmer's replies are messages: a header, which names the recipient,
+	/// and a body. A header begins, the body follows, the message ends.
+	Header,
+	Body,
+	End,
 }
 
 impl Mark {
@@ -268,6 +284,7 @@ impl Mark {
 			Mark::ThinkClose => "</think>",
 			Mark::CallOpen => "<tool_call>",
 			Mark::CallClose => "</tool_call>",
+			Mark::Header | Mark::Body | Mark::End => "",
 		}
 	}
 }
@@ -277,6 +294,19 @@ enum Mode {
 	Text,
 	Think,
 	Call,
+	/// Ahead of a message's body.
+	Header,
+}
+
+/// What a message is by its header: without a recipient it is to the user, a
+/// recipient that is none of the format's own is a function.
+fn addressed_to(header: &str) -> Mode {
+	let to = header.rsplit_once("to=").map_or("", |h| h.1.trim());
+	match to {
+		"self" => Mode::Think,
+		"" | "user" | "commentary" => Mode::Text,
+		_ => Mode::Call,
+	}
 }
 
 /// Separates visible text from `<tool_call>` blocks (and stray `<think>` ones)
@@ -298,6 +328,11 @@ pub struct OutputSplitter {
 	think: String,
 	/// Whether the current think block has produced a non-space yet.
 	think_started: bool,
+	/// Whether a message's body has begun since the last [`Self::take_begun`].
+	begun: bool,
+	/// Reasoning is a message of its own: the whitespace at its ends is the
+	/// model's, and the next turn's prompt has to have it.
+	verbatim: bool,
 }
 
 /// Markers that end plain text. With thinking off `<think>` is a safety net:
@@ -314,6 +349,8 @@ impl Default for OutputSplitter {
 			calls: Vec::new(),
 			think: String::new(),
 			think_started: false,
+			begun: false,
+			verbatim: false,
 		}
 	}
 }
@@ -330,6 +367,20 @@ impl OutputSplitter {
 			mode: Mode::Think,
 			..Self::default()
 		}
+	}
+
+	/// A splitter for a reply that starts within its first message's header,
+	/// behind the role ([`Mark::Header`]).
+	pub fn addressed() -> OutputSplitter {
+		OutputSplitter {
+			mode: Mode::Header,
+			..Self::default()
+		}
+	}
+
+	/// Whether another message's body has begun since the last call.
+	pub fn take_begun(&mut self) -> bool {
+		std::mem::take(&mut self.begun)
 	}
 
 	/// Whether the stream is inside a think block.
@@ -388,6 +439,7 @@ impl OutputSplitter {
 					}
 					None => break,
 				},
+				Mode::Header => break,
 				Mode::Think => match self.buf.find("</think>") {
 					Some(i) => {
 						let body: String = self.buf.drain(..i + "</think>".len()).collect();
@@ -415,7 +467,8 @@ impl OutputSplitter {
 	pub fn push_plain(&mut self, piece: &str) -> String {
 		match self.mode {
 			Mode::Text => return piece.to_string(),
-			Mode::Call => self.buf.push_str(piece),
+			Mode::Call | Mode::Header => self.buf.push_str(piece),
+			Mode::Think if self.verbatim => self.think.push_str(piece),
 			Mode::Think => {
 				self.buf.push_str(piece);
 				// Trailing whitespace may be the block's last.
@@ -432,6 +485,22 @@ impl OutputSplitter {
 	/// closing one outside is dropped.
 	pub fn mark(&mut self, m: Mark) {
 		match (&self.mode, m) {
+			// (a message that is not ended ends where the next one begins)
+			(_, Mark::Header | Mark::End) => {
+				let body = std::mem::take(&mut self.buf);
+				if self.mode == Mode::Call {
+					self.calls.push(body);
+				}
+				self.think_started = false;
+				self.mode = Mode::Header;
+			}
+			(Mode::Header, Mark::Body) => {
+				self.mode = addressed_to(&std::mem::take(&mut self.buf));
+				self.begun = true;
+				self.verbatim = true;
+			}
+			(_, Mark::Body) => {}
+			(Mode::Header, _) => {}
 			(Mode::Text, Mark::ThinkOpen) => self.mode = Mode::Think,
 			(Mode::Text, Mark::CallOpen) => self.mode = Mode::Call,
 			(Mode::Text, _) => {}
@@ -470,6 +539,8 @@ impl OutputSplitter {
 				self.think_text(&tail, true);
 				String::new()
 			}
+			// cut off ahead of a message
+			Mode::Header => String::new(),
 		}
 	}
 }
@@ -532,6 +603,8 @@ mod tests {
 		vec![ToolSpec {
 			name: "Bash".to_string(),
 			json: String::new(),
+			description: String::new(),
+			schema: String::new(),
 			params: vec![
 				("command".to_string(), "string".to_string()),
 				("timeout".to_string(), "integer".to_string()),

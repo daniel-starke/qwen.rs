@@ -1,8 +1,9 @@
 # Calibration texts (frozen)
 
 The builds for the discrete GPU (`qcli BF16_DIR --card-build OUT`) calibrate
-on these texts: all seven, whole, in pieces of 4096 tokens. For the models with
-routed experts they also count how often each expert is used.
+on these texts, whole, in pieces of 4096 tokens: `base.txt` to `mixed.txt` and
+the chats in the model's own format. For the models with routed experts they
+also count how often each expert is used.
 
 **Never edit, reformat or regenerate these files.** Every byte is part of the
 calibration. A change moves every weight a build derives from it and needs a
@@ -20,6 +21,7 @@ adds a new file (and a measurement) instead of editing one.
 | `chat.txt` | four chats in Qwen4's format: a coding session with tools, German, mathematics with SQL and JavaScript, Chinese and French; efforts `high`, `off`, `xhigh`, `low` | written for this project, rendered by the checkpoint's `encoding_qwen4.py` |
 | `assist.txt` | 33 conversations in English, a third with code, in Qwen4's format without thinking | OpenAssistant, below |
 | `multi.txt` | 73 conversations in 16 other languages, the languages in turn, in the same format: Arabic, Chinese, Dutch, French, German, Hindi, Italian, Japanese, Korean, Polish, Portuguese, Russian, Spanish, Turkish, Ukrainian, Vietnamese | OpenAssistant, below; the Arabic, Hindi and Korean ones and two of the three Turkish ones written for this project |
+| `muse_chat.txt`, `muse_assist.txt`, `muse_multi.txt` | the conversations of the three files above in Muse-Glimmer-1.5-30B's format, the efforts by name (`off`: `low`, without thinking), the date 2026-12-23; in the last two only every eighth conversation keeps the system turn that the format puts before each | rendered by the checkpoint's `chat_template.jinja` |
 
 The texts that accuracy is measured on are not here and share no passage
 with these files, apart from a few lines of boilerplate.

@@ -29,10 +29,34 @@ jobs:
       # Without Vulkan (runs no model) and with it (the GPU engines).
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo clippy --workspace --all-targets --features qcli/vulkan,chat/vulkan -- -D warnings
+      # The tests with PDF files need pdfium.
+      - name: Fetch pdfium
+        shell: bash
+        run: |
+          bash scripts/pdfium.sh target/pdfium
+          echo "QWEN_PDFIUM=$(cygpath -m "$PWD/target/pdfium/pdfium.dll")" >> "$GITHUB_ENV"
       # GPU and NPU tests skip themselves without the device; tests that need
       # model files are ignored by default.
       - run: cargo test --workspace --release
       - run: cargo test --workspace --release --features qcli/vulkan,chat/vulkan
+
+  pdf:
+    name: PDF pages on ${{ matrix.os }}
+    # The renderer's process, its limits and pdfium's library differ by system.
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.1
+      - name: Fetch pdfium
+        run: |
+          bash scripts/pdfium.sh target/pdfium
+          echo "QWEN_PDFIUM=$(ls "$PWD"/target/pdfium/libpdfium.*)" >> "$GITHUB_ENV"
+      - run: cargo test -p pdf --release
 
   deploy:
     name: Deploy x64
@@ -55,6 +79,10 @@ jobs:
           Copy-Item target/deploy/qcli.exe, README.md, CHANGELOG, LICENSE, THIRD-PARTY-NOTICES.txt $out
           Copy-Item -Recurse docs, profiles $out
           & "$out/qcli.exe" --version
+      # pdfium.dll and the licenses of what is in it
+      - name: Add pdfium
+        shell: bash
+        run: bash scripts/pdfium.sh target/package/qwen.rs
       - uses: actions/upload-artifact@v7
         with:
           name: qwen.rs-x64

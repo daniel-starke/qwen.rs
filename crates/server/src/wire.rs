@@ -186,8 +186,13 @@ impl AnthropicWire {
 	/// A delta of block kind `kind` (`"thinking"` / `"text"`), opening the
 	/// block (and closing another kind's) when needed.
 	fn delta(&mut self, w: &mut dyn Write, kind: &'static str, text: &str) -> std::io::Result<()> {
+		let mut text = text;
 		if self.open != Some(kind) {
 			self.close(w)?;
+			// (what parts two messages of a kind is not the start of a block)
+			if self.index > 0 {
+				text = text.strip_prefix(GAP).unwrap_or(text);
+			}
 			let block = if kind == "thinking" {
 				"{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}"
 			} else {

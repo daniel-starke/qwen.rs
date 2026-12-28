@@ -50,14 +50,20 @@ fn rnd(n: usize, seed: u64, mid: f32, by: f32) -> Vec<f32> {
 	(0..n).map(|_| one()).collect()
 }
 
+/// Some columns of the first matrix have weights many times the others', as those of real models.
 fn hc(d: Dims, seed: u64, inject: bool) -> Hc {
 	let w = d.hcw();
+	let mut down = rnd(d.rank * w, seed + 1, 0.0, 0.1);
+	for r in down.chunks_exact_mut(w) {
+		r.iter_mut().step_by(301).for_each(|v| *v *= 15.0);
+	}
 	Hc {
 		d,
 		norm: rnd(w, seed, 1.0, 0.2),
-		down: rnd(d.rank * w, seed + 1, 0.0, 0.1),
+		down,
 		up: rnd(d.rank * w, seed + 2, 0.0, 0.5),
 		inject: inject.then(|| rnd(4 * w, seed + 3, 0.0, 0.1)),
+		gain: Vec::new(),
 	}
 }
 
@@ -77,6 +83,8 @@ fn model_layer(d: Dims, l: usize) -> Layer {
 			wi: m((IH + 1) * ID, w, 7),
 			iqn: near1(ID, 8),
 			ikn: near1(ID, 9),
+			// (large: the attention must not see it)
+			kmean: rnd(HKV * DA, s + 16, 0.0, 8.0),
 			turns: None,
 		}),
 		false => Mixer::Delta(Delta {

@@ -217,7 +217,8 @@ The checkpoint's weights as f16 on the card against the f32 reference (`h3ref`'s
   API. The path picks the model (`imagegen::Kind::of`); one image model per
   server.
 - Default canvas 2048x2048, or the last reference's aspect at 4 MP for an
-  edit; explicit sides 256-8192 (multiples of 32), at most 16 MP. No
+  edit; explicit sides 256-8192 (multiples of 32), at most 16 MP. MCP's `aspect` takes
+  21:9 and 9:21 too. No
   `steps` (fixed 6), no alpha. Up to 16 references, `<Picture N>` in the
   prompt. The MCP tools state the cost of a reference.
 
@@ -245,7 +246,7 @@ tables, every block of the first and last step (blocks 0 / 24 / 49 of the
 others), velocities and latents of every step, the VAE's stages on the
 first tile, the image. `tests/h3ref.rs` feeds each layer the reference's
 input and compares its output (gate 1e-3 rel.), so one layer can be checked
-in seconds (`QWEN_TEST_H3_BLOCKS=0,24,49`).
+in seconds (`QWEN_TEST_H3_BLOCKS=0,24,49`). `h3refdump.py` is in `crates/imagegen/scripts`.
 
 ```
 python h3refdump.py --model H3_DIR --out REF/s512 --size 512 [--pylib DIFFUSERS_DIR]   # 256 target rows
@@ -263,6 +264,8 @@ h3bench F16/image.card record REF/t1024=1024 REF/e1024=1024,A.png       # F16/im
 h3bench OUT/image.card check REF/t1024 REF/e1024                        # errors and seconds a step; QWEN_CARD_SHARES=1: by kernel
 h3bench OUT/image.card vae A.png REF/vae.bin                            # both halves of the VAE against an earlier run
 ```
+
+(`h3bench` is `cargo run --release -p imagegen --features vulkan --example h3bench --`.)
 
 `--pylib` puts a diffusers checkout first on `sys.path` (an embedded
 Python with a `._pth` file ignores `PYTHONPATH`). An edit dump adds the

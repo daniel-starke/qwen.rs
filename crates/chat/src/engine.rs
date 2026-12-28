@@ -56,6 +56,8 @@ const STEP: Duration = Duration::from_millis(500);
 /// How long not to try after VRAM had to be given back: at first, and at most,
 /// if each try ends that way.
 const PAUSE: [Duration; 2] = [Duration::from_secs(10), Duration::from_secs(320)];
+/// Tokens of a prefill from which on a layer's missing experts need slots of their own.
+const ROOM: usize = 128;
 /// Threads that read n-gram rows: one per row of a token.
 const READERS: usize = ngram::HEADS;
 /// The same for a piece's.
@@ -175,12 +177,12 @@ pub struct Plan {
 	/// tokens of a prefill from which on all missing experts are uploaded
 	/// ahead of their layer; with fewer the card fetches what a layer chose
 	pub ahead: usize,
-	/// with fewer, from this many on: the missing experts of a layer that are
-	/// uploaded ahead all the same, those the calibration used most. They are
-	/// the rarely used ones, so few prompts choose them: with fewer tokens the
-	/// uploads take longer than the card's copies of those chosen
+	/// with fewer, from this many on, some of a layer's missing experts are
+	/// uploaded ahead all the same, those most [`Recent::likely`]
 	pub early_from: usize,
-	pub early: usize,
+	/// how many: `a + b sqrt(tokens)`. As many as the bus takes while the card
+	/// computes: more hold it up, of fewer it copies more itself, at half the rate
+	pub early: [f64; 2],
 	/// the MTP layer keeps up, for [`Engine::drafts`]; without it
 	/// [`Engine::audit`] finds what a prefill's last layer left
 	pub drafts: bool,
@@ -191,18 +193,31 @@ impl Plan {
 	/// the limit then up to about 1000 tokens, so what no token chooses should stay
 	/// off it for longer, and the half of a layer used most is mostly chosen.
 	fn of(scarce: bool, ne: usize) -> Plan {
-		let (ahead, early) = if scarce { (1024, ne / 2) } else { (320, 48) };
+		let (early_from, early) = match scarce {
+			true => (ROOM, [(ne / 2) as f64, 0.0]),
+			false => (64, [18.0, 2.2]),
+		};
 		Plan {
 			piece: PIECE,
 			least: 2 * FEW + 1,
-			ahead,
-			early_from: 128,
+			ahead: 1024,
+			early_from,
 			// `QWEN_PREFILL_EARLY=N`: N instead
 			early: std::env::var("QWEN_PREFILL_EARLY")
 				.ok()
 				.and_then(|v| v.trim().parse().ok())
-				.unwrap_or(early),
+				.map_or(early, |n: u32| [n as f64, 0.0]),
 			drafts: true,
+		}
+	}
+
+	/// How many of a layer's missing experts a prefill of `n` tokens uploads ahead.
+	fn uploads(&self, n: usize) -> usize {
+		let [a, b] = self.early;
+		match n {
+			n if n >= self.ahead => usize::MAX,
+			n if n >= self.early_from => (a + b * (n as f64).sqrt()) as usize,
+			_ => 0,
 		}
 	}
 }
@@ -422,8 +437,8 @@ impl Engine {
 				t.insert(Tower::load(&self.w.card, p)?)
 			}
 		};
-		self.w.experts.make_room(t.needs(hw.len()))?;
-		t.encode(patches, pos, hw)
+		self.w.experts.make_room(t.needs(hw))?;
+		t.encode(patches, pos, hw, None)
 	}
 
 	/// Give slots for experts back until others in this process may take `bytes` of
@@ -464,24 +479,23 @@ impl Engine {
 		let (nl, per) = (d.nl, d.ne);
 		// all that are missing, ahead of their layer, or some of them, and the card
 		// copies what it chose of the others
-		let mut ahead = match ids.len() {
-			n if n >= self.plan.ahead => usize::MAX,
-			n if n >= self.plan.early_from => self.plan.early,
-			_ => 0,
-		};
+		let mut ahead = self.plan.uploads(ids.len());
 		let mut sets = if ahead > 0 { 2 } else { 1 };
 		let x = &mut self.w.experts;
 		x.end()?;
 		// (without room for a layer's the card would read them in place, a job of
 		// many milliseconds; a few positions choose few of them)
-		if ids.len() >= self.plan.early_from && !x.fits(nl, x.places().slots() / sets) {
-			(ahead, sets) = (usize::MAX, 2);
+		if !x.fits(nl, x.places().slots() / sets) {
+			(ahead, sets) = match ids.len() < ROOM {
+				true => (0, 1),
+				false => (usize::MAX, 2),
+			};
 		}
 		let here: Vec<bool> = (0..nl * per)
 			.map(|e| x.places().slot(e as u32).is_some())
 			.collect();
 		let slots = self.recent.lend(x.places(), per, nl, sets);
-		x.stage(&slots, sets, nl, ahead)?;
+		x.stage(&slots, sets, nl, ahead, |e| self.recent.likely(e))?;
 
 		// the n-grams of a piece are read while the one before computes
 		let mut ctxs = vec![self.ctx];

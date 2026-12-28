@@ -1,177 +1,249 @@
 #version 450
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_clustered : require
 #pragma use_vulkan_memory_model
 #include "common.glsl"
 #include "dims.glsl"
-// Attention of T neighbouring queries over the blocks of keys any of them
-// reads (`att_uni`), so that a key is loaded once for all of them. A
-// workgroup is T queries and one key / value head with its 8 query heads, R =
-// 8 T columns (query q, head h: column 8 q + h), filled up to a multiple of 16. The keys go by in parts of
-// 256 (64 blocks), each subgroup with 16 of them:
-//   1. scores of its 16 keys x R columns, those of keys a column does not
-//      read left out;
-//   2. the maxima so far and the probabilities (f16) through shared memory,
-//      the sums and the output so far rescaled to the new maxima;
-//   3. every subgroup adds the part's products for 16 of the 256 value
-//      columns.
-// Keys and values are gathered element by element; `ix` holds 0, 1, 2, ...
-// and tells a lane which elements of a matrix it owns.
-//   k, v [position][2][256] f16; q [Q][2][8][256] f16 (1 / 16 in it);
-//   uni, cnt from `att_uni`; o [Q][2][8][256] f32; pos: the first query's position
+#include "kv.glsl"
+// Attention of T neighbouring queries over the blocks of keys any of them reads (`att_uni`), so that a key is
+// loaded once for all of them. A workgroup is T queries and one key / value head with its HG query heads: R = HG T
+// rows (query q, head h: row HG q + h), filled up to a multiple of 16. The keys go by in parts of 64 (16 blocks):
+//   1. every subgroup scores 16 of them, exact in int32; those a row does not read are left out;
+//   2. the rows' largest scores, then the weights times the values' scales, go through shared memory: 16 bits of the
+//      part's largest one of the row, as two matrices of bytes (with 8 bits the long tail of small weights is lost);
+//   3. every subgroup adds the products of the part's weights with 64 of the 256 value columns, exact in int32, to
+//      the sums so far, rescaled to the new largest score, and scores its keys of the next part.
+// A lane has the rows j and j + 8 of a matrix of 16 x 16, j its number / 4, and with c = its number % 4 the columns 2 c,
+// 2 c + 1, 2 c + 8, 2 c + 9; of a second factor of 32 x 16 bytes the columns j and j + 8 and the rows 4 c .. 4 c + 3 and
+// 16 + 4 c .. 16 + 4 c + 3. The orders of dimensions, keys and value columns in the matrices are free, and such that
+// what a lane loads, stages or stores lies side by side; its four scores of a row are a block's four positions.
+//   k, v: keys and values of all positions; q [Q][2][HG][256] int8, for each a scale (1 / 16 in it) behind those of
+//   the rows up to the next multiple of 16; uni, cnt from `att_uni`; o [Q][2][HG][256] f32; pos: the first query's position
 // Grid: x = 2 heads, y = tiles of T queries; there are n.
-#define SG 16u
+#define SG 4u
 layout(constant_id = 0) const uint T = 2;
-const uint NT = (HG * T + 15u) / 16u;
-const uint R = NT * 16u;
+layout(local_size_x = 128) in;
+const uint NT = (HG * T + 15u) / 16u, R = NT * 16u;
 #define UMAX ((T * 513u + 63u) / 64u * 64u)
-layout(local_size_x = 512) in;
-layout(push_constant) uniform Pc { H2 k; H1 v; H1 qq; U1 uni; U1 cnt; F1 o; F1 ix; U1 pos; uint n; };
+layout(push_constant) uniform Pc { U4 k; V2U v; U4 qq; U1 uni; U1 cnt; V4 o; U1 pos; uint n; };
 
 #define RM gl_CooperativeMatrixLayoutRowMajor
-#define CM gl_CooperativeMatrixLayoutColumnMajor
-#define AM coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
-#define BM coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
-#define FM coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define ACC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define SM coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define QM coopmat<int8_t, gl_ScopeSubgroup, 16, 32, gl_MatrixUseA>
+#define WM coopmat<uint8_t, gl_ScopeSubgroup, 16, 32, gl_MatrixUseA>
+#define KM coopmat<int8_t, gl_ScopeSubgroup, 32, 16, gl_MatrixUseB>
+// of the elements 0-7 of a sum that a lane holds, which of its two rows
+#define HALF(e) ((e) >> 2u)
 
-// queries' rows, R of 256, in tiles of 16 rows x 16 elements. Each lies in one piece: the lanes that
-// load it are in each other's way where its rows lie apart. Values from one tile to the next (with
-// a gap, for the stores' banks); probabilities [256 keys][R]
-const uint TS = 272u;
-shared float16_t qs[NT * 16u * TS];
-shared float16_t p[256u * R];
-shared uint ent[64];
-// the part's entries; per subgroup and column a maximum or sum; per column
-// the maximum and sum so far and the factor to the new maximum
-shared float red[SG * R];
-shared float mx[R], sm[R], fa[R];
+// blocks of a part, a subgroup's tiles of 16 value columns, tiles of 32 keys of a part
+const uint PB = 16u, VT = 4u, KT = 2u;
+// the score of a key that a row does not read: less than the largest one at the start, so that it weighs nothing
+#define NONE -2e30
+
+// queries [NT][8 tiles][16 rows][32 bytes]; the weights' lower and upper bytes [2][NT][KT][16 rows][32 bytes]
+shared uvec4 qs[NT * 8u * 32u];
+const uint WS = NT * KT * 32u;
+shared uvec4 ws[2u * WS];
+// the entries of the part and of the next one
+shared uint ent[2u * PB];
+// by row and subgroup the largest score, and the largest weight times a value's scale (in powers of 2); sums
+shared vec2 red[R * SG];
+shared float scale[R];
+
+// A second factor from a lane's words. (By shifts the driver leaves them whole, by `unpack8` it takes them to pieces; and
+// so it does with words from the loop's last turn, but not with what it computes here: the push constant's bits are 0.)
+KM made(uvec4 w) {
+    w ^= n >> 24u;
+    KM m;
+    [[unroll]] for (uint i = 0u; i < 16u; i++) { m[i] = int8_t(w[i / 4u] >> (8u * (i % 4u))); }
+    return m;
+}
+
+// A lane's part of the subgroup's 16 keys: two of the block `load`, and the scales of all four keys of the block `own`
+// and of their values.
+struct Keys { uvec4 a[4]; uvec4 b[4]; vec4 ks; vec4 vs; };
+Keys keys_of(uint g, uint load, uint own) {
+    uint j = gl_SubgroupInvocationID >> 2u, c = gl_SubgroupInvocationID & 3u;
+    uint at = ((load * 4u + (j & 1u)) * 2u + g) * 16u + c;
+    Keys r;
+    [[unroll]] for (uint m = 0u; m < 4u; m++) {
+        r.a[m] = k.v[at + m * 4u];
+        r.b[m] = k.v[at + 64u + m * 4u];
+    }
+    V4 s = V4(scales_at(uint64_t(k), uint64_t(v)));
+    r.ks = s.v[own * 4u + g];
+    r.vs = s.v[own * 4u + 2u + g];
+    return r;
+}
+
+// The scores of these keys, for rows with the scales `f`.
+void score(Keys x, vec2 f[NT], out ACC sc[NT]) {
+    SM s[NT];
+    [[unroll]] for (uint t = 0u; t < NT; t++) { s[t] = SM(0); }
+    [[unroll]] for (uint d = 0u; d < 8u; d++) {
+        uint m = d / 2u, e = d % 2u * 2u;
+        KM b = made(uvec4(x.a[m][e], x.a[m][e + 1u], x.b[m][e], x.b[m][e + 1u]));
+        [[unroll]] for (uint t = 0u; t < NT; t++) {
+            QM a;
+            coopMatLoad(a, qs, (t * 8u + d) * 32u, 2u, RM);
+            s[t] = coopMatMulAdd(a, b, s[t]);
+        }
+    }
+    [[unroll]] for (uint t = 0u; t < NT; t++) {
+        [[unroll]] for (uint e = 0u; e < 8u; e++) { sc[t][e] = float(s[t][e]) * (f[t][HALF(e)] * x.ks[e & 3u]); }
+    }
+}
 
 void main() {
     uint tile = gl_WorkGroupID.y, g = gl_WorkGroupID.x, sg = gl_SubgroupID, i = LANE;
+    uint j = gl_SubgroupInvocationID >> 2u, c = gl_SubgroupInvocationID & 3u;
     uint y0 = tile * T, qn = min(T, n - y0), p0 = pos.v[0] + y0;
-    for (uint j = i; j < R * 256u; j += 512u) {
-        uint c = j / 256u, q = c / HG;
-        qs[(c / 16u * 16u + j % 256u / 16u) * TS + c % 16u * 16u + j % 16u] = q < qn ? qq.v[((y0 + q) * 2u + g) * HG * 256u + c % HG * 256u + j % 256u] : float16_t(0.0);
+    for (uint u = i; u < R * 16u; u += 128u) {
+        // 16 bytes of a row: 4 for each of two places in two tiles
+        uint r = u / 16u, e = u % 16u, q = r / HG;
+        uvec4 w = q < qn ? qq.v[(((y0 + q) * 2u + g) * HG + r % HG) * 16u + e] : uvec4(0u);
+        uint at = (r / 16u * 8u + e / 4u * 2u) * 32u + r % 16u * 2u;
+        qs[at][e % 4u] = w.x;
+        qs[at + 1u][e % 4u] = w.y;
+        qs[at + 32u][e % 4u] = w.z;
+        qs[at + 33u][e % 4u] = w.w;
     }
-    if (i < R) { mx[i] = -1e30; sm[i] = 0.0; }
-    AM ia;
-    {
-        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> f;
-        coopMatLoad(f, ix.v, 0u, 16u, RM);
-        ia = AM(f);
+    if (i < R) {
+        uint q = i / HG;
+        F1 s = F1(uint64_t(qq) + uint64_t((n + 15u) / 16u * 16u * HQ * 256u));
+        // (the scores are powers of 2)
+        scale[i] = q < qn ? s.v[((y0 + q) * 2u + g) * HG + i % HG] * 1.44269504 : 0.0;
     }
-    uint ar[8], ac[8];
-    [[unroll]] for (uint q = 0u; q < 8u; q++) { uint e = uint(ia[q]); ar[q] = e / 16u; ac[q] = e % 16u; }
-    FM ib;
-    coopMatLoad(ib, ix.v, 0u, 16u, RM);
-    uint br[8], bc[8];
-    [[unroll]] for (uint q = 0u; q < 8u; q++) { uint e = uint(ib[q]); br[q] = e / 16u; bc[q] = e % 16u; }
-
     uint cn = cnt.v[tile], ub = tile * UMAX;
-    FM acc[NT];
-    [[unroll]] for (uint t = 0u; t < NT; t++) { acc[t] = FM(0.0); }
-    for (uint s0 = 0u; s0 < cn; s0 += 64u) {
-        if (i < 64u) { ent[i] = s0 + i < cn ? uni.v[ub + s0 + i] : 0u; }
-        barrier();
-        // 1. scores of keys 16 sg ... of the part
-        FM sc[NT];
-        [[unroll]] for (uint t = 0u; t < NT; t++) { sc[t] = FM(0.0); }
-        bool mine = s0 + sg * 4u < cn;
-        if (mine) {
-            // a lane's elements come in pairs of neighbors in a row
-            uint at[4];
-            [[unroll]] for (uint q = 0u; q < 4u; q++) {
-                uint r = ar[2u * q];
-                at[q] = ((ent[sg * 4u + r / 4u] >> 8u) * 4u + (r & 3u)) * 256u + g * 128u + ac[2u * q] / 2u;
-            }
-            [[unroll]] for (uint d = 0u; d < 16u; d++) {
-                AM a;
-                [[unroll]] for (uint q = 0u; q < 4u; q++) {
-                    f16vec2 p2 = k.v[at[q] + d * 8u];
-                    a[2u * q] = p2.x;
-                    a[2u * q + 1u] = p2.y;
-                }
-                [[unroll]] for (uint t = 0u; t < NT; t++) {
-                    BM b;
-                    coopMatLoad(b, qs, (t * 16u + d) * TS, 16u, CM);
-                    sc[t] = coopMatMulAdd(a, b, sc[t]);
-                }
-            }
+    if (i < 2u * PB) { ent[i] = i < cn ? uni.v[ub + i] : 0u; }
+    barrier();
+
+    // of the lane's rows: their scales, the largest score, the lane's part of the sum of the weights
+    vec2 qf[NT], top[NT], sum[NT];
+    [[unroll]] for (uint t = 0u; t < NT; t++) {
+        qf[t] = vec2(scale[t * 16u + j], scale[t * 16u + 8u + j]);
+        top[t] = vec2(-1e30);
+        sum[t] = vec2(0.0);
+    }
+    ACC acc[NT * VT];
+    [[unroll]] for (uint t = 0u; t < NT * VT; t++) { acc[t] = ACC(0.0); }
+    // (the part's half of `ent`; the block whose scores the lane has)
+    uint part = 0u, own = ent[sg * 4u + c];
+    Keys x = keys_of(g, ent[sg * 4u + j / 2u] >> 8u, own >> 8u);
+    ACC sc[NT];
+    score(x, qf, sc);
+    vec4 vs = x.vs;
+    for (uint s0 = 0u; s0 < cn; s0 += PB) {
+        // what is loaded comes while the weights are made: this part's values, the next one's keys, the entries of
+        // the one after it (scores alone go on to the next turn: the driver would wait for a load to hand it over)
+        uvec2 w[2u * KT * VT];
+        [[unroll]] for (uint b = 0u; b < 2u * KT; b++) {
+            uint at = (ent[part * PB + b * 4u + c] >> 8u) * 256u + g * 128u + j;
+            [[unroll]] for (uint d = 0u; d < VT; d++) { w[b * VT + d] = v.v[at + (sg * VT + d) * 8u]; }
         }
-        // which elements count, and the maxima of the part
-        float m[R];
-        [[unroll]] for (uint c = 0u; c < R; c++) { m[c] = -1e30; }
+        bool more = s0 + PB < cn;
+        uint now = own, far = 0u;
+        if (more) {
+            uint to = (1u - part) * PB + sg * 4u;
+            own = ent[to + c];
+            x = keys_of(g, ent[to + j / 2u] >> 8u, own >> 8u);
+            if (i < PB) { far = s0 + 2u * PB + i < cn ? uni.v[ub + s0 + 2u * PB + i] : 0u; }
+        }
+        // which scores count: the block is the query's, and the key not behind it
+        bool mine = s0 + sg * 4u + c < cn;
+        uint first = (now >> 8u) * 4u;
+        vec4 lv = mine ? log2(vs) : vec4(0.0);
         [[unroll]] for (uint t = 0u; t < NT; t++) {
-            [[unroll]] for (uint q = 0u; q < 8u; q++) {
-                uint r = br[q], c = t * 16u + bc[q], e = sg * 4u + r / 4u;
-                uint key = (ent[e] >> 8u) * 4u + (r & 3u);
-                bool on = mine && s0 + e < cn && (HG * T % 16u == 0u || c / HG < T) && (ent[e] >> (c / HG) & 1u) != 0u && key <= p0 + c / HG;
-                sc[t][q] = on ? sc[t][q] : -1e30;
-                [[unroll]] for (uint cc = 0u; cc < 16u; cc++) {
-                    if (bc[q] == cc) { m[t * 16u + cc] = max(m[t * 16u + cc], sc[t][q]); }
+            vec4 m = vec4(NONE);
+            [[unroll]] for (uint e = 0u; e < 8u; e++) {
+                uint q = (t * 16u + j + 8u * HALF(e)) / HG;
+                bool on = mine && (now >> q & 1u) != 0u && first + (e & 3u) <= p0 + q;
+                sc[t][e] = on ? sc[t][e] : NONE;
+                m[HALF(e)] = max(m[HALF(e)], sc[t][e]);
+                m[2u + HALF(e)] = max(m[2u + HALF(e)], sc[t][e] + lv[e & 3u]);
+            }
+            m = subgroupClusteredMax(m, 4u);
+            if (c == 0u) {
+                red[(t * 16u + j) * SG + sg] = m.xz;
+                red[(t * 16u + j + 8u) * SG + sg] = m.yw;
+            }
+        }
+        barrier();
+        // 2. the weights
+        vec2 less[NT], back[NT];
+        [[unroll]] for (uint t = 0u; t < NT; t++) {
+            vec2 r = top[t], big = vec2(NONE);
+            [[unroll]] for (uint s = 0u; s < SG; s++) {
+                vec2 a = red[(t * 16u + j) * SG + s], b = red[(t * 16u + j + 8u) * SG + s];
+                r = max(r, vec2(a.x, b.x));
+                big = max(big, vec2(a.y, b.y));
+            }
+            less[t] = exp2(top[t] - r);
+            back[t] = exp2(big - r) / 65535.0;
+            sum[t] *= less[t];
+            top[t] = r;
+            [[unroll]] for (uint h = 0u; h < 2u; h++) {
+                vec4 a = vec4(sc[t][h * 4u], sc[t][h * 4u + 1u], sc[t][h * 4u + 2u], sc[t][h * 4u + 3u]);
+                vec4 p = exp2(a - r[h]);
+                sum[t][h] += p.x + p.y + p.z + p.w;
+                uvec4 q = uvec4(roundEven(65535.0 * exp2(min(a + lv - big[h], 0.0))));
+                // (a row's 32 bytes are 8 blocks)
+                uint at = (t * KT + sg / 2u) * 32u + (j + 8u * h) * 2u + sg % 2u;
+                ws[at][c] = pack32(u8vec4(q & 255u));
+                ws[WS + at][c] = pack32(u8vec4(q >> 8u));
+            }
+        }
+        barrier();
+        // 3. the values
+        [[unroll]] for (uint t = 0u; t < NT; t++) {
+            WM low[KT], high[KT];
+            [[unroll]] for (uint z = 0u; z < KT; z++) {
+                coopMatLoad(low[z], ws, (t * KT + z) * 32u, 2u, RM);
+                coopMatLoad(high[z], ws, WS + (t * KT + z) * 32u, 2u, RM);
+            }
+            [[unroll]] for (uint d = 0u; d < VT; d++) {
+                SM a = SM(0), b = SM(0);
+                [[unroll]] for (uint z = 0u; z < KT; z++) {
+                    uvec2 l = w[2u * z * VT + d], r = w[(2u * z + 1u) * VT + d];
+                    KM v = made(uvec4(l.x, r.x, l.y, r.y));
+                    a = coopMatMulAdd(low[z], v, a);
+                    b = coopMatMulAdd(high[z], v, b);
+                }
+                [[unroll]] for (uint e = 0u; e < 8u; e++) {
+                    acc[t * VT + d][e] = fma(acc[t * VT + d][e], less[t][HALF(e)], float(a[e] + b[e] * 256) * back[t][HALF(e)]);
                 }
             }
         }
-        [[unroll]] for (uint c = 0u; c < R; c += 4u) {
-            vec4 v = subgroupMax(vec4(m[c], m[c + 1u], m[c + 2u], m[c + 3u]));
-            if (subgroupElect()) { red[sg * R + c] = v.x; red[sg * R + c + 1u] = v.y; red[sg * R + c + 2u] = v.z; red[sg * R + c + 3u] = v.w; }
-        }
-        barrier();
-        if (i < R) {
-            float a = mx[i], b = a;
-            for (uint s = 0u; s < SG; s++) { b = max(b, red[s * R + i]); }
-            mx[i] = b;
-            fa[i] = exp(a - b);
-        }
-        barrier();
-        // 2. probabilities and their sums
-        float l[R];
-        [[unroll]] for (uint c = 0u; c < R; c++) { l[c] = 0.0; }
-        [[unroll]] for (uint t = 0u; t < NT; t++) {
-            [[unroll]] for (uint q = 0u; q < 8u; q++) {
-                uint c = t * 16u + bc[q];
-                float e = sc[t][q] > -1e29 ? exp(sc[t][q] - mx[c]) : 0.0;
-                p[(sg * 16u + br[q]) * R + c] = float16_t(e);
-                [[unroll]] for (uint cc = 0u; cc < 16u; cc++) {
-                    if (bc[q] == cc) { l[t * 16u + cc] += e; }
-                }
-            }
-        }
-        [[unroll]] for (uint c = 0u; c < R; c += 4u) {
-            vec4 v = subgroupAdd(vec4(l[c], l[c + 1u], l[c + 2u], l[c + 3u]));
-            if (subgroupElect()) { red[sg * R + c] = v.x; red[sg * R + c + 1u] = v.y; red[sg * R + c + 2u] = v.z; red[sg * R + c + 3u] = v.w; }
-        }
-        barrier();
-        if (i < R) {
-            float s = sm[i] * fa[i];
-            for (uint k = 0u; k < SG; k++) { s += red[k * R + i]; }
-            sm[i] = s;
-        }
-        // 3. values: rows = value columns, columns = keys
-        [[unroll]] for (uint t = 0u; t < NT; t++) {
-            [[unroll]] for (uint q = 0u; q < 8u; q++) { acc[t][q] *= fa[t * 16u + bc[q]]; }
-        }
-        uint parts = min(16u, (cn - s0 + 3u) / 4u);
-        for (uint c = 0u; c < parts; c++) {
-            AM a;
-            [[unroll]] for (uint q = 0u; q < 8u; q++) {
-                uint kc = ac[q], e = c * 4u + kc / 4u;
-                uint key = (ent[e] >> 8u) * 4u + (kc & 3u);
-                a[q] = v.v[key * 512u + g * 256u + sg * 16u + ar[q]];
-            }
-            [[unroll]] for (uint t = 0u; t < NT; t++) {
-                BM pb;
-                coopMatLoad(pb, p, c * 16u * R + t * 16u, R, RM);
-                acc[t] = coopMatMulAdd(a, pb, acc[t]);
-            }
+        // (nobody reads these entries any more)
+        if (more && i < PB) { ent[part * PB + i] = far; }
+        part = 1u - part;
+        if (more) {
+            score(x, qf, sc);
+            vs = x.vs;
         }
         barrier();
     }
     [[unroll]] for (uint t = 0u; t < NT; t++) {
-        [[unroll]] for (uint q = 0u; q < 8u; q++) {
-            uint c = t * 16u + bc[q], qi = c / HG;
-            if (qi < qn) {
-                o.v[((y0 + qi) * 2u + g) * HG * 256u + c % HG * 256u + sg * 16u + br[q]] = acc[t][q] / sm[c];
+        vec2 a = subgroupClusteredAdd(sum[t], 4u);
+        if (c == 0u) {
+            red[(t * 16u + j) * SG + sg].x = a.x;
+            red[(t * 16u + j + 8u) * SG + sg].x = a.y;
+        }
+    }
+    barrier();
+    [[unroll]] for (uint t = 0u; t < NT; t++) {
+        [[unroll]] for (uint h = 0u; h < 2u; h++) {
+            uint r = t * 16u + j + 8u * h, q = r / HG;
+            if (q >= qn) { continue; }
+            float a = 0.0;
+            [[unroll]] for (uint s = 0u; s < SG; s++) { a += red[r * SG + s].x; }
+            [[unroll]] for (uint d = 0u; d < VT; d++) {
+                // (a matrix' columns 2 c, 2 c + 8, 2 c + 1, 2 c + 9 are the value columns 4 c .. 4 c + 3)
+                ACC s = acc[t * VT + d];
+                vec4 o4 = vec4(s[h * 4u], s[h * 4u + 2u], s[h * 4u + 1u], s[h * 4u + 3u]);
+                o.v[(((y0 + q) * 2u + g) * HG + r % HG) * 64u + (sg * VT + d) * 4u + c] = o4 / a;
             }
         }
     }

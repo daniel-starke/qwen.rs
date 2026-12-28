@@ -19,6 +19,9 @@
 //       9  with -DNORM: a, the whole row RMS-normalized, times c
 //       10 with -DNORM: 3 with silu(b) in place of sigmoid(b)
 //       11 with -DNORM: 9 of a + b, which becomes a
+//       12 with -DPOST: a times sigmoid(b)
+//       13 with -DPOST: 9 of a + the row b RMS-normalized (with POST_EPS) and times sw [K], which
+//          becomes a
 //   OUT 0  int8 with a scale per row, `ts` (times sw with PRE 5)
 //       1  f32
 //       2  f16
@@ -50,6 +53,12 @@ shared vec4 ex[V * SGS * 32u];
 shared float mx[SGS];
 #ifdef SUMS
 shared int sums[V * SGS];
+#endif
+
+#ifdef POST
+#define WHOLE PRE == 9u || PRE == 11u || PRE == 13u
+#else
+#define WHOLE PRE == 9u || PRE == 11u
 #endif
 
 vec4 sig(vec4 v) { return 1.0 / (1.0 + exp(-v)); }
@@ -88,7 +97,7 @@ void main() {
 #ifdef NORM
     // (before the row's sum: behind it they would be waited for once more)
     vec4 w[V];
-    if (PRE == 9u || PRE == 11u) {
+    if (WHOLE) {
         [[unroll]] for (uint u = 0u; u < V; u++) { w[u] = c.v[LOOSE ? min(u * SGS * 32u + i, K4 - 1u) : u * SGS * 32u + i]; }
     }
 #endif
@@ -114,6 +123,9 @@ void main() {
         } else if (PRE == 5u) {
             v[u] *= sig(v[u]) * b.v[at];
         }
+#ifdef POST
+        if (PRE == 12u) { v[u] *= sig(b.v[at]); }
+#endif
     }
     if (PRE == 3u) {
         // (a head is a subgroup)
@@ -133,6 +145,30 @@ void main() {
         }
         barrier();
     }
+#ifdef POST
+    if (PRE == 13u) {
+        vec4 p[V], f[V];
+        float q = 0.0;
+        [[unroll]] for (uint u = 0u; u < V; u++) {
+            uint e = u * SGS * 32u + i;
+            p[u] = LOOSE && e >= K4 ? vec4(0.0) : b.v[t * K4 + e];
+            f[u] = V4(uvec2(sw)).v[LOOSE ? min(e, K4 - 1u) : e];
+            q += dot(p[u], p[u]);
+        }
+        mx[gl_SubgroupID] = subgroupAdd(q);
+        barrier();
+        float s = 0.0;
+        for (uint j = 0u; j < SGS; j++) { s += mx[j]; }
+        barrier();
+        s = inversesqrt(s / float(K) + POST_EPS);
+        [[unroll]] for (uint u = 0u; u < V; u++) {
+            uint e = u * SGS * 32u + i;
+            if (LOOSE && e >= K4) { continue; }
+            v[u] += p[u] * s * f[u];
+            a.v[t * K4 + e] = v[u];
+        }
+    }
+#endif
 #ifdef NORM
     if (PRE == 11u) {
         [[unroll]] for (uint u = 0u; u < V; u++) {
@@ -148,7 +184,7 @@ void main() {
             vec4 g = b.v[t * K4 + u * SGS * 32u + i];
             v[u] *= inversesqrt(s / 128.0 + EPS) * c.v[gl_SubgroupInvocationID] * g * sig(g);
         }
-    } else if (PRE == 9u || PRE == 11u) {
+    } else if (WHOLE) {
         float q = 0.0;
         [[unroll]] for (uint u = 0u; u < V; u++) { q += dot(v[u], v[u]); }
         mx[gl_SubgroupID] = subgroupAdd(q);

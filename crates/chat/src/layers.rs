@@ -44,7 +44,7 @@ use offload::card::{Buf, Card, Disp, Job, Mem, Pipe};
 
 use crate::experts::Reach;
 use crate::weights::{Dense, Files, Tensor};
-pub use keys::Audit;
+pub use keys::{Audit, STATES};
 
 /// Positions of [`Layers::first`] at most. The experts want larger pieces; the
 /// rest gains nothing from them, and its work buffers grow with them.
@@ -53,6 +53,10 @@ pub const CHUNK: usize = 1024;
 pub const FEW: usize = 8;
 /// Entries of [`Layers::set_pos`].
 pub const SLOTS: usize = 64;
+/// Positions that a lane of `conv_big.glsl` takes, and that a block of the recurrence of a piece has.
+pub(crate) const RUN: usize = 16;
+/// Bytes that `recur_inv.glsl` makes of a value head's 16 positions.
+pub(crate) const RECUR_BLOCK: usize = 1152;
 /// Positions up to which attention over all blocks is the model's: it keeps
 /// the best 512 and the incomplete one.
 pub const DENSE_CTX: usize = ITOP * IBLK + IBLK - 1;
@@ -250,6 +254,8 @@ struct Hc {
 	up: Mat,
 	/// 0: the final mixer
 	inject: u64,
+	/// what the mix multiplies the normed streams with
+	gain: u64,
 }
 
 struct Delta {
@@ -271,6 +277,8 @@ struct Attn {
 	o: Mat,
 	q_norm: u64,
 	k_norm: u64,
+	/// what is taken off the keys before they are rounded
+	k_mean: u64,
 	/// the block indexer's projection and norms
 	index: Mat,
 	index_q_norm: u64,
@@ -392,11 +400,17 @@ enum Kernel {
 	Hist(u32),
 	Rate,
 	Recur,
+	/// for a piece: the convolution's rows as f16, what its blocks of positions need, the recurrence over them
+	ConvBig,
+	RecurInv,
+	RecurBig,
 	Inject,
 	Route,
 	/// the same, with slots for the experts in RAM
 	RouteKeep,
 	Heads,
+	/// with a piece's queries as int8
+	HeadsPiece,
 	/// queries taken together: the blocks they read, their attention
 	Uni,
 	AttT,
@@ -409,9 +423,10 @@ enum Kernel {
 	IxOld,
 	Idx(u32),
 	TopK,
-	/// the cache of keys and values: who gets which slot, the copies
+	/// the cache of keys and values: who gets which slot, the copies; a call's own to host memory
 	KvPlan,
 	KvCopy,
+	KvStore,
 	Ple,
 	PleConv,
 	/// the MTP layer's input: norms, sum
@@ -497,16 +512,21 @@ impl Pipes {
 			(Norm, spv!("norm")),
 			(Conv, spv!("conv")),
 			(Recur, spv!("recur")),
+			(ConvBig, spv!("conv_big")),
+			(RecurInv, spv!("recur_inv")),
+			(RecurBig, spv!("recur_big")),
 			(Inject, spv!("inject")),
 			(Route, spv!("route")),
 			(RouteKeep, spv!("route_k")),
 			(Heads, spv!("heads")),
+			(HeadsPiece, spv!("heads_q")),
 			(IxQ, spv!("ix_q")),
 			(IxK, spv!("ix_k")),
 			(IxOld, spv!("ix_old")),
 			(TopK, spv!("topk")),
 			(KvPlan, spv!("kv_plan")),
 			(KvCopy, spv!("kv_copy")),
+			(KvStore, spv!("kv_store")),
 			(Ple, spv!("ple")),
 			(PleConv, spv!("ple_conv")),
 			(FuseNorm, spv!("fuse_norm")),
@@ -854,6 +874,8 @@ struct Work {
 	/// `[8192]`: what the recurrence reads, the attention's queries
 	heads: Buf,
 	rate: Buf,
+	/// `recur_inv.glsl`'s blocks of 16 positions
+	blocks: Buf,
 	/// the mixer's result `[4096]`
 	out: Buf,
 	scores: Buf,
@@ -898,7 +920,6 @@ pub struct Layers {
 	/// the images of the sequence, whose positions stand elsewhere in the rotary
 	/// embedding than at their number; to be there before [`Layers::set_pos`]
 	pub images: Vec<Img>,
-	count: Buf,
 	/// everything allocated here
 	bufs: Vec<Buf>,
 	/// with `QWEN_CARD_SHARES`: the card's seconds and steps by kernel (the
@@ -992,7 +1013,34 @@ fn levels(f: &Dense) -> usize {
 	f.tensors().map(one).sum()
 }
 
-fn hc(f: &Dense, d: &Dims, name: &str, inject: bool, to: &Cell<u64>) -> Result<Hc, String> {
+/// Where there are ones and zeros for what older files do not have.
+#[derive(Clone, Copy)]
+struct Plain {
+	ones: u64,
+	zeros: u64,
+}
+
+impl Plain {
+	fn new(d: &Dims, p: &mut Pool) -> Result<Plain, String> {
+		let ones = d.hcw();
+		let v: Vec<f32> = (0..ones + KV).map(|i| (i < ones) as u8 as f32).collect();
+		let b = p.card.upload(&v)?;
+		p.bufs.push(b);
+		Ok(Plain {
+			ones: b.addr,
+			zeros: b.addr + 4 * ones as u64,
+		})
+	}
+}
+
+fn hc(
+	f: &Dense,
+	d: &Dims,
+	name: &str,
+	inject: bool,
+	to: &Cell<u64>,
+	plain: Plain,
+) -> Result<Hc, String> {
 	let (hcw, rank) = (d.hcw(), d.rank);
 	let n = |s: &str| format!("{name}.{s}");
 	Ok(Hc {
@@ -1003,11 +1051,15 @@ fn hc(f: &Dense, d: &Dims, name: &str, inject: bool, to: &Cell<u64>) -> Result<H
 			true => addr(f, &n("inject"), "F32", &[4, hcw])?,
 			false => 0,
 		},
+		gain: match f.tensor(&n("gain")) {
+			Ok(_) => addr(f, &n("gain"), "F32", &[hcw])?,
+			Err(_) => plain.ones,
+		},
 	})
 }
 
 impl Layer {
-	/// `to`: as for [`mat`].
+	/// `to`: as for [`mat`]; `plain`: for what its file does not have.
 	fn new(
 		f: &Dense,
 		l: usize,
@@ -1015,6 +1067,7 @@ impl Layer {
 		kv: &keys::Keys,
 		p: &mut Pool,
 		to: &Cell<u64>,
+		plain: Plain,
 	) -> Result<Layer, String> {
 		let v = |n: &str, shape: &[usize]| addr(f, n, "F32", shape);
 		let (w, hcw, fe, out) = (d.w, d.hcw(), d.fe, d.out());
@@ -1043,6 +1096,10 @@ impl Layer {
 					o: mat(f, "attn.o", w, out, to)?,
 					q_norm: v("attn.q_norm", &[256])?,
 					k_norm: v("attn.k_norm", &[256])?,
+					k_mean: match f.tensor("attn.k_mean") {
+						Ok(_) => v("attn.k_mean", &[HKV, DA])?,
+						Err(_) => plain.zeros,
+					},
 					index: mat(f, "attn.index", 5 * 128, w, to)?,
 					index_q_norm: v("attn.index_q_norm", &[128])?,
 					index_k_norm: v("attn.index_k_norm", &[128])?,
@@ -1069,9 +1126,9 @@ impl Layer {
 		};
 		Ok(Layer {
 			ple,
-			mixer_hc: hc(f, d, "mixer_hc", true, to)?,
+			mixer_hc: hc(f, d, "mixer_hc", true, to, plain)?,
 			mixer,
-			moe_hc: hc(f, d, "moe_hc", true, to)?,
+			moe_hc: hc(f, d, "moe_hc", true, to, plain)?,
 			router: Mat {
 				w: v("router", &[d.ne, w])?,
 				s: 0,
@@ -1187,6 +1244,7 @@ impl Layers {
 			b: p.vram(c * d.h * 4)?,
 			heads: p.vram(c * hcw * 4)?,
 			rate: p.vram(c * d.h * 8)?,
+			blocks: p.vram(c.div_ceil(RUN) * d.h * RECUR_BLOCK)?,
 			out: p.vram(c * out * 4)?,
 			scores: p.vram(FEW * (d.hq * 520 + per * ATT_SPLIT * hp * 32) * 16)?,
 			switch: p.vram(c * 4)?,
@@ -1202,9 +1260,10 @@ impl Layers {
 		let pos = p.get(SLOTS * 4, Mem::Bar)?;
 		let seen = p.get(f.layers().len() * FEW * topk * 4, Mem::HostCached)?;
 		let keys = keys::Keys::new(&mut p, piece, ctx)?;
+		let plain = Plain::new(d, &mut p)?;
 		let mut layers = Vec::new();
 		for (l, f) in f.layers().iter().enumerate() {
-			layers.push(Layer::new(f, l, d, &keys, &mut p, &Cell::new(slot))?);
+			layers.push(Layer::new(f, l, d, &keys, &mut p, &Cell::new(slot), plain)?);
 		}
 		let codes: Vec<Code> = layers.iter().map(|l| l.code).collect();
 		let near = rope(1);
@@ -1214,18 +1273,21 @@ impl Layers {
 		];
 		rope[0].slice::<f32>(near.len()).copy_from_slice(&near);
 		p.bufs.push(rope[1]);
-		let count = card.upload(&(0..256).map(|i| i as f32).collect::<Vec<_>>())?;
-		p.bufs.push(count);
 		let fusion = match f.layers().get(d.nl) {
 			Some(f) => {
 				// (behind the matrices of its layer)
 				let all: Vec<Mat> = layers[d.nl].mats();
 				let used: usize = all.iter().map(|m| 2 * (m.rows * m.k) as usize).sum();
-				Some(mtp::Fusion::new(f, d, &Cell::new(slot + used as u64))?)
+				Some(mtp::Fusion::new(
+					f,
+					d,
+					&Cell::new(slot + used as u64),
+					plain,
+				)?)
 			}
 			None => None,
 		};
-		let mixer = hc(f.mixer(), d, "mixer", false, &Cell::new(slot))?;
+		let mixer = hc(f.mixer(), d, "mixer", false, &Cell::new(slot), plain)?;
 		let head = mat(f.head(), "lm_head", d.vocab, d.w, &Cell::new(0))?;
 		let mut mats: Vec<Mat> = layers.iter().flat_map(Layer::mats).collect();
 		mats.extend(fusion.iter().flat_map(|f| f.mats()));
@@ -1259,7 +1321,6 @@ impl Layers {
 			pos,
 			rope,
 			images: Vec::new(),
-			count,
 			bufs: std::mem::take(&mut p.bufs),
 			shares: std::env::var_os("QWEN_CARD_SHARES")
 				.filter(|v| v != "0")
@@ -1620,7 +1681,7 @@ impl Layers {
 			}
 			k => (k, np),
 		};
-		let mut at = vec![h.up.w, h.up.s, m, w.xn.addr, o];
+		let mut at = vec![h.up.w, h.up.s, m, w.xn.addr, o, h.gain];
 		match h.up.code {
 			Some(c) if Self::few(n) => at.extend([c.w2, c.s2]),
 			Some(c) => at[0] = c.to,
@@ -1869,19 +1930,35 @@ impl Layers {
 				];
 				s.push(self.mul_all(&to, [act, w.ts.addr], n));
 				let rates = [w.a.addr, w.b.addr, m.bias, m.coef, rate];
+				let few = Self::few(n);
+				let mut a = push(&[big, hist.addr, m.conv, heads], &[]);
+				let conv = match few {
+					true => (Kernel::Conv, n),
+					false => {
+						a.push(n as u32);
+						(Kernel::ConvBig, n.div_ceil(RUN))
+					}
+				};
 				s.push(vec![
-					self.d(
-						Kernel::Conv,
-						push(&[big, hist.addr, m.conv, heads], &[]),
-						self.dims.nqkv() / (8 * D),
-						n,
-					),
+					self.d(conv.0, a, self.dims.nqkv() / (8 * D), conv.1),
 					self.d(Kernel::Rate, push(&rates, &[]), 1, n),
 				]);
-				s.push(vec![
-					self.recur([st.addr, heads, rate, out, st0], n, false),
-					self.hist(3, [big, hist.addr, hist0], n, false),
-				]);
+				let hist = self.hist(3, [big, hist.addr, hist0], n, false);
+				if few {
+					s.push(vec![
+						self.recur([st.addr, heads, rate, out, st0], n, false),
+						hist,
+					]);
+				} else {
+					let m = w.blocks.addr;
+					let inv = push(&[heads, rate, m], &[n as u32]);
+					let go = push(&[st.addr, heads, m, out], &[n as u32]);
+					s.push(vec![
+						self.d(Kernel::RecurInv, inv, 16, n.div_ceil(RUN)),
+						hist,
+					]);
+					s.push(vec![self.d(Kernel::RecurBig, go, 2 * self.dims.h, 1)]);
+				}
 				s.push(vec![self.act(DELTA, [out, side, m.norm], n)]);
 				&m.o
 			}

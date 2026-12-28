@@ -1,11 +1,12 @@
 # qwen.rs
 
 A from-scratch Rust inference server for **Qwen4-35B-A3B**, **Qwen3.8-27B**,
-**Loyal-6GB**, **Qwen3.8-Flash-Next**, **Qwen-Image-2.1-Turbo**, **MiniMax-H3-Image** and
-[**ACE Music**](https://acemusic.ai) v1 Flash. It serves an **Anthropic Messages API** and an
+**Muse-Glimmer-1.5-30B**, **Loyal-6GB**, **Qwen3.8-Flash-Next**, **Qwen-Image-2.1-Turbo**, **MiniMax-H3-Image**, **GLM-OCR**,
+**Cohere Transcribe 2** and [**ACE Music**](https://acemusic.ai) v1 Flash. It serves an **Anthropic Messages API** and an
 **OpenAI Chat Completions / llama-server**-compatible HTTP endpoint, so coding
 agents such as Zed, Claude Code and OpenCode can use a local model, and it generates
-images through **MCP** and the **OpenAI Images API**, and songs through **MCP**.
+images through **MCP** and the **OpenAI Images API**, songs and the text of scanned pages through **MCP**, and transcripts
+and subtitles of recordings through **MCP** and **OpenAI's transcription API**.
 
 It uses no llama.cpp, Candle or Burn. The quantization of the models from
 their BF16 checkpoints, the GPU kernels, the model graphs, the vision tower,
@@ -25,21 +26,22 @@ on it:
 The goal is the most tokens per second, then the most tokens per watt.
 [Qwen4-35B-A3B](docs/qwen4.md) is the model designed for this GPU and the
 recommended one: it runs entirely on the RTX 5070 Ti, with a context of up to
-1048576 tokens, images included, at ~8000 tokens/s of prefill and ~255
+1048576 tokens, images included, at ~11000 tokens/s of prefill and ~255
 tokens/s when it writes code. Its files are built from the BF16 checkpoint on
 the GPU in about 20 minutes (`qcli BF16_DIR --card-build OUT`): the routed
 experts in a trellis code of 4 bits a weight, the other matrices int8.
 
-Everything was tested only on Windows 11. The engines for the Intel NPU
+The models were run only on Windows 11. The engines for the Intel NPU
 (`crates/npu`) are kept in the tree, but `qcli` no longer runs them.
 
 ## What it does
 
 - **Chat models.** Qwen4-35B-A3B (35B mixture of experts, 3B active per
   token, up to 1048576 tokens of context), Qwen3.8-27B (dense, hybrid
-  attention and linear-attention layers), Loyal-6GB (a ternary model made from
+  attention and linear-attention layers), Muse-Glimmer-1.5-30B (dense, up to 1048576
+  tokens of context), Loyal-6GB (a ternary model made from
   Qwen3.8-27B, 6 GiB) and Qwen3.8-Flash-Next (125B mixture of experts, 6B active
-  per token), the latter three with a 262144-token context.
+  per token). Those without a number have a 262144-token context.
 - **APIs.** Anthropic `POST /v1/messages` (streaming, `count_tokens`), OpenAI
   `POST /v1/chat/completions`, llama-server's `GET /props`, and `GET /health`.
 - **Tool use** on both APIs, with forced `tool_choice` and argument types
@@ -54,6 +56,10 @@ Everything was tested only on Windows 11. The engines for the Intel NPU
 - **Music generation** with ACE Music v1 Flash ([acemusic.ai](https://acemusic.ai)): songs with vocals and
   instrumentals of up to ten minutes from a description and lyrics, with their
   score, from the command line and as an MCP tool.
+- **Text recognition** with GLM-OCR and PP-DocLayoutV3: pages as Markdown in reading order, with tables and
+  formulas, or the fields of a form, many pages at once, from the command line and as an MCP tool.
+- **Speech recognition** with Cohere Transcribe 2: recordings in 14 languages as text, as subtitles or as JSON with
+  the time of every word, an hour of sound in 1.4 s, from the command line, as an MCP tool and by OpenAI's route for transcriptions.
 - **Prefix cache.** A follow-up turn, an edited message or a new conversation
   with the same tools prefills only what is new, also across server restarts
   with `--prompt-cache-dir`.
@@ -70,7 +76,8 @@ See [docs/architecture.md](docs/architecture.md) for how it works.
 The model file given as the first argument picks the engine: a `model.card`
 file, as `--card-build` writes it, runs the GPU engine its `arch` line names,
 an `image.card` the image model of the checkpoint it names, a `music.card` ACE Music, and Loyal-6GB's GGUF
-that model. Every other model is built from its BF16 checkpoint ([Model files](#model-files)).
+that model. GLM-OCR and Cohere Transcribe 2 run from the directories of their checkpoints, as downloaded.
+Every other model is built from its BF16 checkpoint ([Model files](#model-files)).
 Each model has one recommended setup, chosen by tokens per second and then by
 tokens per joule (the whole processor package and the GPU counted); the NPU
 and iGPU were measured too and lose in both.
@@ -79,7 +86,7 @@ and iGPU were measured too and lose in both.
 
 | Setup | Devices | Prefill tok/s | Decode tok/s | What you need |
 |---|---|---|---|---|
-| **GPU** (recommended) | RTX 5070 Ti (the cores only feed it) | ~8100 at 19k tokens (27 tok/J), ~7350 at 375k | ~158 (~140 at 284k, 0.8 tok/J); with drafts ~255 on code (~205 at 284k, 1.1 tok/J) | the BF16 checkpoint (114 GB), a `--card-build` (~20 min on the GPU, 62 GB of output of which 41 GB is the n-gram table), ~20 GB of RAM while running, plus up to 22 GiB for keys and values at the full context |
+| **GPU** (recommended) | RTX 5070 Ti (the cores only feed it) | ~11200 at 19k tokens (33 tok/J), ~10800 at 270k | ~158 (~140 at 284k, 0.8 tok/J); with drafts ~255 on code (~230 at 284k, 1.2 tok/J) | the BF16 checkpoint (114 GB), a `--card-build` (~20 min on the GPU, 62 GB of output of which 41 GB is the n-gram table), ~20 GB of RAM while running, plus up to 11 GiB for keys and values at the full context |
 
 - NPU + iGPU would be more than 10 times slower in both phases, so the model
   runs on the GPU only ([docs/qwen4.md](docs/qwen4.md) "Placement").
@@ -91,17 +98,28 @@ and iGPU were measured too and lose in both.
 
 | Setup | Devices | Prefill tok/s | Decode tok/s | What you need |
 |---|---|---|---|---|
-| **GPU** (recommended) | RTX 5070 Ti | ~2600 (~2100 at 16k tokens), 7 tok/J | ~196 code / ~128 prose with DFlash2, 0.70 / 0.44 tok/J | the BF16 checkpoint (52 GB), a `--card-build` (36 min) with the DFlash2 drafter (3.8 GB). Up to 262144 tokens of context, ~1150 tok/s prefill at 64k and ~400 at 262k; the keys and values VRAM cannot hold take 1 GB of RAM per 32k tokens ([docs/qwen38-27b.md](docs/qwen38-27b.md)) |
+| **GPU** (recommended) | RTX 5070 Ti | ~4350 (~4080 at 16k tokens), 12 tok/J | ~239 code / ~165 prose with DFlash2, 0.80 / 0.55 tok/J; 56 without drafts | the BF16 checkpoint (52 GB), a `--card-build` (36 min) with the DFlash2 drafter (3.8 GB). Up to 262144 tokens of context, ~2660 tok/s prefill at 64k and ~1180 at 262k; the keys and values VRAM cannot hold take 1 GB of RAM per 32k tokens ([docs/qwen38-27b.md](docs/qwen38-27b.md)) |
 
 - Build it with `--card-drafter`: the DFlash2 drafter is faster and more
-  efficient than the MTP layer (177 tok/s and 0.65 tok/J on code), which the
-  engine takes when the context leaves no room for DFlash2.
+  efficient than the MTP layer (187 tok/s and 0.61 tok/J on code), which the
+  engine takes only if the build has no DFlash2.
+
+**Muse-Glimmer-1.5-30B:**
+
+| Setup | Devices | Prefill tok/s | Decode tok/s | What you need |
+|---|---|---|---|---|
+| **GPU** | RTX 5070 Ti | ~4400 (~4200 at 16k tokens), 13 tok/J | ~241 code / ~115 prose with DFlash2, 0.85 / 0.39 tok/J; ~258 with thinking | the BF16 checkpoint (60 GB), a `--card-build` (~9 min) with the DFlash2 drafter (5.5 GB). Up to 1048576 tokens of context, ~2540 tok/s prefill at 130k and ~1780 at 261k; keys and values are in RAM, 0.2 GB per 32k tokens, beside 2.7 GB of embeddings and, from the first image on, 3.8 GB of the vision tower ([docs/muse.md](docs/muse.md)) |
+
+- Build it with `--card-drafter`: without drafts it decodes at about 60 tok/s.
+- All weights are in VRAM (4 bits, the attention's keys and values 8), with less than half of the KL that
+  the makers' own NVFP4 weights have against BF16. On chat text it is further from BF16 than
+  Qwen3.8-27B's build is (KL 0.08 against 0.02).
 
 **Loyal-6GB:**
 
 | Setup | Devices | Prefill tok/s | Decode tok/s | What you need |
 |---|---|---|---|---|
-| **GPU** | RTX 5070 Ti | ~3300 (~2600 at 16k tokens), 8 tok/J | ~290 code / ~185 prose with DFlash2, 1.0 / 0.65 tok/J; 91 without drafts | the GGUF (6.2 GB), no build; the DFlash2 drafter of a Qwen3.8-27B build for the drafts (1.1 GB). 6.1 GiB of VRAM, 7 with the drafter, plus 1 per 32k tokens ([docs/loyal.md](docs/loyal.md)) |
+| **GPU** | RTX 5070 Ti | ~3800 (~3570 at 16k tokens), 11 tok/J | ~340 code / ~209 prose with DFlash2, 1.2 / 0.72 tok/J; 93 without drafts | the GGUF (6.2 GB), no build; the DFlash2 drafter of a Qwen3.8-27B build for the drafts (1.1 GB). 6.1 GiB of VRAM, 7 with the drafter, plus 1 per 32k tokens ([docs/loyal.md](docs/loyal.md)) |
 
 - About 1.4 times as fast as Qwen3.8-27B in half the VRAM, but another model: its next-token
   choice differs from the 27B's at one position in six on code and one in three on
@@ -111,7 +129,7 @@ and iGPU were measured too and lose in both.
 
 | Setup | Devices | Prefill tok/s | Decode tok/s | What you need |
 |---|---|---|---|---|
-| **GPU** (recommended) | RTX 5070 Ti | ~3200 at 19k tokens (11 tok/J), ~3000 at 131k | ~31-46 in agentic coding, 0.27 tok/J | the BF16 checkpoint (336 GB), a `--card-build` (71 min, 170 GB of output with the n-gram table), ~65 GB of RAM for the experts and embeddings ([docs/flash-next.md](docs/flash-next.md)) |
+| **GPU** (recommended) | RTX 5070 Ti | ~3200 at 19k tokens (12 tok/J), ~3150 at 131k | ~31-46 in agentic coding, 0.27 tok/J | the BF16 checkpoint (336 GB), a `--card-build` (71 min, 170 GB of output with the n-gram table), ~65 GB of RAM for the experts and embeddings ([docs/flash-next.md](docs/flash-next.md)) |
 
 - The NPU engine was 10x slower in prefill and 15 % slower in decode, with
   40 % and 60 % of the tokens per joule.
@@ -119,7 +137,7 @@ and iGPU were measured too and lose in both.
 
 The image models run on the GPU too: Qwen-Image-2.1 21x and MiniMax-H3-Image
 26x as fast as on the NPU, at an eighth and a tenth of the energy ([Image generation](#image-generation-qwen-image-21)).
-ACE Music writes a minute of music in 7.7 s there ([Music generation](#music-generation-ace-music-v1-flash)).
+ACE Music writes a minute of music in 6.7 s there ([Music generation](#music-generation-ace-music-v1-flash)).
 
 ## Quick start
 
@@ -154,12 +172,18 @@ cargo build --release -p qcli --features vulkan
 ```
 
 The binary is `target/release/qcli.exe`. It is statically linked and loads
-everything else (Vulkan) at run time. Without `--features vulkan` it builds,
+everything else (Vulkan, and pdfium for PDF files) at run time. Without `--features vulkan` it builds,
 but runs no model. `cargo build --profile deploy -p qcli --features vulkan`
 builds the same binary with link-time optimization and without debug
 symbols, the form to install.
 
-At run time it needs the NVIDIA driver with Vulkan.
+At run time it needs the NVIDIA driver with Vulkan. Text recognition reads PDF
+files with pdfium's library beside `qcli`. The release bundle has it, with its licenses in
+`pdfium-licenses`; in a source tree this fetches both (Windows, in Git Bash; Linux; macOS):
+
+```bash
+bash scripts/pdfium.sh target/release
+```
 
 ## Model files
 
@@ -214,6 +238,32 @@ Flash-Next's build takes 71 minutes and writes 170 GB, of which the n-gram table
 frozen texts in `crates/cardbuild/calib`, built into the binary, resume after
 an interruption and write the same bytes on every run.
 
+### Muse-Glimmer-1.5-30B
+
+Built from the BF16 checkpoint,
+[`meta-models/Muse-Glimmer-1.5-30B`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B) (revision
+`4bc2b4050e6e`, 12 safetensors shards, 59.6 GB):
+
+```bash
+qcli path/to/Muse-Glimmer-1.5-30B --card-build path/to/muse-card --card-drafter path/to/Muse-Glimmer-1.5-30B-assistant
+```
+
+It takes about 9 minutes and writes 21 GB: every matrix in a trellis code of 4 bits a weight (the
+attention's keys and values 8), the vision tower and the DFlash2 drafter
+([docs/muse.md](docs/muse.md)). The build's own state, `cal/` (13 GB), can be deleted afterwards.
+It resumes after an interruption and writes the same bytes on every run. The drafter's two files, pinned to the
+commit this code was tested against:
+
+| File | Bytes | SHA-256 |
+|---|---|---|
+| [`model.safetensors`][muse-st] | 5544328424 | `8efd4ed1bdafd9f0b606a58a5c6d7fe36ae56cc0b64989140a0c5f1a8cbeecfa` |
+| [`config.json`][muse-cfg] | 1173 | `95cc5118840ab82671bce4f68b05d670b27794a1c7eedc4fdfe15e39a404f92c` |
+
+[muse-st]: https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-assistant/resolve/f8417c127ef82fd30337acd210ea2a89c9f9f65c/model.safetensors
+[muse-cfg]: https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-assistant/resolve/f8417c127ef82fd30337acd210ea2a89c9f9f65c/config.json
+
+Model and drafter are under the Apache License 2.0, with a usage policy (`USAGE_POLICY.md`) beside it.
+
 ### Loyal-6GB
 
 | File | Bytes | SHA-256 |
@@ -259,6 +309,25 @@ left out. `--card-build` on it writes `music.card` and the language model in a t
 checkpoint. The weights are under the *ACE Music v1 Flash Community License Agreement*
 ([docs/music.md](docs/music.md) "License").
 
+### GLM-OCR
+
+| File | Download |
+|---|---|
+| `zai-org/GLM-OCR` (2.7 GB) | [zai-org/GLM-OCR](https://huggingface.co/zai-org/GLM-OCR), revision `2e85a62840cc` |
+| `PaddlePaddle/PP-DocLayoutV3_safetensors` (0.13 GB), which finds the regions of a page | [PaddlePaddle/PP-DocLayoutV3_safetensors](https://huggingface.co/PaddlePaddle/PP-DocLayoutV3_safetensors), revision `e4f489dc5365` |
+
+Both are read as downloaded, without a build. The first job of a process reads all of GLM-OCR, so keep it
+on a fast drive. The weights are under the MIT and the Apache 2.0 license.
+
+### Cohere Transcribe 2
+
+| File | Download |
+|---|---|
+| `CohereLabs/cohere-transcribe-2.0` (4.3 GB) | [CohereLabs/cohere-transcribe-2.0](https://huggingface.co/CohereLabs/cohere-transcribe-2.0), revision `e7a14c47621a` |
+
+It is read as downloaded, without a build; `assets/`, `tests/` and `fp8_scales.safetensors` can be left out. The weights are
+under the Apache 2.0 license.
+
 ## Running
 
 The model path is always the **first** argument and paths below are
@@ -276,7 +345,7 @@ qcli path/to/qwen4/model.card --serve 8080 --host 127.0.0.1 --ctx 1048576 \
 
 - `--ctx 1048576` is the model's full context (the default is 262144). Keys
   and values of contexts up to 32768 tokens stay in VRAM, longer ones in RAM
-  (up to 22 GiB at 1048576), with the blocks a token needs brought to the GPU.
+  (up to 11 GiB at 1048576), with the blocks a token needs brought to the GPU.
   Lower `--ctx` on a machine with less RAM.
 - Drafts from the model's MTP layer and from the context are on by default;
   they change the speed, not the text. `profiles/qwen4-35b-a3b.profile`
@@ -297,10 +366,25 @@ qcli path/to/27-card/model.card --serve 8080 --host 127.0.0.1 --ctx 262144 \
 
 - All weights stay in VRAM. Keys and values VRAM cannot hold go to RAM, 1 GB
   per 32k tokens, with the same output.
-- Drafts come from the DFlash2 drafter or the MTP layer, whichever the
-  build has and the context leaves room for, and from the context
+- Drafts come from the DFlash2 drafter, or from the MTP layer if the
+  build has none, and from the context
   ([docs/qwen38-27b.md](docs/qwen38-27b.md) "Drafts").
   `profiles/qwen3.8-27b-card.profile` holds this machine's settings.
+
+### Muse-Glimmer-1.5-30B
+
+```bash
+qcli path/to/muse-card/model.card --serve 8080 --host 127.0.0.1 --ctx 262144 \
+    --prompt-cache-dir path/to/prompt-cache
+```
+
+- `--ctx` goes up to 1048576. All weights stay in VRAM; keys and values are in RAM, 0.2 GB per 32k tokens.
+- Drafts come from the DFlash2 drafter, as a tree of up to 15 tokens, and from the context; they change the speed, not
+  the text. `profiles/muse-glimmer-1.5-30b.profile` holds the model card's sampling and this machine's settings.
+- Thinking takes the efforts `off`, `low`, `medium`, `high` and `xhigh`. The model itself has no switch for thinking off: with `off`
+  the prompt asks for `low` and opens the reply to the user.
+- An image has up to 4096 tokens by default (`--image-max-tokens` lowers it), so a screen of 1920x1080 is seen at its full size. No video.
+- The model's prompt states the date, so the first request of a new day prefills everything.
 
 ### Loyal-6GB
 
@@ -327,7 +411,7 @@ qcli path/to/flash-card/model.card --serve 8080 --host 127.0.0.1 --prompt-cache-
 - `profiles/qwen3.8-flash-next-card.profile` holds this machine's settings.
 
 Images, tool use, both APIs, `--interactive` and the prefix cache work on
-both as on Qwen4-35B-A3B.
+these models (Loyal-6GB: no images) as on Qwen4-35B-A3B.
 
 ### Image generation (Qwen-Image-2.1)
 
@@ -383,7 +467,7 @@ See [docs/h3image.md](docs/h3image.md) for details.
 
 ACE Music v1 Flash ([acemusic.ai](https://acemusic.ai)) makes songs with vocals and instrumentals as 48 kHz
 stereo files from a description and lyrics, all on the discrete GPU: a minute of music takes
-7.7 s, a song of 3:50 minutes 24 s.
+6.7 s, a song of 3:50 minutes 21 s.
 
 ```bash
 # the discrete GPU's build (85 s)
@@ -414,6 +498,60 @@ qcli path/to/qwen4/model.card --serve 8080 --music-model path/to/music-card/musi
 
 One job runs at a time, as for images, and the model leaves the VRAM after each. See
 [docs/music.md](docs/music.md) for details.
+
+### Text recognition (GLM-OCR)
+
+GLM-OCR reads PDFs and images of documents on the discrete GPU, with PP-DocLayoutV3 for the regions
+of a page: the 41 pages of a paper in 10 s, as Markdown with tables and formulas.
+
+```bash
+# a PDF as Markdown, or some of its pages
+qcli path/to/GLM-OCR --layout-model path/to/PP-DocLayoutV3 --ocr paper.pdf -o text.md
+qcli path/to/GLM-OCR --layout-model path/to/PP-DocLayoutV3 --ocr paper.pdf --pages 5-9,12 -o text.md
+
+# images of pages, in their order
+qcli path/to/GLM-OCR --layout-model path/to/PP-DocLayoutV3 --ocr page1.png page2.png page3.png -o text.md
+
+# with a comment before each page that says its number, to search and cite: <!-- page 12, printed iv -->
+qcli path/to/GLM-OCR --layout-model path/to/PP-DocLayoutV3 --ocr paper.pdf --page-numbers -o text.md
+
+# a single table as HTML, or the fields of a form as JSON
+qcli path/to/GLM-OCR --ocr table.png --task table
+qcli path/to/GLM-OCR --ocr card.jpg --fields '{"name": "", "date_of_birth": ""}'
+
+# served next to a chat model: the MCP tool read_images
+qcli path/to/qwen4/model.card --serve 8080 --ocr-model path/to/GLM-OCR --layout-model path/to/PP-DocLayoutV3 --image-out-dir path/to/files
+```
+
+Without `--layout-model` the text of a page **leaves out its tables**. See
+[docs/ocr.md](docs/ocr.md) for details.
+
+### Speech recognition (Cohere Transcribe 2)
+
+Cohere Transcribe 2 writes down what is said in recordings on the discrete GPU, in 14 languages which it tells
+apart itself: an hour of sound in 1.4 s, 2.3 s with the program's start.
+
+```bash
+# the text; the ending of -o picks the format: .txt, .srt, .vtt, .json (with the time of every word)
+qcli path/to/cohere-transcribe-2.0 --transcribe talk.flac -o talk.txt
+qcli path/to/cohere-transcribe-2.0 --transcribe talk.flac --language de -o talk.srt
+
+# subtitles for a video (needs ffmpeg beside qcli or in PATH)
+qcli path/to/cohere-transcribe-2.0 --transcribe talk.mp4 -o talk.srt
+
+# all recordings of a directory, a file for each, without fillers and repeated words
+qcli path/to/cohere-transcribe-2.0 --transcribe recordings/ --clean -o texts/
+
+# when each word of a known text is said
+qcli path/to/cohere-transcribe-2.0 --transcribe talk.flac --align script.txt -o talk.json
+
+# served next to a chat model: the MCP tool transcribe_audio, and OpenAI's POST /v1/audio/transcriptions
+qcli path/to/qwen4/model.card --serve 8080 --asr-model path/to/cohere-transcribe-2.0 --image-out-dir path/to/files
+```
+
+WAV and FLAC files are read directly. Other sound files and videos are converted by
+[ffmpeg](https://ffmpeg.org) as they are read, if it is in the directory of `qcli` or in `PATH`. See
+[docs/speech.md](docs/speech.md) for details.
 
 ## Clients
 
@@ -460,7 +598,8 @@ and effort, thinking blocks, tools, images, `count_tokens`). In
 The **llama.cpp** provider works too (API URL `http://localhost:8080`, and Zed
 reads the context window from `/props`), without the thinking toggle.
 
-**Image and music generation as Zed tools.** Start the server with `--image-model` or `--music-model` and
+**Image, music, OCR and speech tools in Zed.** Start the server with `--image-model`, `--music-model`, `--ocr-model` or
+`--asr-model` and
 with `--image-out-dir DIR` pointing at a directory that holds your projects
 (Zed declares no MCP roots, so without it no `output_path` is writable), and
 add:
@@ -505,18 +644,18 @@ opencode auth login http://127.0.0.1:8080
 ```
 
 On every start OpenCode then reads it again and adds the provider `qwen-rs`
-with the loaded model (`qwen-rs/Qwen4-35B-A3B`, `qwen-rs/Qwen3.8-27B`, ...):
+with the loaded model (`qwen-rs/Qwen4-35B-A3B`, `qwen-rs/Muse-Glimmer-1.5-30B`, ...):
 
 - the Anthropic API, with tools, thinking blocks and images when the model
   has its vision tower;
 - the context of `--ctx` as the model's limit, by which OpenCode compacts
   the conversation;
 - the model's thinking efforts as variants (Qwen4-35B-A3B `low`, `high`,
-  `xhigh`; the 27B and Flash-Next `low`, `medium`, `xhigh`), chosen in the TUI
+  `xhigh`; the 27B and Flash-Next `low`, `medium`, `xhigh`; Muse-Glimmer all four), chosen in the TUI
   or with `opencode run --variant high` (`--thinking` shows the thinking
   blocks). Without a variant thinking is off;
-- with `--image-model` or `--music-model`, their tools as the MCP server
-  `qwen-image` (`ace-music` when only music is served).
+- with `--image-model`, `--music-model`, `--ocr-model` or `--asr-model`, their tools as the MCP server
+  `qwen-image` (without an image model `ace-music`, without that `glm-ocr`, with speech alone `cohere-transcribe`).
 
 Notes:
 
@@ -605,7 +744,7 @@ the project's):
 | `--api-key KEY` | none | on the server, refuse requests without one of the given keys (repeatable, all with the same scope), sent as `x-api-key` or `Authorization: Bearer`; [docs/server.md](docs/server.md#api-keys) |
 | `--interactive`, `--generate [PROMPT]` | | terminal chat / one answer (`@FILE` reads the prompt from a file) |
 | `--system TEXT` | | system prompt (CLI) |
-| `--think off\|low\|medium\|high\|xhigh`, `--no-preserve-thinking` | CLI `medium` (Qwen4-35B-A3B's `high`, which it also takes as `medium`), server off on `/v1/messages` and on on `/v1/chat/completions` | thinking and its effort. With `--serve`, the default of requests that do not say |
+| `--think off\|low\|medium\|high\|xhigh`, `--no-preserve-thinking` | CLI `medium` (Qwen4-35B-A3B's `high`, which it also takes as `medium`; Muse-Glimmer `xhigh`), server off on `/v1/messages` and on on `/v1/chat/completions` | thinking and its effort; `high` is for Qwen4-35B-A3B and Muse-Glimmer only. With `--serve`, the default of requests that do not say |
 | `--temp`, `--top-k`, `--top-p`, `--min-p`, `--presence-penalty`, `--rep` | the profile's | sampling (CLI) |
 | `--max-new N`, `--seed S` | 16, 1234 | tokens to generate at most, sampler seed (CLI) |
 | `--profile FILE` | `QWEN_PROFILE`, else `<model>.profile` beside the model, else built in | sampling and decoding settings per thinking mode and context depth |
@@ -618,11 +757,13 @@ the project's):
 | `--prompt-cache-spill` | off | states evicted from RAM go to the disk tier (only those worth their SSD wear) |
 | `--image-model image.card`, `--image-out-dir DIR`, `--image-idle SECS` | off, none, 300 | image generation next to chat on the server |
 | `--music-model music.card` | off | music generation next to chat on the server; writes into the same `--image-out-dir` |
+| `--ocr-model GLM_OCR_DIR`, `--layout-model PP_DOCLAYOUT_DIR` | off | text recognition next to chat on the server, as the MCP tool `read_images`; the second one for whole pages |
+| `--asr-model COHERE_TRANSCRIBE_DIR` | off | speech recognition next to chat on the server, as the MCP tool `transcribe_audio` and `POST /v1/audio/transcriptions` |
 | `--progress`, `--no-keep-awake` | off, keep awake | progress bars on stderr, and let Windows sleep (by default the process keeps the display and the system on) |
 | `--record-requests DIR` | off | save every POST request to `DIR` on the server (`crates/server/examples/replay.rs` posts them again) |
 | `--ctx N` | 262144 | context window. **Always set it for the server** (Zed reads it from `/props`) |
 | `--image FILE` | | image for `--generate` / the first chat turn (repeatable) |
-| `--image-max-tokens N` | 1024 | per-image cap in tokens (the vision cost setting) |
+| `--image-max-tokens N` | 1024, Muse-Glimmer 4096 | per-image cap in tokens (the vision cost setting) |
 | `--tokenize TEXT` | | print the model's token ids for `TEXT` |
 
 [crates/qcli/README.md](crates/qcli/README.md) (in the source tree) lists the flags and the main environment variables.
@@ -632,18 +773,18 @@ the project's):
 Sampling defaults and the speculative-decoding settings come from a profile,
 per thinking mode and context depth. Without one, the model cards' values
 apply. Thinking uses temperature 1.0, top-p 0.95, top-k 20, and non-thinking uses 0.7,
-0.8, 20 and a presence penalty of 1.5 on the generated tokens. A request for
+0.8, 20 and a presence penalty of 1.5 on the generated tokens (Muse-Glimmer: 1.0, 0.95, 64 for both). A request for
 temperature 0 gets no penalties it did not ask for. A request's own `top_p`
 and other sampling fields take precedence, but its `temperature` is dropped
 by default so the profile's applies (`--serve --client-ignore off` honors it,
-as `docs/server.md` explains).
+as `docs/server.md` explains). A `QWEN_*` variable set in the shell wins over the profile's.
 
 `profiles/` holds the profiles tuned on this machine
-(`qwen4-35b-a3b.profile`, `qwen3.8-27b-card.profile`, `loyal-6gb.profile`,
+(`qwen4-35b-a3b.profile`, `qwen3.8-27b-card.profile`, `muse-glimmer-1.5-30b.profile`, `loyal-6gb.profile`,
 `qwen3.8-flash-next-card.profile`); measure new ones with `--tune-profile`. A file named like the
 model with `.profile` beside it is picked up by `--serve`, `--generate` and
 `--interactive`. To measure a new one (it runs a coding-agent conversation
-up to the context size: 4 minutes for Qwen4-35B-A3B, 9 for Flash-Next; `--tune-quick` and
+up to the context size: 4 minutes for Qwen4-35B-A3B, 8 for Muse-Glimmer to 130k tokens, 9 for Flash-Next; `--tune-quick` and
 `--tune-depths 1,16384` give a first look sooner):
 
 ```bash
@@ -668,18 +809,18 @@ false`. `--serve --think off` makes off the default of both.
   per session.
 - **Decode slows as the context grows**, since every token reads the keys of
   the attention layers.
-- **One request at a time**, and a second one waits. An image or music job holds the
+- **One request at a time**, and a second one waits. An image, music, OCR or speech job holds the
   GPU, so chat waits while it runs.
 - **Parallel tool calls are parsed but rarely produced.** The model nearly
   always emits one call per turn.
 - **No server-side tools.** `web_search` and other tools declared by `type`
   without an `input_schema` are skipped, since nothing here could run them.
 - **These models only.** The graphs, the chat templates and the vision towers
-  are written for Qwen4-35B-A3B, Qwen3.8-27B, Loyal-6GB, Qwen3.8-Flash-Next,
-  Qwen-Image-2.1-Turbo, MiniMax-H3-Image and ACE Music v1 Flash.
+  are written for Qwen4-35B-A3B, Qwen3.8-27B, Muse-Glimmer-1.5-30B, Loyal-6GB, Qwen3.8-Flash-Next,
+  Qwen-Image-2.1-Turbo, MiniMax-H3-Image, ACE Music v1 Flash, GLM-OCR, PP-DocLayoutV3 and Cohere Transcribe 2.
   Other checkpoints will not load usefully.
 - **Vision limitations.** Images are resized with a Pillow-compatible bicubic filter (as
-  the Hugging Face processor does) where llama.cpp uses bilinear, so
+  the Hugging Face processor does; Muse-Glimmer's with Pillow's Lanczos) where llama.cpp uses bilinear, so
   pixel-exact agreement with llama.cpp is not expected.
 - **The server does not fetch.** Remote `http(s)` image URLs are refused, so
   send base64 or a `data:` URL. There is no encryption, no rate limiting, no
@@ -704,11 +845,12 @@ Needed only for specific tasks:
 
 | Task | Needs |
 |---|---|
-| Editing a compute shader (`crates/{chat,cardbuild,imagegen,musicgen}/src/shaders/*.glsl`) | `glslc` (shaderc v2026.3 or newer), then the directory's `build.sh` |
+| Editing a compute shader (`crates/{chat,cardbuild,imagegen,musicgen,ocr,asr}/src/shaders/*.glsl`) | `glslc` (shaderc v2026.3 or newer), then the directory's `build.sh` |
+| Tests with PDF files (`cargo test -p pdf`; skipped without it) | pdfium: `bash scripts/pdfium.sh target/pdfium`, and `QWEN_PDFIUM` with the library's full path |
 | GPU tests and benchmarks (`--features vulkan`, `matbench`, `spvstats`) | a Vulkan device, and for `spvstats` also `VK_KHR_pipeline_executable_properties` |
 | Regenerating test fixtures (`crates/*/tests/*.py`) | Python 3 with `jinja2` (chat template), `Pillow` and `numpy` (image / vision references) |
 | Image generation reference dumps (`crates/imagegen/scripts/qimage_refdump.py`) | Python 3 with `diffusers` 0.42 and `transformers` 5 (ComfyUI's embedded Python has both) |
-| NPU experiments (`crates/npu/scripts`, which rewrite an OpenVINO export's graphs; `qwen4_ref.py` and `qwen35_ref.py` there make the GPU builds' reference data) | Python 3 with `openvino` and `numpy`, an OpenVINO export, a POSIX `sh` and PowerShell |
+| NPU experiments (`crates/npu/scripts`, which rewrite an OpenVINO export's graphs; `qwen4_ref.py`, `qwen35_ref.py`, `muse_ref.py` and `muse_image_ref.py` there make the GPU builds' reference data) | Python 3 with `openvino` and `numpy`, an OpenVINO export, a POSIX `sh` and PowerShell |
 | Building or writing NPU SHAVE kernels (`crates/npu/shave/*.sk`) | nothing extra, because our own kernel compiler, assembler and linker are included (`cargo build --release -p npu --example shave`, with the language in `crates/npu/SHAVE-DSL.md`) |
 | Adding an instruction to the SHAVE kernel language | the NPU, because `crates/npu/scripts/shavedev.py` measures it on the device (`crates/npu/NPU.md` §2 "Provenance") |
 
@@ -720,11 +862,14 @@ Needed only for specific tasks:
 | [docs/qwen4.md](docs/qwen4.md) | Qwen4-35B-A3B on the GPU: requirements, sizes, placement, the engine and its speed, reference points, quantization, chat format |
 | [docs/flash-next.md](docs/flash-next.md) | Qwen3.8-Flash-Next on the GPU: build, precisions, accuracy, speed |
 | [docs/qwen38-27b.md](docs/qwen38-27b.md) | Qwen3.8-27B on the GPU: formats and their accuracy, build, drafts, speed, memory |
+| [docs/muse.md](docs/muse.md) | Muse-Glimmer-1.5-30B on the GPU: format and its accuracy, build, drafts in trees, images, speed, memory, license |
 | [docs/loyal.md](docs/loyal.md) | Loyal-6GB on the GPU: the ternary format, accuracy, drafts, speed, memory |
 | [docs/server.md](docs/server.md) | The HTTP APIs, tool use and the model's call format, the prefix cache, clients |
 | [docs/image.md](docs/image.md) | Image generation, covering the model, the card backend and its build, MCP and the Images API |
 | [docs/h3image.md](docs/h3image.md) | Image generation with MiniMax-H3-Image, covering the model, the card backend and its measurements |
 | [docs/music.md](docs/music.md) | Music generation with ACE Music v1 Flash, covering its use, the model, accuracy, speed and license |
+| [docs/ocr.md](docs/ocr.md) | Text recognition with GLM-OCR and PP-DocLayoutV3, covering their use, their limits, the engine, accuracy and speed |
+| [docs/speech.md](docs/speech.md) | Speech recognition with Cohere Transcribe 2, covering its use, subtitles, the server's routes, the engine, accuracy and speed |
 | [docs/vision.md](docs/vision.md) | Running images through the model, and the invariants of the vision path |
 | [docs/optimizations.md](docs/optimizations.md) | Optimization techniques that proved successful and those measured and rejected, with relative gains, to shorten work on a new model path |
 
@@ -757,7 +902,7 @@ environments is strongly recommended.
 
 This project is an independent, open source project and is **not affiliated, associated,
 authorized, endorsed by or in any way officially connected with Alibaba Group Holding Limited**,
-Alibaba Cloud or any of its subsidiaries or affiliates.
+Alibaba Cloud, **Meta Platforms, Inc.** or any of their subsidiaries or affiliates.
 
 All product names, logos, brands, trademarks, and registered trademarks mentioned or referenced in
 this project are the property of their respective owners.

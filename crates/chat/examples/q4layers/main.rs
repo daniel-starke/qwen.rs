@@ -68,6 +68,7 @@ use chat::session::Session;
 use chat::weights::{read_direct, Files, Weights};
 use offload::card::{Buf, Card, Disp, Job, Mem, Pages};
 use quant::snap::{Chunk, Data};
+use sampler::Fed;
 
 type Res<T> = Result<T, String>;
 
@@ -332,26 +333,30 @@ fn engine(c: &Config, r: &Ref, t: &Text, sizes: &[usize]) -> Res<()> {
 }
 
 /// Prompts of these sizes from all over the text, each way of their prefill in
-/// turns.
+/// turns. All ways go through the same prompts, each from another one on, so that
+/// the experts of a prompt have left VRAM when the next way comes to it.
 fn prefill(c: &Config, t: &Text, sizes: &[usize]) -> Res<()> {
-	// Q4_ROUNDS=N: N rounds instead of 9, the first of which does not count
+	// Q4_ROUNDS=N: N rounds, and prompts, instead of 8
 	let rounds = std::env::var("Q4_ROUNDS").ok().and_then(|v| v.parse().ok());
-	let rounds: usize = rounds.unwrap_or(9).max(2);
+	let rounds: usize = rounds.unwrap_or(8).max(1);
+	// Q4_NEAR=1: prompts that follow each other in the text, and so use much the same experts
+	let near = std::env::var_os("Q4_NEAR").is_some();
+	// Q4_WAYS=NAME,...: these ways only
+	let only = std::env::var("Q4_WAYS").ok();
 	let mut e = Engine::load(c, sizes.iter().copied().max().unwrap_or(0) + 1)?;
 	let plan = e.plan;
-	let mut from = 0;
 	for &n in sizes {
 		if n > t.ids.len() {
 			return Err(format!("the text has only {} tokens", t.ids.len()));
 		}
-		// Q4_EARLY=K,...: also with the K experts of a layer the calibration used
-		// most uploaded ahead, and the card fetching what it chose of the others
+		// Q4_EARLY=K,...: also with the K most likely experts of a layer
+		// uploaded ahead, and the card fetching what it chose of the others
 		let early: Vec<usize> = std::env::var("Q4_EARLY")
 			.map(|v| v.split(',').filter_map(|k| k.trim().parse().ok()).collect())
 			.unwrap_or_default();
 		let mut ways = vec![
-			("ahead".to_string(), n, 9, 0, 0),
-			("fetched".to_string(), usize::MAX, 9, 0, 0),
+			("ahead".to_string(), n, 9, 0, [0.0; 2]),
+			("fetched".to_string(), usize::MAX, 9, 0, [0.0; 2]),
 			(
 				"default".to_string(),
 				plan.ahead,
@@ -359,21 +364,27 @@ fn prefill(c: &Config, t: &Text, sizes: &[usize]) -> Res<()> {
 				plan.early_from,
 				plan.early,
 			),
-			("by 8".to_string(), 0, n + 1, 0, 0),
+			("by 8".to_string(), 0, n + 1, 0, [0.0; 2]),
 		];
 		ways.extend(
 			early
 				.iter()
-				.map(|&k| (format!("early {k}"), usize::MAX, 9, 0, k)),
+				.map(|&k| (format!("early {k}"), usize::MAX, 9, 0, [k as f64, 0.0])),
 		);
+		if let Some(o) = &only {
+			ways.retain(|w| o.split(',').any(|o| o == w.0));
+		}
 		let mut all = vec![Vec::new(); ways.len()];
 		// QWEN_CARD_SHARES: the card's time by kernel, per way
 		let mut shares = vec![std::collections::HashMap::<String, (f64, usize)>::new(); ways.len()];
-		for round in 0..rounds {
+		// (the first round finds the calibration's experts: it does not count)
+		for round in 0..rounds + 1 {
 			for (i, (_, ahead, least, early_from, early)) in ways.iter().enumerate() {
-				if from + n > t.ids.len() {
-					from = 0;
-				}
+				let prompt = (round + i * rounds / ways.len()) % rounds;
+				let from = match near {
+					true => prompt * n % (t.ids.len() - n + 1),
+					false => prompt * (t.ids.len() - n) / rounds,
+				};
 				e.plan = chat::engine::Plan {
 					ahead: *ahead,
 					least: *least,
@@ -386,7 +397,6 @@ fn prefill(c: &Config, t: &Text, sizes: &[usize]) -> Res<()> {
 				e.forward(&t.ids[from..from + n])?;
 				let wall = t0.elapsed().as_secs_f64();
 				let sh = e.shares();
-				// (the first round finds the calibration's experts)
 				if round > 0 {
 					for (k, t, c) in sh {
 						let e = shares[i].entry(k).or_default();
@@ -399,7 +409,6 @@ fn prefill(c: &Config, t: &Text, sizes: &[usize]) -> Res<()> {
 						d(e.stats.missed, s.missed),
 					]);
 				}
-				from += n;
 			}
 		}
 		for ((what, ..), s) in ways.iter().zip(&shares) {
@@ -407,7 +416,7 @@ fn prefill(c: &Config, t: &Text, sizes: &[usize]) -> Res<()> {
 			s.sort_by(|a, b| b.1 .0.total_cmp(&a.1 .0));
 			let sum: f64 = s.iter().map(|x| x.1 .0).sum();
 			if sum > 0.0 {
-				let r = (rounds - 1) as f64;
+				let r = rounds as f64;
 				println!(
 					"{n:>5} tokens, {what}: {:.1} ms on the card by kernel",
 					1e3 * sum / r
@@ -423,13 +432,14 @@ fn prefill(c: &Config, t: &Text, sizes: &[usize]) -> Res<()> {
 			}
 		}
 		for ((what, ..), v) in ways.iter().zip(all) {
+			let mean = v.iter().map(|v| v[0]).sum::<f64>() / v.len() as f64;
 			let m = [0, 1, 2].map(|k| {
 				let mut v: Vec<f64> = v.iter().map(|v| v[k]).collect();
 				v.sort_unstable_by(f64::total_cmp);
 				v[v.len() / 2]
 			});
 			println!(
-				"{n:>5} tokens, {what:<8}: {:>7.1} ms, {:>6.0} tokens/s, {:>7.1} ms on the card, {:.0} experts used from RAM",
+				"{n:>5} tokens, {what:<8}: {:>7.1} ms (mean {mean:.1}), {:>6.0} tokens/s, {:>7.1} ms on the card, {:.0} experts used from RAM",
 				m[0],
 				1e3 * n as f64 / m[0],
 				m[1],
@@ -857,11 +867,11 @@ fn lost(c: &Config, t: &Text, piece: usize) -> Res<()> {
 		}
 		for i in 0..ONES {
 			// the token and wrong guesses after it
-			out.push(s.verify(&[t.ids[at], 11, 7])?[..v].to_vec());
+			out.push(s.verify(&Fed::text(vec![t.ids[at], 11, 7]))?[..v].to_vec());
 			if broken && i % 8 == 3 {
 				lose(&mut s)?;
 			}
-			s.commit(1)?;
+			s.commit(&[0])?;
 			at += 1;
 			if broken && i % 8 == 7 {
 				lose(&mut s)?;
@@ -897,30 +907,13 @@ fn tower(c: &Config, t: &Text, files: &[String], sizes: &[usize]) -> Res<()> {
 	const ROUNDS: usize = 9;
 	let p = c.vision.as_ref().ok_or("no vision tower")?;
 	let (vc, grid) = chat::vision::describe(p)?;
-	let tc = vision::VisionConfig {
-		image_size: 0,
-		patch_size: vc.patch,
-		n_embd: vc.embd,
-		n_ff: 0,
-		n_layer: vc.layers,
-		n_head: vc.heads,
-		proj_dim: vc.proj,
-		merge_size: vc.merge,
-		eps: 1e-6,
-		mean: vc.mean,
-		std: vc.std,
-		n_pos: vc.n_pos,
-	};
-	let least = vc.least.unwrap_or(vision::DEFAULT_MIN_TOKENS);
 	let mut e = Session::load(c, 4096)?;
 	let see = |e: &mut Session, f: &str, most: usize| -> Res<(Vec<f32>, vision::Grid, f64)> {
 		let img = imgio::load(f)?;
-		let g = vision::smart_resize(img.width, img.height, vc.patch, vc.merge, least, most)?;
-		let patches = vision::patchify(&img, &g, vc.patch, vc.merge, vc.mean, vc.std);
-		let pos = vision::tower::position_embedding(&tc, &grid, &g);
-		let hw = vision::patch_positions(&g, vc.merge);
+		let g = vc.grid([img.width, img.height], Some(most))?;
+		let p = vc.prepare(&img, &g, &grid);
 		let t0 = Instant::now();
-		let v = e.encode_image(&patches, &pos, &hw)?;
+		let v = e.encode_image(&p.patches, &p.pos, &p.hw)?;
 		Ok((v, g, 1e3 * t0.elapsed().as_secs_f64()))
 	};
 	if files.len() != t.images.len() || files.is_empty() {

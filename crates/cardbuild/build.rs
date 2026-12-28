@@ -14,6 +14,9 @@ fn main() {
 		"calib/chat.txt",
 		"calib/assist.txt",
 		"calib/multi.txt",
+		"calib/muse_chat.txt",
+		"calib/muse_assist.txt",
+		"calib/muse_multi.txt",
 	] {
 		println!("cargo::rerun-if-changed={f}");
 		let raw = std::fs::read(f).unwrap_or_else(|e| panic!("{f}: {e}"));

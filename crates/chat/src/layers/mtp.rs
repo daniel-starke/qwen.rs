@@ -21,15 +21,15 @@ pub(super) struct Fusion {
 }
 
 impl Fusion {
-	/// `to`: as for [`mat`].
-	pub fn new(f: &Dense, d: &Dims, to: &Cell<u64>) -> Result<Fusion, String> {
+	/// `to`: as for [`mat`]; `plain`: for what its file does not have.
+	pub fn new(f: &Dense, d: &Dims, to: &Cell<u64>, plain: Plain) -> Result<Fusion, String> {
 		let w = d.w;
 		Ok(Fusion {
 			e_norm: addr(f, "embedding_norm", "F32", &[w])?,
 			h_norm: addr(f, "hidden_norm", "F32", &[d.hcw()])?,
 			e: mat(f, "embedding", w, w, to)?,
 			h: mat(f, "hidden", w, w, to)?,
-			mixer: hc(f, d, "mixer", false, to)?,
+			mixer: hc(f, d, "mixer", false, to, plain)?,
 		})
 	}
 
@@ -91,7 +91,7 @@ impl Layers {
 		let sides = self.sides();
 		s.push(self.key_rows(m, sides, n));
 		let (rows, old) = self.heads(m, kv, sides, n, slot, false);
-		s.extend([rows, vec![old]]);
+		s.extend([rows, old]);
 		s
 	}
 

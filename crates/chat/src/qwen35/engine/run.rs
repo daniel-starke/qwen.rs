@@ -77,7 +77,9 @@ impl Engine {
 	/// Tokens that a run writes now, 0 if there can be none.
 	pub(super) fn ahead_of(&self) -> usize {
 		let room = self.pos + RUN <= self.ctx.min(self.layers.near());
-		let plain = self.drafts.is_none() && self.layers.images.is_empty();
+		// (the kernel takes the logits and the embeddings as they are, which Muse-Glimmer does not)
+		let plain =
+			self.drafts.is_none() && self.layers.images.is_empty() && self.files.d.window.is_none();
 		match room && plain && !self.no_run {
 			true => RUN,
 			false => 0,
@@ -155,6 +157,7 @@ impl Engine {
 			slot: 0,
 			undo: false,
 			ahead: false,
+			fork: 0,
 		};
 		let mut s: Steps = Vec::new();
 		for i in 0..l.dm.nl {

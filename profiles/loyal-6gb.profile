@@ -1,9 +1,12 @@
 # qwen.rs profile for Loyal-6GB on the discrete GPU (RTX 5070 Ti) with Qwen3.8-27B's DFlash2
-# drafter, from --tune-profile: --ctx 8192, 96 tokens per trial, 3 rounds, agentic coding conversation
+# drafter, from --tune-profile: --ctx 32768, 192 tokens per trial, 3 rounds, agentic coding conversation
 #
-# Measured with these settings (no other draft count or cut-off was more than 2 % faster):
-#   depth 3782  nothink: 200 tok/s (3.28 tok/step); think: 182 tok/s (2.98 tok/step)
-#   depth 6830  nothink: 356 tok/s (5.59 tok/step); think: 192 tok/s (3.20 tok/step)
+# Measured, the tuned settings of each depth and mode:
+#   depth 3859   nothink: 232 tok/s (3.68 tok/step); think: 241 tok/s (3.82 tok/step)
+#   depth 16153  nothink: 296 tok/s (5.02 tok/step); think: 211 tok/s (3.65 tok/step)
+#   depth 31210  nothink: 307 tok/s (5.71 tok/step); think: 236 tok/s (4.33 tok/step)
+# A tree of 7 drafts at most is as fast as one of 15 on short contexts and up to 4 % faster on long
+# ones: calls of more than 8 positions cost this model 40 % more.
 #
 # Sampling is the model card's: a presence penalty of 1.5 for conversations with tools. If the model
 # changes names, ids or code that it has to repeat, lower it. The QWEN_* knobs are this machine's:

@@ -112,6 +112,18 @@ pub fn patchify(
 	std: [f32; 3],
 ) -> Vec<f32> {
 	let resized = img.resized(grid.width, grid.height);
+	patches_of(&resized, grid, patch, merge, mean, std)
+}
+
+/// [`patchify`] of an image that has `grid`'s size.
+pub(crate) fn patches_of(
+	resized: &Image,
+	grid: &Grid,
+	patch: usize,
+	merge: usize,
+	mean: [f32; 3],
+	std: [f32; 3],
+) -> Vec<f32> {
 	let plen = 3 * patch * patch;
 	let mut out = vec![0.0f32; grid.patches() * plen];
 	let mut s = 0usize;

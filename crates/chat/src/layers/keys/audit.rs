@@ -40,13 +40,13 @@ fn codes(x: &[f64], w: &[f32], p: [u32; 3]) -> (Vec<i32>, f64) {
 
 impl Layers {
 	/// Checks the last call of layer `l`, the `n` positions from `pos` on, at
-	/// its `rows`. No other attention layer may have run since. `norms`: the weights of the
+	/// its `queries`. No other attention layer may have run since. `norms`: the weights of the
 	/// indexer's norms, of the queries and of the keys.
 	pub fn audit(
 		&self,
 		l: usize,
 		(pos, n): (usize, usize),
-		rows: &[usize],
+		queries: &[usize],
 		norms: [&[f32]; 2],
 	) -> Result<Audit, String> {
 		let Mixer::Attn { kv, .. } = &self.layers[l].mixer else {
@@ -54,7 +54,7 @@ impl Layers {
 		};
 		let (ks, card, wide) = (&self.keys, &self.card, self.dims.out());
 		let mut r = Audit {
-			queries: rows.len(),
+			queries: queries.len(),
 			..Default::default()
 		};
 		let mut apart = |a: &[i8], b: &[i32]| {
@@ -83,22 +83,57 @@ impl Layers {
 			);
 		}
 		let sel: Vec<u32> = card.download(ks.sel, n * ITOP)?;
-		let heads: Vec<u16> = card.download(self.w.heads, n * wide)?;
+		// (f16 for a few positions, int8 with scales behind them for a piece)
+		let few = Self::few(n);
+		let (up, hq) = (n.next_multiple_of(16), wide / DA);
+		let bytes = if few {
+			2 * n * wide
+		} else {
+			up * (wide + hq * 4)
+		};
+		let heads: Vec<u8> = card.download(self.w.heads, bytes)?;
+		let query = |t: usize, h: usize| -> Vec<f64> {
+			let at = (t * hq + h) * DA;
+			if few {
+				let r = heads[2 * at..][..2 * DA].chunks_exact(2);
+				return r
+					.map(|b| f16_to_f32(u16::from_le_bytes([b[0], b[1]])) as f64)
+					.collect();
+			}
+			let s = &heads[up * wide + (t * hq + h) * 4..][..4];
+			let s = f32::from_le_bytes([s[0], s[1], s[2], s[3]]) as f64;
+			heads[at..][..DA]
+				.iter()
+				.map(|&v| v as i8 as f64 * s)
+				.collect()
+		};
 		let out: Vec<f32> = card.download(self.w.out, n * wide)?;
-		let own: Vec<u16>;
-		let kv16 = match &kv.far {
-			Some(b) => &*b.slice::<u16>(b.size as usize / 2),
+		let own: Vec<u8>;
+		let size = size(ks.blocks);
+		let rows = match &kv.far {
+			Some(b) => &*b.slice::<u8>(size),
 			None => {
-				own = card.download(kv.near, kv.near.size as usize / 2)?;
+				own = card.download(kv.near, size)?;
 				&own[..]
 			}
 		};
+		// (`kv.glsl`: a key's row lies in one piece, a value's is every fourth element)
 		let row = |of: usize, p: usize, g: usize| {
-			let at = (of * ks.blocks * IBLK + p) * HKV * DA + g * DA;
-			kv16[at..][..DA].iter().map(|&v| f16_to_f32(v) as f64)
+			let (b, r) = (p / IBLK, p % IBLK);
+			let [k, v, s] = parts(ks.blocks, b, 1).map(|(at, _)| at as usize);
+			let s = &rows[s + ((of * HKV + g) * IBLK + r) * 4..][..4];
+			let s = f32::from_le_bytes([s[0], s[1], s[2], s[3]]) as f64;
+			let (from, first, by) = match of {
+				0 => (k, (r * HKV + g) * DA, 1),
+				_ => (v, g * DA * IBLK + r, IBLK),
+			};
+			(0..DA).map(move |i| {
+				let v = rows[from + first + i * by] as i8;
+				v as f64 * s
+			})
 		};
 		let (mut err, mut sum) = (0.0, 0.0);
-		for &t in rows {
+		for &t in queries {
 			let p = pos + t;
 			let all = (p + 1) / IBLK;
 			let mut q = Vec::new();
@@ -143,8 +178,7 @@ impl Layers {
 				.collect();
 			for h in 0..wide / DA {
 				let g = h / (wide / DA / HKV);
-				let q = &heads[t * wide + h * DA..][..DA];
-				let q: Vec<f64> = q.iter().map(|&v| f16_to_f32(v) as f64).collect();
+				let q = query(t, h);
 				let s: Vec<f64> = seen
 					.iter()
 					.map(|&p| row(0, p, g).zip(&q).map(|(a, b)| a * b).sum())

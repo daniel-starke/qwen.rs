@@ -29,6 +29,9 @@ mv_w4h.spv: gemv.glsl
 mv_w8.spv: gemv.glsl
 mv_w8d.spv: gemv.glsl
 mv_w8h.spv: gemv.glsl
+nv_gemm.spv: nv_gemm.glsl ../../../chat/src/shaders/common.glsl
+nv_gemv.spv: nv_gemv.glsl ../../../chat/src/shaders/common.glsl
+nv_gemv_f.spv: nv_gemv.glsl ../../../chat/src/shaders/common.glsl
 on_dn.spv: on_dn.glsl
 on_gu.spv: on_gu.glsl
 on_route.spv: on_route.glsl
@@ -51,14 +54,15 @@ tern_cm.spv: tern_cm.glsl
 tern_cms.spv: tern_cm.glsl
 topk.spv: topk.glsl
 vread.spv: vread.glsl
-ef3ef83ba654e46f25c801b0c4d2fe911aa11a88025251a8ad0377b9ce487b6b  ../../../chat/src/shaders/trellis.glsl
+77c5b41dc1461d4c68d377a09485fb405d989614fd701c17376aa00aeaeae9e3  ../../../chat/src/shaders/common.glsl
+2bdd9ac38d3ad35a221b56297c735eb1a4f1ce86be88701bfb1b096ef0930da3  ../../../chat/src/shaders/trellis.glsl
 0b3cc9d96f768f6517b2f05cf52180fe6bf4927987f6a36d0882536aab61521e  att.glsl
 62be893c39c0b2ff83665accc4eb8265e414b15e2463200619a89d9d61d9887d  att.spv
 458e9aa8edc25d4b6e45b4159cfc2b274af877bcbd2fbb1aa0204028bf744049  att1.glsl
 677cbb8ed27af35a05ea71bfb7697122f99d94f298e5e81c7d3ce922faab942a  att1_0.spv
 5331b63557ea3dfac4d26d8eab3a32567439e6549e7679503d93f451d98cce83  att1_1.spv
 6f00d11c594c548ebede61a6128591364e9736fd1f9a59e25a85fee4a3609ba9  att1_2.spv
-e90a97ef582fdb6435eaf4ca44c1aef5c7e7abf890d8cf0eb296badc6f7d1cda  build.sh
+2aaff696fc504c31532a7166c7e36df365f4e9103e5d969e1b4d465493323090  build.sh
 4e25e4dc9de670cf9a7b7b5b325a3c30c604de3911ae500a1b12d276a7255c4c  cm_w4.spv
 46d933d8f39050c8dc90fc50d57ba272e79ae63421c55a1b2315fdb1c5c186f2  cm_w4f.spv
 ed450d09a7bb61b3ade2f7860cf1d1f878604e0796d8ae85cdd8cc436ec4394e  cm_w8.spv
@@ -96,6 +100,11 @@ bdb18949771c03c1c58334d9e6c394741a5503b3441453ffbd560ab1723f014f  mv_w4h.spv
 e7bccc3ff0783af522e169841e503cf98c8ed6ee1b79303195198d15b959afdb  mv_w8.spv
 cd23ee9fd7c290d6a484ba794d65d7f4e0dbb3aca485263015ac51ec98c8e754  mv_w8d.spv
 4bbc40f521c3521b28db0a6ff88999eb3ba5cdbdde7862285b5fc4a86a05b4a6  mv_w8h.spv
+382a27977c63496bb90305cd16d3cf6074302c43e13732c4a4eb05d66b80f45f  nv_gemm.glsl
+6b69afa72d73eba63d5e5c2695a4166fdce7b098f0acf651400f1a20942ad89c  nv_gemm.spv
+b1b1b27270ab90b5213593a628cc83072bcb8e61d137e720deadec91753188ac  nv_gemv.glsl
+80c4297779c438e1ee18f203eacc3bb5f60b990d9c105c6766b0bf1fbdebae86  nv_gemv.spv
+95cbc1565c29af24693d2fc4ab78a6ff5f0f3f709e4b41f091717791d0f8f118  nv_gemv_f.spv
 a0c4254e959cb58e2ac6ef4519a223adff11fb8adf0b00236a2a971589808372  on_dn.glsl
 f8e30fa53e02c4eb50b97fca0b2a8c70d3672d36217faff6bc911e45dc23dab4  on_dn.spv
 cf5845d905173861d0c3977bbb82da3fb4a599e6deae7f549356f90979591349  on_gu.glsl

@@ -14,6 +14,7 @@
 // Workgroups of the same rows follow each other over runs of ZP tiles of positions, so that the
 // weights come from the L2 cache, where the run's activations stay.
 // Positions up to the next multiple of 16 BT are read and written, of `n`.
+// With -DTHEN `rs` is added to the rows, and ACT says what becomes of them, as in `vis_mul.glsl`.
 // Grid: x = ZP, y = rows / (64 BR), z = positions / (16 BT ZP).
 layout(local_size_x = 128) in;
 layout(constant_id = 0) const uint K = 4096;
@@ -21,6 +22,10 @@ layout(constant_id = 1) const uint BR = 2;
 layout(constant_id = 2) const uint BT = 8;
 layout(constant_id = 3) const uint ZP = 16;
 layout(constant_id = 4) const bool HALF = true;
+#ifdef THEN
+layout(constant_id = 5) const uint ACT = 0;
+#include "../../../chat/src/shaders/gelu.glsl"
+#endif
 layout(push_constant) uniform Pc { H1 w; F1 rs; U4 x; F1 y; uint rows; uint n; };
 // 16 bytes of a step's activations; those from one tile to the next (with a gap, for the
 // stores' banks), of a step
@@ -41,7 +46,16 @@ void main() {
     if (t0 >= n) { return; }
     uint r0 = (gl_WorkGroupID.y * 4u + gl_SubgroupID) * 16u * BR, l = LANE;
     ACC acc[BR * BT];
+#ifdef THEN
+    [[unroll]] for (uint i = 0u; i < BR; i++) {
+        // stride 0: every column is the 16 rows' bias
+        ACC c;
+        coopMatLoad(c, rs.v, r0 + i * 16u, 0u, CM);
+        [[unroll]] for (uint j = 0u; j < BT; j++) { acc[i * BT + j] = c; }
+    }
+#else
     [[unroll]] for (uint i = 0u; i < BR * BT; i++) { acc[i] = ACC(0.0); }
+#endif
 #define SRC(i, k) x.v[((t0 + ((i) >> 3u)) * K + (k)) / 8u + ((i) & 7u)]
     [[unroll]] for (uint m = 0u; m < NX / 128u; m++) { xs[TO(l + m * 128u)] = SRC(l + m * 128u, 0u); }
     barrier();
@@ -73,7 +87,25 @@ void main() {
     }
     [[unroll]] for (uint i = 0u; i < BR; i++) {
         [[unroll]] for (uint j = 0u; j < BT; j++) {
+#ifdef THEN
+            ACC o = acc[i * BT + j];
+            uint at = (t0 + j * 16u) * rows + r0 + i * 16u;
+            if (ACT == 1u || ACT == 2u) {
+                [[unroll]] for (uint q = 0u; q < o.length(); q++) { o[q] = gelu(o[q]); }
+            }
+            if (ACT == 3u) {
+                ACC v;
+                coopMatLoad(v, y.v, at, rows, CM);
+                o = o + v;
+            }
+            if (ACT >= 3u) {
+                coopMatStore(o, y.v, at, rows, CM);
+            } else {
+                coopMatStore(HAC(o), H1(uvec2(y)).v, at, rows, CM);
+            }
+#else
             coopMatStore(acc[i * BT + j], y.v, (t0 + j * 16u) * rows + r0 + i * 16u, rows, CM);
+#endif
         }
     }
 }
